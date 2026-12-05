@@ -41,7 +41,7 @@ describe('CourseAssignments Component', () => {
     }
   ];
 
-  it('renders the empty state when no assignments exist', () => {
+  it('renders the empty state without PDF upload dropzone when no assignments exist', () => {
     render(
       <CourseAssignments
         courseName="CS 101"
@@ -54,6 +54,11 @@ describe('CourseAssignments Component', () => {
 
     expect(screen.getByText(/No assignments added yet/i)).toBeInTheDocument();
     expect(screen.getByText(/CS 101 • Assignment Planner/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Select or drop Assignment PDF/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Supports homework PDFs, problem sheets, and lab tasks/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Select Assignment PDF/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Create Blank Notebook/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Open Free-Text Studio/i })).toBeInTheDocument();
   });
 
   it('surfaces assignment request errors in the UI', () => {

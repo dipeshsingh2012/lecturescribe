@@ -186,3 +186,309 @@ def test_create_blank_notebook_session_endpoint():
     assert data["notebook_json"]["nbformat"] == 4
     assert len(data["notebook_json"]["cells"]) == 1
     assert data["notebook_json"]["cells"][0]["cell_type"] == "code"
+
+
+def test_kernel_captures_stderr_and_matplotlib_png_output():
+    sid = "colab_test_rich_outputs_01"
+    try:
+        r_err = colab_kernel_manager.execute_cell(
+            sid,
+            "import sys\nprint('hello stderr', file=sys.stderr)"
+        )
+        assert r_err["status"] == "ok"
+        stderr_outs = [o for o in r_err["outputs"] if o["output_type"] == "stream" and o.get("name") == "stderr"]
+        assert stderr_outs and "hello stderr" in "".join(stderr_outs[0]["text"])
+
+        r_plot = colab_kernel_manager.execute_cell(
+            sid,
+            "import matplotlib.pyplot as plt\nplt.figure()\nplt.plot([1, 2, 3], [2, 4, 6])\nplt.title('Test Plot')"
+        )
+        assert r_plot["status"] == "ok"
+        img_outs = [o for o in r_plot["outputs"] if o["output_type"] == "display_data" and "image/png" in o.get("data", {})]
+        assert len(img_outs) == 1
+        assert len(img_outs[0]["data"]["image/png"]) > 100
+    finally:
+        ks = colab_kernel_manager._sessions.pop(sid, None)
+        if ks:
+            ks.shutdown()
+
+
+def test_kernel_timeout_recycles_cleanly():
+    sid = "colab_test_timeout_01"
+    try:
+        res = colab_kernel_manager.execute_cell(sid, "import time\ntime.sleep(5)", timeout_sec=1)
+        assert res["status"] == "timeout"
+        err_outs = [o for o in res["outputs"] if o["output_type"] == "error"]
+        assert err_outs and err_outs[0]["ename"] == "TimeoutError"
+
+        # Kernel should auto-recover on next execution
+        r_next = colab_kernel_manager.execute_cell(sid, "1 + 1")
+        assert r_next["status"] == "ok"
+    finally:
+        ks = colab_kernel_manager._sessions.pop(sid, None)
+        if ks:
+            ks.shutdown()
+
+
+def test_kernel_control_state_files_and_all_assist_actions(monkeypatch):
+    def fake_llm(system_prompt, user_prompt, **kwargs):
+        return json.dumps({
+            "explanation": "Assistant handled request.",
+            "updated_source": "import numpy as np\nprint(np.mean([1, 2, 3]))"
+        })
+
+    monkeypatch.setattr("backend.assignment_studio_service._call_studio_llm", fake_llm)
+
+    init = client.post(
+        "/api/course/Data%20Science%20Lab/assignments/studio/notebook/new",
+        json={"user_email": "student@iiitdwd.ac.in", "title": "Full_Feature_Test.ipynb"},
+    ).json()
+    sid = init["session_id"]
+
+    try:
+        # 1. Kernel status, restart, interrupt endpoints
+        st_resp = client.get(f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}/notebook/kernel/status")
+        assert st_resp.status_code == 200
+        assert st_resp.json()["kernel"]["session_id"] == sid
+
+        rst_resp = client.post(f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}/notebook/kernel/restart")
+        assert rst_resp.status_code == 200
+        assert rst_resp.json()["status"] == "restarted"
+
+        int_resp = client.post(f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}/notebook/kernel/interrupt")
+        assert int_resp.status_code == 200
+
+        # 2. Save notebook state via PUT /notebook/state
+        nb_state = {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {"cell_type": "markdown", "metadata": {}, "source": ["# Heading\n"]},
+                {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": ["print(123)\n"]},
+            ],
+        }
+        put_resp = client.put(
+            f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}/notebook/state",
+            json={"notebook_json": nb_state},
+        )
+        assert put_resp.status_code == 200
+        assert "print(123)" in put_resp.json()["draft_markdown"]
+
+        # 3. Workspace files upload -> list -> download -> delete
+        up_resp = client.post(
+            f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}/notebook/files",
+            files={"file": ("metrics.csv", io.BytesIO(b"epoch,loss\n1,0.5\n2,0.2\n"), "text/csv")},
+        )
+        assert up_resp.status_code == 200
+
+        list_resp = client.get(f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}/notebook/files")
+        assert list_resp.status_code == 200
+        assert any(f["filename"] == "metrics.csv" for f in list_resp.json()["files"])
+
+        dl_resp = client.get(f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}/notebook/files/metrics.csv")
+        assert dl_resp.status_code == 200
+        assert b"epoch,loss" in dl_resp.content
+
+        del_resp = client.delete(f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}/notebook/files/metrics.csv")
+        assert del_resp.status_code == 200
+        assert del_resp.json()["deleted"] is True
+
+        # 4. Cell-aware Co-Pilot actions: fix, explain, visualize, optimize, generate
+        for action in ("fix", "explain", "visualize", "optimize", "generate"):
+            a_resp = client.post(
+                f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}/notebook/cell-assist",
+                json={"cell_source": "x = [1, 2, 3]", "action": action},
+            )
+            assert a_resp.status_code == 200
+            assert a_resp.json()["action"] == action
+            assert "np.mean" in a_resp.json()["updated_source"]
+
+        # 5. Compile executed PDF from notebook
+        pdf_resp = client.post(
+            f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}/compile-pdf",
+            json={"title": "Full_Feature_Test", "draft_markdown": "# Heading\n\n```python\nprint(123)\n```"},
+        )
+        assert pdf_resp.status_code == 200
+        assert pdf_resp.json()["status"] == "completed"
+    finally:
+        ks = colab_kernel_manager._sessions.pop(sid, None)
+        if ks:
+            ks.shutdown()
+
+
+def test_kernel_supports_ipython_shell_bang_and_line_magics():
+    sid = "colab_test_magics_01"
+    try:
+        code = (
+            "%matplotlib inline\n"
+            "!echo hello_from_shell\n"
+            "!pip --version\n"
+            "%pwd\n"
+            "x = 99\n"
+            "x + 1\n"
+        )
+        res = colab_kernel_manager.execute_cell(sid, code)
+        assert res["status"] == "ok"
+        stdout_text = "".join(
+            "".join(o.get("text", []))
+            for o in res["outputs"]
+            if o["output_type"] == "stream" and o.get("name") == "stdout"
+        )
+        assert "hello_from_shell" in stdout_text
+        assert "pip" in stdout_text.lower()
+        res_outs = [o for o in res["outputs"] if o["output_type"] == "execute_result"]
+        assert res_outs and res_outs[0]["data"]["text/plain"] == "100"
+    finally:
+        ks = colab_kernel_manager._sessions.pop(sid, None)
+        if ks:
+            ks.shutdown()
+
+
+def test_kernel_streaming_cell_magics_env_isolation_and_gcs_rehydrate(monkeypatch):
+    import json
+    import os
+    from fastapi.testclient import TestClient
+    from backend.main import app
+    from backend.colab_kernel_service import (
+        rehydrate_session_files_from_gcs,
+        list_session_files,
+        get_session_work_dir,
+    )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-do-not-leak")
+    sid = "colab_test_stream_iso_01"
+    client = TestClient(app)
+
+    try:
+        # 1. Verify sensitive server keys are stripped inside kernel
+        res_env = colab_kernel_manager.execute_cell(
+            sid,
+            "import os\nprint('HAS_KEY:', 'GEMINI_API_KEY' in os.environ)\n",
+        )
+        assert res_env["status"] == "ok"
+        out_env = "".join("".join(o.get("text", [])) for o in res_env["outputs"] if o["output_type"] == "stream")
+        assert "HAS_KEY: False" in out_env
+
+        # 2. Verify %%writefile and %%time magics
+        res_wf = colab_kernel_manager.execute_cell(
+            sid,
+            "%%writefile helper_mod.py\ndef greet():\n    return 'hi_colab'\n",
+        )
+        assert res_wf["status"] == "ok"
+        res_time = colab_kernel_manager.execute_cell(
+            sid,
+            "%%time\nfrom helper_mod import greet\nprint(greet())\n",
+        )
+        assert res_time["status"] == "ok"
+        out_time = "".join("".join(o.get("text", [])) for o in res_time["outputs"] if o["output_type"] == "stream")
+        assert "hi_colab" in out_time
+        assert "Wall time:" in out_time
+
+        # 3. Verify SSE streaming endpoint /execute-cell-stream
+        sse_resp = client.post(
+            f"/api/course/DS-101/assignments/studio/{sid}/notebook/execute-cell-stream",
+            json={"cell_index": 0, "code": "print('chunk1')\nprint('chunk2')\n10 + 5"},
+        )
+        assert sse_resp.status_code == 200
+        assert "text/event-stream" in sse_resp.headers.get("content-type", "")
+        events = [
+            json.loads(line[5:].strip())
+            for line in sse_resp.text.splitlines()
+            if line.startswith("data:")
+        ]
+        assert any(e.get("type") == "stream" and "chunk1" in e.get("text", "") for e in events)
+        done_evts = [e for e in events if e.get("type") == "done"]
+        assert len(done_evts) == 1
+        assert done_evts[0]["status"] == "ok"
+
+        # 4. Verify .ipynb upload import endpoint
+        sample_nb = {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {"cell_type": "markdown", "metadata": {}, "source": ["# Imported Lab\n"]},
+                {"cell_type": "code", "execution_count": 1, "metadata": {}, "outputs": [], "source": ["a = 7\n"]},
+            ],
+        }
+        imp_resp = client.post(
+            f"/api/course/DS-101/assignments/studio/{sid}/notebook/import-ipynb",
+            files={"file": ("imported_lab.ipynb", json.dumps(sample_nb).encode("utf-8"), "application/json")},
+        )
+        assert imp_resp.status_code == 200
+        imp_data = imp_resp.json()
+        assert imp_data["title"] == "imported_lab.ipynb"
+        assert len(imp_data["notebook_json"]["cells"]) == 2
+        assert "a = 7" in imp_data["draft_markdown"]
+
+        # 5. Verify GCS rehydration helper restores backed-up files when work_dir is empty
+        class FakeBlob:
+            name = "courses/ds-101/assignments/colab_rehydrate_test/files/restored.csv"
+            def download_as_bytes(self):
+                return b"col1,col2\n1,2\n"
+
+        class FakeBucket:
+            def list_blobs(self, prefix=""):
+                return [FakeBlob()]
+
+        monkeypatch.setattr("backend.colab_kernel_service.gcs_storage_service._get_bucket", lambda: FakeBucket())
+        wdir = get_session_work_dir("colab_rehydrate_test")
+        for fn in os.listdir(wdir):
+            p = os.path.join(wdir, fn)
+            if os.path.isfile(p):
+                os.remove(p)
+        restored_count = rehydrate_session_files_from_gcs("colab_rehydrate_test", "DS 101")
+        assert restored_count == 1
+        files_after = list_session_files("colab_rehydrate_test", "DS 101")
+        assert any(f["filename"] == "restored.csv" for f in files_after)
+    finally:
+        ks = colab_kernel_manager._sessions.pop(sid, None)
+        if ks:
+            ks.shutdown()
+
+
+def test_notebook_state_persists_content_title_and_chat_history():
+    init = client.post(
+        "/api/course/Data%20Science%20Lab/assignments/studio/notebook/new",
+        json={"user_email": "persist@iiitdwd.ac.in", "title": "Untitled_Notebook.ipynb", "force_new": True},
+    )
+    assert init.status_code == 200
+    init_data = init.json()
+    sid = init_data["session_id"]
+    assert init_data["chat_history"] == []
+
+    nb_state = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": ["x = 42\n"]},
+        ],
+    }
+    chat_history = [
+        {"role": "user", "content": "Load my CSV and plot a histogram"},
+        {"role": "assistant", "content": "Here is the code:", "code": "import pandas as pd\ndf = pd.read_csv('data.csv')"},
+    ]
+
+    put_resp = client.put(
+        f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}/notebook/state",
+        json={
+            "notebook_json": nb_state,
+            "title": "Saved_Lab_Analysis.ipynb",
+            "chat_history": chat_history,
+        },
+    )
+    assert put_resp.status_code == 200
+    put_data = put_resp.json()
+    assert put_data["title"] == "Saved_Lab_Analysis.ipynb"
+    assert len(put_data["chat_history"]) == 2
+    assert "x = 42" in put_data["draft_markdown"]
+
+    get_resp = client.get(f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}")
+    assert get_resp.status_code == 200
+    loaded = get_resp.json()
+    assert loaded["title"] == "Saved_Lab_Analysis.ipynb"
+    assert "x = 42" in loaded["draft_markdown"]
+    assert loaded["notebook_json"]["cells"][0]["source"] == ["x = 42\n"]
+    assert loaded["chat_history"] == chat_history

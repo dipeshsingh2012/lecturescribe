@@ -13,6 +13,50 @@ function remarkGfmTable() {
   (data.toMarkdownExtensions || (data.toMarkdownExtensions = [])).push(gfmTableToMarkdown());
 }
 
+export function sanitizeMarkdownMath(rawText) {
+  if (!rawText) return '';
+  return repairCorruptedLatex(String(rawText))
+    // Repair corrupted timestamp delimiters like [14:52$$ or $$22:23]
+    .replace(/\[((?:\d{1,3}:\d{2}(?::\d{2})?(?:,\s*)?)+)\$\$/g, '[$1]')
+    .replace(/\$\$((?:\d{1,3}:\d{2}(?::\d{2})?(?:,\s*)?)+)\]/g, '[$1]')
+    // Repair common bare, bracketed display equations emitted without Markdown math delimiters.
+    // Must be a standalone block (start of line) to avoid mangling inline LaTeX brackets like \big[ or \left[.
+    // Must NOT match across timestamps [MM:SS], tool citations 【...】, markdown bold/headers, or list markers.
+    .replace(/(?:^|\n)\[\s*([\s\S]*?\\(?:hat|bar|vec|tilde|mathcal|mathbb|frac|sum|prod|sigma|beta|alpha|left|right)[\s\S]*?)\s*\](?:\n|$)/g, (match, equation) => {
+      if (/\[\d{1,3}:\d{2}|\d{1,3}:\d{2}\]|【|\*\*|##|^\d+\.\s/m.test(match) || /\d{1,3}:\d{2}/.test(equation)) {
+        return match;
+      }
+      return `\n\n$$${equation.trim()}$$\n\n`;
+    })
+    // Some model responses use *{n} instead of the LaTeX subscript _{n}.
+    .replace(/(\\(?:hat|bar|vec|tilde)\{[^{}\n]+\}|\\(?:beta|alpha|sigma|theta|mu|tau))\*\{([^{}\n]+)\}/g, '$1_{$2}')
+    .replace(/\\mathcal\{N\}!\s*\\left/g, '\\mathcal{N}\\left')
+    // Protect unescaped pipes | inside LaTeX math expressions \(...\), \[...\], and $$...$$
+    .replace(/\\([(\[])([\s\S]*?)\\([)\]])/g, (_match, open, math, close) => {
+      const fixedMath = math.replace(/(\\*)(\|)/g, (m, slashes) => (slashes.length % 2 === 1 ? m : `${slashes}{\\vert}`));
+      return `\\${open}${fixedMath}\\${close}`;
+    })
+    .replace(/\$\$([\s\S]*?)\$\$/g, (_match, math) => {
+      const fixedMath = math.replace(/(\\*)(\|)/g, (m, slashes) => (slashes.length % 2 === 1 ? m : `${slashes}{\\vert}`));
+      return `$$${fixedMath}$$`;
+    })
+    // Also protect set-builder pipes \{ ... | ... \} or \left\{ ... | ... \right\} inside inline $...$
+    .replace(/\$([^\n$]*?\\(?:\{|left\\{)[\s\S]*?\\(?:\}|right\\\})[^\n$]*?)\$/g, (_match, math) => {
+      const fixedMath = math.replace(/(\\*)(\|)/g, (m, slashes) => (slashes.length % 2 === 1 ? m : `${slashes}{\\vert}`));
+      return `$${fixedMath}$`;
+    })
+    // Normalize LaTeX display math \[ ... \] to $$ ... $$
+    .replace(/\\\[([\s\S]*?)\\\]/g, (_match, equation) => `$$${equation}$$`)
+    // Normalize LaTeX inline math \( ... \) to $ ... $
+    .replace(/\\\(([\s\S]*?)\\\)/g, (_match, equation) => `$${equation}$`)
+    // Unescape escaped hashes
+    .replace(/\\(#+)/g, '$1')
+    // Normalize unicode spaces after hashes
+    .replace(/^(#{1,6})[\u00a0\u2000-\u200b\u202f]+/gm, '$1 ')
+    // Ensure blank line before headers if preceded immediately by text
+    .replace(/([^\n])\n(#{1,6}\s+)/g, '$1\n\n$2');
+}
+
 export default function MarkdownWithTimestamps({
   content,
   text,
@@ -253,53 +297,7 @@ export default function MarkdownWithTimestamps({
     return children;
   };
 
-  const sanitizedContent = React.useMemo(() => {
-    if (!effectiveText) return '';
-    return repairCorruptedLatex(effectiveText)
-      // Repair corrupted timestamp delimiters like [14:52$$ or $$22:23]
-      .replace(/\[((?:\d{1,3}:\d{2}(?::\d{2})?(?:,\s*)?)+)\$\$/g, '[$1]')
-      .replace(/\$\$((?:\d{1,3}:\d{2}(?::\d{2})?(?:,\s*)?)+)\]/g, '[$1]')
-      // Repair common bare, bracketed display equations emitted without Markdown math delimiters.
-      // Must be a standalone block (start of line) to avoid mangling inline LaTeX brackets like \big[ or \left[.
-      // Must NOT match across timestamps [MM:SS], tool citations 【...】, markdown bold/headers, or list markers.
-      .replace(/(?:^|\n)\[\s*([\s\S]*?\\(?:hat|bar|vec|tilde|mathcal|mathbb|frac|sum|prod|sigma|beta|alpha|left|right)[\s\S]*?)\s*\](?:\n|$)/g, (match, equation) => {
-        if (/\[\d{1,3}:\d{2}|\d{1,3}:\d{2}\]|【|\*\*|##|^\d+\.\s/m.test(match) || /\d{1,3}:\d{2}/.test(equation)) {
-          return match;
-        }
-        return `\n\n$$${equation.trim()}$$\n\n`;
-      })
-      // Some model responses use *{n} instead of the LaTeX subscript _{n}.
-      .replace(/(\\(?:hat|bar|vec|tilde)\{[^{}\n]+\}|\\(?:beta|alpha|sigma|theta|mu|tau))\*\{([^{}\n]+)\}/g, '$1_{$2}')
-      .replace(/\\mathcal\{N\}!\s*\\left/g, '\\mathcal{N}\\left')
-      // Protect unescaped pipes | inside LaTeX math expressions \(...\), \[...\], and $$...$$
-      // In markdown tables, unescaped | acts as a column delimiter before math is parsed,
-      // which tears equations apart across table cells. In LaTeX / KaTeX, {\vert} renders
-      // as | without colliding with markdown table syntax.
-      // Uses lookbehind-free regex for full Safari iOS < 16.4 and mobile compatibility.
-      .replace(/\\([(\[])([\s\S]*?)\\([)\]])/g, (_match, open, math, close) => {
-        const fixedMath = math.replace(/(\\*)(\|)/g, (m, slashes) => (slashes.length % 2 === 1 ? m : `${slashes}{\\vert}`));
-        return `\\${open}${fixedMath}\\${close}`;
-      })
-      .replace(/\$\$([\s\S]*?)\$\$/g, (_match, math) => {
-        const fixedMath = math.replace(/(\\*)(\|)/g, (m, slashes) => (slashes.length % 2 === 1 ? m : `${slashes}{\\vert}`));
-        return `$$${fixedMath}$$`;
-      })
-      // Also protect set-builder pipes \{ ... | ... \} or \left\{ ... | ... \right\} inside inline $...$
-      .replace(/\$([^\n$]*?\\(?:\{|left\\{)[\s\S]*?\\(?:\}|right\\\})[^\n$]*?)\$/g, (_match, math) => {
-        const fixedMath = math.replace(/(\\*)(\|)/g, (m, slashes) => (slashes.length % 2 === 1 ? m : `${slashes}{\\vert}`));
-        return `$${fixedMath}$`;
-      })
-      // Normalize LaTeX display math \[ ... \] to $$ ... $$
-      .replace(/\\\[([\s\S]*?)\\\]/g, (_match, equation) => `$$${equation}$$`)
-      // Normalize LaTeX inline math \( ... \) to $ ... $
-      .replace(/\\\(([\s\S]*?)\\\)/g, (_match, equation) => `$${equation}$`)
-      // Unescape escaped hashes
-      .replace(/\\(#+)/g, '$1')
-      // Normalize unicode spaces after hashes
-      .replace(/^(#{1,6})[\u00a0\u2000-\u200b\u202f]+/gm, '$1 ')
-      // Ensure blank line before headers if preceded immediately by text
-      .replace(/([^\n])\n(#{1,6}\s+)/g, '$1\n\n$2');
-  }, [effectiveText]);
+  const sanitizedContent = React.useMemo(() => sanitizeMarkdownMath(effectiveText), [effectiveText]);
 
   return (
     <ReactMarkdown

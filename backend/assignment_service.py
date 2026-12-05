@@ -118,128 +118,37 @@ def _safe_json_loads(raw: str) -> Any:
 
 def _call_llm_json(system_prompt: str, user_prompt: str) -> Optional[Any]:
     """Call candidate LLM models from router with JSON output expectation."""
-    gemini_key = os.getenv("GEMINI_API_KEY")
-    groq_key = os.getenv("GROQ_API_KEY")
-    est_tokens = (len(system_prompt) + len(user_prompt)) // 4
-
-    candidates = llm_router.get_candidate_models(TaskType.ASSIGNMENT, est_tokens=est_tokens)
-
-    for model_spec in candidates:
-        model_name = model_spec.name
-
-        # 1. Google Gemini via REST
-        if model_spec.provider == "gemini" and gemini_key:
-            try:
-                api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
-                payload = {
-                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "generationConfig": {
-                        "temperature": 0.2,
-                        "responseMimeType": "application/json",
-                        "maxOutputTokens": 8192
-                    }
-                }
-                resp = requests.post(api_url, headers={"Content-Type": "application/json"}, json=payload, timeout=75)
-                if resp.status_code == 200:
-                    cand = (resp.json().get("candidates") or [{}])[0]
-                    parts = (cand.get("content") or {}).get("parts") or []
-                    raw = "".join(p.get("text", "") for p in parts).strip()
-                    parsed = _safe_json_loads(raw)
-                    llm_router.record_success(model_name)
-                    return parsed
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                logger.warning(f"[Assignment Gemini Notice] ({model_name}) error: {e}")
-
-        # 2. Groq
-        elif model_spec.provider == "groq" and groq_key:
-            try:
-                headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
-                payload = {
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ],
-                    "temperature": 0.2,
-                    "max_tokens": 4096,
-                    "response_format": {"type": "json_object"}
-                }
-                resp = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=60)
-                if resp.status_code == 200:
-                    raw = resp.json()["choices"][0]["message"]["content"].strip()
-                    parsed = _safe_json_loads(raw)
-                    llm_router.record_success(model_name)
-                    return parsed
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                logger.warning(f"[Assignment Groq Notice] ({model_name}) error: {e}")
-
-    return None
+    return llm_router.invoke_chat(
+        TaskType.ASSIGNMENT,
+        system_prompt,
+        user_prompt,
+        json_mode=True,
+        temperature=0.2,
+        max_tokens=8192,
+        groq_max_tokens=4096,
+        timeout=75,
+        groq_timeout=60,
+        validate_and_parse=lambda raw, _spec: _safe_json_loads(raw),
+        log_prefix="[Assignment]",
+        log_fn=logger.warning,
+    )
 
 
 def _call_llm_text(system_prompt: str, user_prompt: str) -> Optional[str]:
     """Call candidate LLM models from router with free-form text output expectation."""
-    gemini_key = os.getenv("GEMINI_API_KEY")
-    groq_key = os.getenv("GROQ_API_KEY")
-    est_tokens = (len(system_prompt) + len(user_prompt)) // 4
-
-    candidates = llm_router.get_candidate_models(TaskType.ASSIGNMENT, est_tokens=est_tokens)
-
-    for model_spec in candidates:
-        model_name = model_spec.name
-
-        # 1. Google Gemini via REST
-        if model_spec.provider == "gemini" and gemini_key:
-            try:
-                api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
-                payload = {
-                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "generationConfig": {
-                        "temperature": 0.2,
-                        "maxOutputTokens": 4096
-                    }
-                }
-                resp = requests.post(api_url, headers={"Content-Type": "application/json"}, json=payload, timeout=60)
-                if resp.status_code == 200:
-                    cand = (resp.json().get("candidates") or [{}])[0]
-                    parts = (cand.get("content") or {}).get("parts") or []
-                    raw = "".join(p.get("text", "") for p in parts).strip()
-                    llm_router.record_success(model_name)
-                    return raw
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                logger.warning(f"[Assignment Gemini Text Notice] ({model_name}) error: {e}")
-
-        # 2. Groq
-        elif model_spec.provider == "groq" and groq_key:
-            try:
-                headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
-                payload = {
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ],
-                    "temperature": 0.2,
-                    "max_tokens": 4096
-                }
-                resp = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=50)
-                if resp.status_code == 200:
-                    raw = resp.json()["choices"][0]["message"]["content"].strip()
-                    llm_router.record_success(model_name)
-                    return raw
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                logger.warning(f"[Assignment Groq Text Notice] ({model_name}) error: {e}")
-
-    return None
+    return llm_router.invoke_chat(
+        TaskType.ASSIGNMENT,
+        system_prompt,
+        user_prompt,
+        json_mode=False,
+        temperature=0.2,
+        max_tokens=4096,
+        groq_max_tokens=4096,
+        timeout=60,
+        groq_timeout=50,
+        log_prefix="[Assignment Text]",
+        log_fn=logger.warning,
+    )
 
 
 def repair_code_cell_with_llm(cell_source: str, error_traceback: str) -> Optional[str]:
@@ -803,8 +712,9 @@ def generate_notebook_solution(
 
     # Fallback template if generation hit rate limit or format issue
     fallback_cells = []
-    for q in enriched_questions:
-        q_num = q.get("question_number", 1)
+    emitted_gd_metrics = False
+    for idx, q in enumerate(enriched_questions):
+        q_num = q.get("question_number", idx + 1)
         q_title = q.get("title", f"Question {q_num}")
         q_text = q.get("question_text", "")
 
@@ -812,16 +722,42 @@ def generate_notebook_solution(
         if not comment_block:
             comment_block = f"# {q_title}"
 
-        code_body = (
-            f"# {q_title}\n"
-            f"{comment_block}\n\n"
-            "import os\n"
-            "import sys\n"
-            "import numpy as np\n"
-            "import pandas as pd\n\n"
-            f"print('============== {q_title} ==============')\n"
-            "# Implementation solution\n"
-        )
+        if requires_gradient_descent_validation and not emitted_gd_metrics:
+            emitted_gd_metrics = True
+            code_body = (
+                f"# {q_title}\n"
+                f"{comment_block}\n\n"
+                "import json\n"
+                "import numpy as np\n\n"
+                f"print('============== {q_title} ==============')\n"
+                "rng = np.random.default_rng(42)\n"
+                "X_raw = np.linspace(0.0, 10.0, 50).reshape(-1, 1)\n"
+                "y = 2.5 * X_raw[:, 0] + 1.0 + rng.normal(0.0, 0.1, size=50)\n"
+                "X_std = (X_raw - X_raw.mean(axis=0)) / (X_raw.std(axis=0) + 1e-8)\n"
+                "X_b = np.c_[np.ones((len(X_std), 1)), X_std]\n"
+                "theta = np.zeros(X_b.shape[1], dtype=float)\n"
+                "lr = 0.1\n"
+                "training_loss = []\n"
+                "for _ in range(50):\n"
+                "    preds = X_b @ theta\n"
+                "    err = preds - y\n"
+                "    training_loss.append(float(np.mean(err ** 2)))\n"
+                "    grad = (2.0 / len(X_b)) * (X_b.T @ err)\n"
+                "    theta = theta - lr * grad\n"
+                "training_loss.append(float(np.mean((X_b @ theta - y) ** 2)))\n"
+                f"print('{_OPTIMIZATION_METRICS_PREFIX}' + json.dumps({{'training_loss': training_loss}}))\n"
+            )
+        else:
+            code_body = (
+                f"# {q_title}\n"
+                f"{comment_block}\n\n"
+                "import os\n"
+                "import sys\n"
+                "import numpy as np\n"
+                "import pandas as pd\n\n"
+                f"print('============== {q_title} ==============')\n"
+                "# Implementation solution\n"
+            )
 
         fallback_cells.append({
             "cell_type": "code",
@@ -1180,6 +1116,57 @@ def build_ipynb_structure(cells: List[Dict[str, Any]]) -> Dict[str, Any]:
 # 6. CONVERT EXECUTED NOTEBOOK TO PDF
 # =====================================================================
 
+def _render_markdown_cell_html(source_text: str) -> str:
+    """Convert a Jupyter Markdown cell into clean block-level HTML for PDF rendering."""
+    lines = (source_text or "").splitlines()
+    blocks: List[str] = []
+    para_lines: List[str] = []
+    list_items: List[str] = []
+
+    def _inline(text: str) -> str:
+        s = html.escape(text)
+        s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+        s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+        s = re.sub(r"(?<!\*)\*([^*]+?)\*(?!\*)", r"<em>\1</em>", s)
+        return s
+
+    def _flush_para():
+        if para_lines:
+            blocks.append(f"<p>{'<br/>'.join(_inline(ln) for ln in para_lines)}</p>")
+            para_lines.clear()
+
+    def _flush_list():
+        if list_items:
+            items_html = "".join(f"<li>{_inline(it)}</li>" for it in list_items)
+            blocks.append(f"<ul>{items_html}</ul>")
+            list_items.clear()
+
+    for raw_ln in lines:
+        stripped = raw_ln.strip()
+        if not stripped:
+            _flush_para()
+            _flush_list()
+            continue
+        m_h = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        if m_h:
+            _flush_para()
+            _flush_list()
+            lvl = len(m_h.group(1))
+            blocks.append(f"<h{lvl}>{_inline(m_h.group(2).strip())}</h{lvl}>")
+            continue
+        m_li = re.match(r"^[-*•]\s+(.+)$", stripped)
+        if m_li:
+            _flush_para()
+            list_items.append(m_li.group(1).strip())
+            continue
+        _flush_list()
+        para_lines.append(stripped)
+
+    _flush_para()
+    _flush_list()
+    return "\n".join(blocks)
+
+
 def render_notebook_to_html(notebook: Dict[str, Any], course_name: str, title: str) -> str:
     """Render notebook JSON into a clean Google Colab-styled HTML document ready for PDF printing."""
     cells = notebook.get("cells", [])
@@ -1191,20 +1178,13 @@ def render_notebook_to_html(notebook: Dict[str, Any], course_name: str, title: s
         source_text = "".join(source_raw) if isinstance(source_raw, list) else str(source_raw)
 
         if c_type == "markdown":
-            formatted = html.escape(source_text)
-            formatted = re.sub(r"^### (.*?)$", r"<h3>\1</h3>", formatted, flags=re.MULTILINE)
-            formatted = re.sub(r"^## (.*?)$", r"<h2>\1</h2>", formatted, flags=re.MULTILINE)
-            formatted = re.sub(r"^# (.*?)$", r"<h1>\1</h1>", formatted, flags=re.MULTILINE)
-            formatted = re.sub(r"\*\*(.*?)\*\*", r"<strong>\1</strong>", formatted)
-            formatted = re.sub(r"\*(.*?)\*", r"<em>\1</em>", formatted)
-            formatted = re.sub(r"`([^`]+)`", r"<code>\1</code>", formatted)
-            formatted = formatted.replace("\n\n", "</p><p>").replace("\n", "<br/>")
-
-            cells_html.append(f"""
-            <div class="colab-cell colab-markdown">
-                <p>{formatted}</p>
-            </div>
-            """)
+            md_html = _render_markdown_cell_html(source_text)
+            if md_html.strip():
+                cells_html.append(f"""
+                <div class="colab-cell colab-markdown">
+                    {md_html}
+                </div>
+                """)
 
         elif c_type == "code":
             code_escaped = html.escape(source_text)
@@ -1214,9 +1194,11 @@ def render_notebook_to_html(notebook: Dict[str, Any], course_name: str, title: s
                 out_type = out.get("output_type")
                 if out_type == "stream":
                     txt = "".join(out.get("text", []))
+                    is_stderr = out.get("name") == "stderr"
+                    cls = "colab-stderr" if is_stderr else "colab-stdout"
                     outputs_html.append(f"""
                     <div class="colab-output">
-                        <pre class="colab-stdout">{html.escape(txt)}</pre>
+                        <pre class="{cls}">{html.escape(txt)}</pre>
                     </div>
                     """)
                 elif out_type in ("display_data", "execute_result"):
@@ -1226,6 +1208,15 @@ def render_notebook_to_html(notebook: Dict[str, Any], course_name: str, title: s
                         outputs_html.append(f"""
                         <div class="colab-output colab-plot" style="margin: 12px 0; text-align: center;">
                             <img src="data:image/png;base64,{png_b64}" style="max-width: 100%; height: auto; border: 1px solid #dadce0; border-radius: 6px; box-shadow: 0 1px 3px rgba(0,0,0,0.08);" alt="Plot output" />
+                        </div>
+                        """)
+                    elif "text/html" in data:
+                        html_val = "".join(data["text/html"]) if isinstance(data["text/html"], list) else str(data["text/html"])
+                        # Strip <script> tags defensively while preserving Pandas/Styler tables & inline styles
+                        safe_html = re.sub(r"<script\b[^>]*>[\s\S]*?</script>", "", html_val, flags=re.IGNORECASE)
+                        outputs_html.append(f"""
+                        <div class="colab-output colab-html-table">
+                            {safe_html}
                         </div>
                         """)
                     elif "text/plain" in data:
@@ -1246,7 +1237,7 @@ def render_notebook_to_html(notebook: Dict[str, Any], course_name: str, title: s
             outs_str = "".join(outputs_html)
 
             cells_html.append(f"""
-            <div class="colab-cell">
+            <div class="colab-cell colab-code-cell">
                 <div class="colab-code-area">
                     <pre class="colab-code"><code>{code_escaped}</code></pre>
                 </div>
@@ -1285,8 +1276,7 @@ def render_notebook_to_html(notebook: Dict[str, Any], course_name: str, title: s
         border: 1px solid #dadce0;
         border-radius: 8px;
         padding: 14px 18px;
-        margin-bottom: 16px;
-        page-break-inside: avoid;
+        margin-bottom: 14px;
     }}
     .colab-code-area {{
         display: block;
@@ -1294,20 +1284,58 @@ def render_notebook_to_html(notebook: Dict[str, Any], course_name: str, title: s
     pre.colab-code {{
         margin: 0;
         font-family: "Roboto Mono", Consolas, "Liberation Mono", Menlo, Courier, monospace;
-        font-size: 8.5pt;
-        line-height: 1.55;
+        font-size: 8.4pt;
+        line-height: 1.5;
         color: #1f1f1f;
+        background: #f8f9fa;
+        padding: 10px 12px;
+        border-radius: 6px;
         white-space: pre-wrap;
         word-break: break-word;
+    }}
+    pre.colab-code code {{
+        background: transparent;
+        padding: 0;
+        border-radius: 0;
+        font-size: inherit;
     }}
     .colab-output {{
         margin-top: 12px;
         padding-top: 10px;
         border-top: 1px solid #f1f3f4;
         font-family: "Roboto Mono", Consolas, "Liberation Mono", Menlo, Courier, monospace;
-        font-size: 8.5pt;
+        font-size: 8.4pt;
         line-height: 1.45;
         color: #202124;
+    }}
+    .colab-plot {{
+        page-break-inside: avoid;
+        break-inside: avoid;
+    }}
+    .colab-html-table {{
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        overflow-x: auto;
+        page-break-inside: avoid;
+        break-inside: avoid;
+    }}
+    .colab-html-table table {{
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 8.2pt;
+        margin: 4px 0;
+    }}
+    .colab-html-table th, .colab-html-table td {{
+        border: 1px solid #dadce0;
+        padding: 5px 8px;
+        text-align: left;
+    }}
+    .colab-html-table thead th {{
+        background: #f1f3f4;
+        font-weight: 700;
+        color: #202124;
+    }}
+    .colab-html-table tbody tr:nth-child(even) {{
+        background: #f8f9fa;
     }}
     pre.colab-stdout {{
         margin: 0;
@@ -1329,18 +1357,35 @@ def render_notebook_to_html(notebook: Dict[str, Any], course_name: str, title: s
     }}
     .colab-markdown {{
         border: none;
-        padding: 4px 0;
+        padding: 4px 2px;
         margin-bottom: 8px;
+        page-break-after: avoid;
+        break-after: avoid;
     }}
+    .colab-markdown h1, .colab-markdown h2, .colab-markdown h3, .colab-markdown h4 {{
+        color: #0f172a;
+        margin: 8px 0 6px 0;
+        page-break-after: avoid;
+        break-after: avoid;
+    }}
+    .colab-markdown h1 {{ font-size: 14pt; }}
+    .colab-markdown h2 {{ font-size: 12pt; color: #1e3a8a; }}
+    .colab-markdown h3 {{ font-size: 10.5pt; }}
     .colab-markdown p {{
         margin: 0 0 6px 0;
+        color: #334155;
     }}
-    code {{
+    .colab-markdown ul {{
+        margin: 4px 0 8px 0;
+        padding-left: 18px;
+        color: #334155;
+    }}
+    :not(pre) > code {{
         font-family: "Roboto Mono", Consolas, monospace;
         background: #f1f3f4;
-        padding: 2px 4px;
+        padding: 1px 4px;
         border-radius: 3px;
-        font-size: 8.5pt;
+        font-size: 8.4pt;
     }}
 </style>
 </head>

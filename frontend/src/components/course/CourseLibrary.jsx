@@ -46,6 +46,7 @@ import BookReaderModal from '../modals/BookReaderModal';
 import ResearchLiteratureModal from '../modals/ResearchLiteratureModal';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
 import MathRenderer from '../common/MathRenderer';
+import useResourceRename from '../../hooks/useResourceRename';
 
 const DEFAULT_SECTION_ORDER = ['slides', 'books'];
 
@@ -76,33 +77,15 @@ export default function CourseLibrary({
   openPreviewModal,
   currentTheme
 }) {
-  const [editingResourceId, setEditingResourceId] = useState(null);
-  const [renameTitleInput, setRenameTitleInput] = useState('');
-  const [isRenaming, setIsRenaming] = useState(false);
-
-  const startRenaming = (res) => {
-    setEditingResourceId(res.id);
-    setRenameTitleInput(res.title || res.filename || '');
-  };
-
-  const cancelRenaming = () => {
-    setEditingResourceId(null);
-    setRenameTitleInput('');
-  };
-
-  const saveRename = async (resId) => {
-    if (!renameTitleInput.trim() || !handleRenameResource) {
-      cancelRenaming();
-      return;
-    }
-    setIsRenaming(true);
-    try {
-      await handleRenameResource(resId, renameTitleInput.trim());
-      setEditingResourceId(null);
-    } finally {
-      setIsRenaming(false);
-    }
-  };
+  const {
+    editingResourceId,
+    renameTitleInput,
+    setRenameTitleInput,
+    isRenaming,
+    startRenaming,
+    cancelRenaming,
+    saveRename
+  } = useResourceRename(handleRenameResource);
 
   const [researchModalOpen, setResearchModalOpen] = useState(false);
   const [webSearchOpen, setWebSearchOpen] = useState(false);

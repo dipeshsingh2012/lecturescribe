@@ -120,8 +120,18 @@ def quick_solve_handwritten_image(
             ModelSpec(name="gemini-3.8-flash", provider="gemini", context_window=1048576, tpm_limit=1000000, supports_multimodal=True),
         ]
 
+    from backend.llm_audit import (
+        classify_exception,
+        classify_http_status,
+        extract_gemini_metadata,
+        extract_response_headers,
+        new_request_id,
+    )
+
     b64_image = base64.b64encode(image_bytes).decode("utf-8")
     last_err = None
+    req_id = new_request_id()
+    attempt_idx = 0
 
     for model_spec in candidates:
         model_name = model_spec.name
@@ -139,26 +149,47 @@ def quick_solve_handwritten_image(
             {"text": user_prompt}
         ]
 
+        max_out = 1800 if detailed else 220
         payload = {
             "contents": [{"role": "user", "parts": user_parts}],
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "generationConfig": {
                 "temperature": 0.0,
-                "maxOutputTokens": 1800 if detailed else 220,
+                "maxOutputTokens": max_out,
             }
         }
 
+        t_attempt = time.perf_counter()
         try:
             resp = requests.post(api_url, json=payload, timeout=timeout_sec)
             elapsed_ms = int((time.time() - t0) * 1000)
+            attempt_ms = max(1, int(round((time.perf_counter() - t_attempt) * 1000)))
 
             if resp.status_code == 200:
                 res_data = resp.json()
+                gmeta = extract_gemini_metadata(res_data, getattr(resp, "headers", None))
                 cand = res_data.get("candidates", [{}])[0]
                 parts = cand.get("content", {}).get("parts", [{}])
                 answer_text = "".join(p.get("text", "") for p in parts).strip()
                 if answer_text:
-                    llm_router.record_success(model_name)
+                    llm_router.record_success(
+                        model_name,
+                        audit_meta={
+                            "request_id": req_id,
+                            "attempt_index": attempt_idx,
+                            "task_type": TaskType.QUICK_SOLVE.value,
+                            "caller": "quick_solver_service.solve_captured_image",
+                            "latency_ms": attempt_ms,
+                            "timeout_sec": timeout_sec,
+                            "prompt_chars": len(system_prompt) + len(user_prompt),
+                            "response_chars": len(answer_text),
+                            "temperature": 0.0,
+                            "max_tokens": max_out,
+                            "multimodal": True,
+                            "course_name": course_context or None,
+                            **gmeta,
+                        },
+                    )
                     return {
                         "status": "success",
                         "answer": answer_text,
@@ -169,11 +200,63 @@ def quick_solve_handwritten_image(
                     }
                 else:
                     last_err = "Empty response from Gemini vision model."
+                    llm_router.record_error(
+                        model_name,
+                        200,
+                        last_err,
+                        audit_meta={
+                            "request_id": req_id,
+                            "attempt_index": attempt_idx,
+                            "task_type": TaskType.QUICK_SOLVE.value,
+                            "caller": "quick_solver_service.solve_captured_image",
+                            "status": "empty_response",
+                            "latency_ms": attempt_ms,
+                            "timeout_sec": timeout_sec,
+                            "multimodal": True,
+                            "course_name": course_context or None,
+                            **gmeta,
+                        },
+                    )
             else:
                 last_err = f"Gemini API returned status {resp.status_code}: {resp.text[:200]}"
-                llm_router.record_error(model_name, resp.status_code, last_err)
+                llm_router.record_error(
+                    model_name,
+                    resp.status_code,
+                    last_err,
+                    audit_meta={
+                        "request_id": req_id,
+                        "attempt_index": attempt_idx,
+                        "task_type": TaskType.QUICK_SOLVE.value,
+                        "caller": "quick_solver_service.solve_captured_image",
+                        "status": classify_http_status(resp.status_code),
+                        "latency_ms": attempt_ms,
+                        "timeout_sec": timeout_sec,
+                        "multimodal": True,
+                        "course_name": course_context or None,
+                        "extra_metadata": {"headers": extract_response_headers(getattr(resp, "headers", None))},
+                    },
+                )
         except Exception as e:
+            attempt_ms = max(1, int(round((time.perf_counter() - t_attempt) * 1000)))
             last_err = str(e)
-            llm_router.record_error(model_name, 500, last_err)
+            err_status, http_code, err_type = classify_exception(e)
+            llm_router.record_error(
+                model_name,
+                http_code or 500,
+                last_err,
+                audit_meta={
+                    "request_id": req_id,
+                    "attempt_index": attempt_idx,
+                    "task_type": TaskType.QUICK_SOLVE.value,
+                    "caller": "quick_solver_service.solve_captured_image",
+                    "status": err_status,
+                    "error_type": err_type,
+                    "latency_ms": attempt_ms,
+                    "timeout_sec": timeout_sec,
+                    "multimodal": True,
+                    "course_name": course_context or None,
+                },
+            )
+        attempt_idx += 1
 
     raise RuntimeError(f"Quick solver failed across candidates: {last_err or 'Unknown error'}")

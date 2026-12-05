@@ -20,6 +20,7 @@ import { formatSecondsToTimestamp, parseTimestampToSeconds } from '../../utils/f
 import MarkdownWithTimestamps from '../common/MarkdownWithTimestamps';
 import MathRenderer, { hasLatexMath } from '../common/MathRenderer';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
+import SlideOverDrawer from '../common/SlideOverDrawer';
 
 export default function TranscriptAnnotationsDrawer({
   open,
@@ -267,85 +268,39 @@ export default function TranscriptAnnotationsDrawer({
   };
 
   return (
-    <div style={{
-      position: 'absolute',
-      inset: 0,
-      zIndex: 50,
-      background: 'var(--panel-bg)',
-      display: 'flex',
-      flexDirection: 'column',
-      borderLeft: '1px solid var(--border-color)',
-      boxShadow: '-4px 0 20px rgba(0, 0, 0, 0.15)',
-      overflow: 'hidden'
-    }}>
-      {/* Header */}
-      <div style={{
-        padding: '12px 16px',
-        borderBottom: '1px solid var(--border-color)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        background: 'var(--card-bg)'
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <BookOpen size={17} color="var(--theme-primary)" />
-          <span style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary)' }}>
-            Reader Notes & Highlights
-          </span>
-          <span style={{
+    <SlideOverDrawer
+      icon={<BookOpen size={17} color="var(--theme-primary)" />}
+      title="Reader Notes & Highlights"
+      countBadge={annotations.length}
+      onClose={onClose}
+      closeAriaLabel="Close Notes Panel"
+      headerActions={
+        <button
+          type="button"
+          data-testid="annotations-drawer-new-note-btn"
+          onClick={() => setShowCreateForm(prev => !prev)}
+          title="Create a new note"
+          aria-label="New Note"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '4px',
+            background: showCreateForm ? 'rgba(0, 117, 237, 0.12)' : 'var(--theme-primary)',
+            color: showCreateForm ? 'var(--theme-primary)' : '#fff',
+            border: showCreateForm ? '1px solid var(--theme-primary)' : 'none',
+            padding: '3px 8px',
+            borderRadius: '6px',
             fontSize: '0.72rem',
-            padding: '2px 8px',
-            borderRadius: '12px',
-            background: 'var(--highlight-bg)',
-            color: 'var(--theme-primary)',
-            fontWeight: 600
-          }}>
-            {annotations.length}
-          </span>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <button
-            type="button"
-            data-testid="annotations-drawer-new-note-btn"
-            onClick={() => setShowCreateForm(prev => !prev)}
-            title="Create a new note"
-            aria-label="New Note"
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '4px',
-              background: showCreateForm ? 'rgba(0, 117, 237, 0.12)' : 'var(--theme-primary)',
-              color: showCreateForm ? 'var(--theme-primary)' : '#fff',
-              border: showCreateForm ? '1px solid var(--theme-primary)' : 'none',
-              padding: '3px 8px',
-              borderRadius: '6px',
-              fontSize: '0.72rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-              transition: 'all 0.15s ease'
-            }}
-          >
-            <Plus size={12} />
-            <span>New Note</span>
-          </button>
-          <button
-            onClick={onClose}
-            aria-label="Close Notes Panel"
-            style={{
-              background: 'transparent',
-              border: 'none',
-              color: 'var(--text-secondary)',
-              cursor: 'pointer',
-              padding: '4px',
-              borderRadius: '4px',
-              display: 'flex',
-              alignItems: 'center'
-            }}
-          >
-            <X size={17} />
-          </button>
-        </div>
-      </div>
+            fontWeight: 600,
+            cursor: 'pointer',
+            transition: 'all 0.15s ease'
+          }}
+        >
+          <Plus size={12} />
+          <span>New Note</span>
+        </button>
+      }
+    >
 
       {/* Filter Tabs */}
       <div style={{
@@ -974,6 +929,6 @@ export default function TranscriptAnnotationsDrawer({
           })
         )}
       </div>
-    </div>
+    </SlideOverDrawer>
   );
 }

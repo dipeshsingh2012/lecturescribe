@@ -293,85 +293,42 @@ def extract_calendar_events_from_pdf(
         "Return JSON array of calendar events:"
     )
 
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    def _extract_events_list(raw_str: str) -> Optional[List[Dict[str, Any]]]:
+        parsed = _safe_json_loads(raw_str)
+        if isinstance(parsed, dict) and "events" in parsed:
+            parsed = parsed["events"]
+        return parsed if isinstance(parsed, list) else None
 
-    raw_items: List[Dict[str, Any]] = []
+    def _pdf_multimodal_parts(model_spec) -> List[Dict[str, Any]]:
+        if model_spec.supports_multimodal and len(pdf_bytes) < 6 * 1024 * 1024 and len(extracted_text.strip()) < 500:
+            return [{
+                "inlineData": {
+                    "mimeType": "application/pdf",
+                    "data": base64.b64encode(pdf_bytes).decode("utf-8"),
+                }
+            }]
+        return []
 
-    if gemini_key or groq_key:
-        est_tokens = max(500, (len(system_prompt) + len(user_prompt)) // 4)
-        candidates = llm_router.get_candidate_models(TaskType.QUIZ, est_tokens=est_tokens)
-
-        for model_spec in candidates:
-            model_name = model_spec.name
-            if model_spec.provider == "gemini" and gemini_key:
-                try:
-                    api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
-                    user_parts: List[Dict[str, Any]] = [{"text": user_prompt}]
-                    # Attach raw PDF for multimodal vision when text extraction is sparse or table-heavy (< 6MB)
-                    if model_spec.supports_multimodal and len(pdf_bytes) < 6 * 1024 * 1024 and len(extracted_text.strip()) < 500:
-                        user_parts.insert(
-                            0,
-                            {
-                                "inlineData": {
-                                    "mimeType": "application/pdf",
-                                    "data": base64.b64encode(pdf_bytes).decode("utf-8"),
-                                }
-                            },
-                        )
-
-                    payload = {
-                        "contents": [{"role": "user", "parts": user_parts}],
-                        "systemInstruction": {"parts": [{"text": system_prompt}]},
-                        "generationConfig": {
-                            "temperature": 0.1,
-                            "responseMimeType": "application/json",
-                            "maxOutputTokens": 4096,
-                        },
-                    }
-                    resp = requests.post(api_url, headers={"Content-Type": "application/json"}, json=payload, timeout=50)
-                    if resp.status_code == 200:
-                        cand = (resp.json().get("candidates") or [{}])[0]
-                        parts = (cand.get("content") or {}).get("parts") or []
-                        raw_str = "".join(p.get("text", "") for p in parts).strip()
-                        parsed = _safe_json_loads(raw_str)
-                        if isinstance(parsed, dict) and "events" in parsed:
-                            parsed = parsed["events"]
-                        if isinstance(parsed, list):
-                            llm_router.record_success(model_name)
-                            raw_items = parsed
-                            break
-                    llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-                except Exception as e:
-                    llm_router.record_error(model_name, 500, str(e))
-                    logger.warning(f"[Calendar PDF Gemini Notice] ({model_name}): {e}")
-
-            elif model_spec.provider == "groq" and groq_key and len(extracted_text.strip()) > 20:
-                try:
-                    headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
-                    payload = {
-                        "model": model_name,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt[:18000]},
-                        ],
-                        "temperature": 0.1,
-                        "max_tokens": 3000,
-                    }
-                    resp = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=45)
-                    if resp.status_code == 200:
-                        raw_str = resp.json()["choices"][0]["message"]["content"].strip()
-                        parsed = _safe_json_loads(raw_str)
-                        if isinstance(parsed, dict) and "events" in parsed:
-                            parsed = parsed["events"]
-                        if isinstance(parsed, list):
-                            llm_router.record_success(model_name)
-                            raw_items = parsed
-                            break
-                    llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-                except Exception as e:
-                    llm_router.record_error(model_name, 500, str(e))
-                    logger.warning(f"[Calendar PDF Groq Notice] ({model_name}): {e}")
+    raw_items: List[Dict[str, Any]] = llm_router.invoke_chat(
+        TaskType.QUIZ,
+        system_prompt,
+        user_prompt,
+        est_tokens=max(500, (len(system_prompt) + len(user_prompt)) // 4),
+        json_mode=True,
+        groq_json_mode=False,
+        temperature=0.1,
+        max_tokens=4096,
+        groq_max_tokens=3000,
+        timeout=50,
+        groq_timeout=45,
+        groq_user_prompt=user_prompt[:18000],
+        gemini_extra_parts_fn=_pdf_multimodal_parts,
+        skip_model_fn=lambda spec: spec.provider == "groq" and len(extracted_text.strip()) <= 20,
+        validate_and_parse=lambda raw, _spec: _extract_events_list(raw),
+        post_fn=lambda *a, **kw: requests.post(*a, **kw),
+        log_prefix="[Calendar PDF]",
+        log_fn=logger.warning,
+    ) or []
 
     if not raw_items:
         raw_items = _deterministic_pdf_fallback_extract(
@@ -516,66 +473,28 @@ def extract_calendar_events_from_transcript(
         "JSON output:"
     )
 
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    raw_items: List[Dict[str, Any]] = []
+    def _parse_transcript_events(raw_str: str) -> Optional[List[Dict[str, Any]]]:
+        parsed = _safe_json_loads(raw_str)
+        return parsed if isinstance(parsed, list) else None
 
-    if gemini_key or groq_key:
-        est_tokens = max(400, (len(system_prompt) + len(user_prompt)) // 4)
-        candidates = llm_router.get_candidate_models(TaskType.QUIZ, est_tokens=est_tokens)
-        for model_spec in candidates:
-            model_name = model_spec.name
-            if model_spec.provider == "gemini" and gemini_key:
-                try:
-                    api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
-                    payload = {
-                        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                        "systemInstruction": {"parts": [{"text": system_prompt}]},
-                        "generationConfig": {
-                            "temperature": 0.1,
-                            "responseMimeType": "application/json",
-                            "maxOutputTokens": 2048,
-                        },
-                    }
-                    resp = requests.post(api_url, headers={"Content-Type": "application/json"}, json=payload, timeout=45)
-                    if resp.status_code == 200:
-                        cand = (resp.json().get("candidates") or [{}])[0]
-                        parts = (cand.get("content") or {}).get("parts") or []
-                        raw_str = "".join(p.get("text", "") for p in parts).strip()
-                        parsed = _safe_json_loads(raw_str)
-                        if isinstance(parsed, list):
-                            llm_router.record_success(model_name)
-                            raw_items = parsed
-                            break
-                    llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-                except Exception as e:
-                    llm_router.record_error(model_name, 500, str(e))
-                    logger.warning(f"[Transcript Calendar Gemini Notice] ({model_name}): {e}")
-
-            elif model_spec.provider == "groq" and groq_key:
-                try:
-                    headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
-                    payload = {
-                        "model": model_name,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt[:18000]},
-                        ],
-                        "temperature": 0.1,
-                        "max_tokens": 2048,
-                    }
-                    resp = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=45)
-                    if resp.status_code == 200:
-                        raw_str = resp.json()["choices"][0]["message"]["content"].strip()
-                        parsed = _safe_json_loads(raw_str)
-                        if isinstance(parsed, list):
-                            llm_router.record_success(model_name)
-                            raw_items = parsed
-                            break
-                    llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-                except Exception as e:
-                    llm_router.record_error(model_name, 500, str(e))
-                    logger.warning(f"[Transcript Calendar Groq Notice] ({model_name}): {e}")
+    raw_items: List[Dict[str, Any]] = llm_router.invoke_chat(
+        TaskType.QUIZ,
+        system_prompt,
+        user_prompt,
+        est_tokens=max(400, (len(system_prompt) + len(user_prompt)) // 4),
+        json_mode=True,
+        groq_json_mode=False,
+        temperature=0.1,
+        max_tokens=2048,
+        groq_max_tokens=2048,
+        timeout=45,
+        groq_timeout=45,
+        groq_user_prompt=user_prompt[:18000],
+        validate_and_parse=lambda raw, _spec: _parse_transcript_events(raw),
+        post_fn=lambda *a, **kw: requests.post(*a, **kw),
+        log_prefix="[Transcript Calendar]",
+        log_fn=logger.warning,
+    ) or []
 
     normalized_events: List[Dict[str, Any]] = []
     for idx, item in enumerate(raw_items):

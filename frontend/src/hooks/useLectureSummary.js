@@ -1,6 +1,18 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { API_BASE } from '../utils/constants';
 
+function hasUsableSummary(summariesObj) {
+  if (!summariesObj || typeof summariesObj !== 'object') return false;
+  const candidate =
+    summariesObj.comprehensive ||
+    summariesObj['15_min'] ||
+    Object.values(summariesObj)[0];
+  return Boolean(
+    candidate &&
+    (candidate.markdownText?.trim() || candidate.submissionText?.trim())
+  );
+}
+
 export default function useLectureSummary(activeData, userEmail = null) {
   const videoId = activeData?.videoId || activeData?.video_id || '';
   const email = userEmail || activeData?.user_email || null;
@@ -19,45 +31,18 @@ export default function useLectureSummary(activeData, userEmail = null) {
   const inFlightGenerateRef = useRef(null);
   const inFlightShortRef = useRef(null);
   const currentVideoIdRef = useRef(null);
+  const autoTriggeredKeyRef = useRef(null);
 
   const transcriptAvailable = activeData?.transcript_available !== false &&
     Array.isArray(activeData?.cues) &&
     activeData.cues.some(c => String(c?.text || '').trim().length > 0);
-
-  const fetchSummaries = useCallback(async (vid = videoId, forceEmail = email) => {
-    if (!vid || vid === 'active') {
-      setSummaries({});
-      return;
-    }
-
-    const inFlightKey = `${vid}:${forceEmail || ''}`;
-    if (inFlightFetchRef.current === inFlightKey) return;
-    inFlightFetchRef.current = inFlightKey;
-    setLoading(true);
-    setError(null);
-
-    try {
-      const emailParam = forceEmail ? `&user_email=${encodeURIComponent(forceEmail)}` : '';
-      const res = await fetch(`${API_BASE}/api/summary/lecture?video_id=${encodeURIComponent(vid)}${emailParam}`);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch summaries (status ${res.status})`);
-      }
-      const data = await res.json();
-      setSummaries(data.summaries || {});
-    } catch (err) {
-      console.warn('Could not fetch lecture summaries:', err);
-      setError(err.message || 'Failed to load summaries');
-    } finally {
-      if (inFlightFetchRef.current === inFlightKey) {
-        inFlightFetchRef.current = null;
-      }
-      setLoading(false);
-    }
-  }, [videoId, email]);
+  const transcriptAvailableRef = useRef(transcriptAvailable);
+  transcriptAvailableRef.current = transcriptAvailable;
+  const prevTranscriptAvailableRef = useRef(transcriptAvailable);
 
   const generateSummary = useCallback(async (summaryType = activeSummaryType, bypassCache = true) => {
     if (!videoId || videoId === 'active') return;
-    if (!transcriptAvailable) {
+    if (!transcriptAvailableRef.current) {
       setError('Transcript unavailable for this lecture');
       return;
     }
@@ -119,7 +104,55 @@ export default function useLectureSummary(activeData, userEmail = null) {
       }
       setGenerating(false);
     }
-  }, [videoId, activeSummaryType, transcriptAvailable, activeData, email]);
+  }, [videoId, activeSummaryType, activeData, email]);
+
+  const generateSummaryRef = useRef(generateSummary);
+  generateSummaryRef.current = generateSummary;
+
+  const fetchSummaries = useCallback(async (vid = videoId, forceEmail = email) => {
+    if (!vid || vid === 'active') {
+      setSummaries({});
+      return;
+    }
+
+    const inFlightKey = `${vid}:${forceEmail || ''}`;
+    if (inFlightFetchRef.current === inFlightKey) return;
+    inFlightFetchRef.current = inFlightKey;
+    setLoading(true);
+    setError(null);
+
+    let shouldAutoGenerate = false;
+    try {
+      const emailParam = forceEmail ? `&user_email=${encodeURIComponent(forceEmail)}` : '';
+      const res = await fetch(`${API_BASE}/api/summary/lecture?video_id=${encodeURIComponent(vid)}${emailParam}`);
+      if (!res.ok) {
+        throw new Error(`Failed to fetch summaries (status ${res.status})`);
+      }
+      const data = await res.json();
+      const fetched = data.summaries || {};
+      setSummaries(fetched);
+      if (
+        !hasUsableSummary(fetched) &&
+        transcriptAvailableRef.current &&
+        autoTriggeredKeyRef.current !== inFlightKey
+      ) {
+        autoTriggeredKeyRef.current = inFlightKey;
+        shouldAutoGenerate = true;
+      }
+    } catch (err) {
+      console.warn('Could not fetch lecture summaries:', err);
+      setError(err.message || 'Failed to load summaries');
+    } finally {
+      if (inFlightFetchRef.current === inFlightKey) {
+        inFlightFetchRef.current = null;
+      }
+      setLoading(false);
+    }
+
+    if (shouldAutoGenerate && currentVideoIdRef.current === inFlightKey) {
+      void generateSummaryRef.current('comprehensive', false);
+    }
+  }, [videoId, email]);
 
   // Synchronize on video or email change
   useEffect(() => {
@@ -127,14 +160,26 @@ export default function useLectureSummary(activeData, userEmail = null) {
       const fetchKey = `${videoId}:${email || ''}`;
       if (currentVideoIdRef.current !== fetchKey) {
         currentVideoIdRef.current = fetchKey;
+        autoTriggeredKeyRef.current = null;
         fetchSummaries(videoId, email);
       }
     } else {
       currentVideoIdRef.current = null;
+      autoTriggeredKeyRef.current = null;
       setSummaries({});
       setError(null);
     }
   }, [videoId, email, fetchSummaries]);
+
+  // Re-fetch (and auto-generate if still missing) when transcript becomes available after Whisper transcription
+  useEffect(() => {
+    const becameAvailable = !prevTranscriptAvailableRef.current && transcriptAvailable;
+    prevTranscriptAvailableRef.current = transcriptAvailable;
+    if (becameAvailable && videoId && videoId !== 'active') {
+      autoTriggeredKeyRef.current = null;
+      fetchSummaries(videoId, email);
+    }
+  }, [transcriptAvailable, videoId, email, fetchSummaries]);
 
   const copyText = useCallback((text, field = 'submission') => {
     if (!text) return;

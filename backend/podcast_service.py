@@ -47,6 +47,14 @@ def _call_slm(prompt: str, temperature: float = 0.3, max_tokens: int = 2048) -> 
     if not gemini_key:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
 
+    from backend.llm_audit import (
+        classify_exception,
+        classify_http_status,
+        extract_gemini_metadata,
+        extract_response_headers,
+        record_llm_event,
+    )
+
     model = "gemini-flash-lite-latest"
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
     payload = {
@@ -54,18 +62,104 @@ def _call_slm(prompt: str, temperature: float = 0.3, max_tokens: int = 2048) -> 
         "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens}
     }
 
-    resp = requests.post(url, json=payload, timeout=45)
+    t0 = time.perf_counter()
+    try:
+        resp = requests.post(url, json=payload, timeout=45)
+    except Exception as exc:
+        latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+        err_status, http_code, err_type = classify_exception(exc)
+        record_llm_event(
+            provider="gemini",
+            model_name=model,
+            task_type="podcast_script",
+            caller="podcast_service._call_slm",
+            status=err_status,
+            http_status_code=http_code,
+            error_type=err_type,
+            error_message=str(exc),
+            latency_ms=latency_ms,
+            timeout_sec=45,
+            prompt_chars=len(prompt),
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        raise
+
+    latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
     if resp.status_code != 200:
+        record_llm_event(
+            provider="gemini",
+            model_name=model,
+            task_type="podcast_script",
+            caller="podcast_service._call_slm",
+            status=classify_http_status(resp.status_code),
+            http_status_code=resp.status_code,
+            error_message=resp.text[:500],
+            latency_ms=latency_ms,
+            timeout_sec=45,
+            prompt_chars=len(prompt),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            extra_metadata={"headers": extract_response_headers(getattr(resp, "headers", None))},
+        )
         raise RuntimeError(f"Gemini SLM ({model}) returned error {resp.status_code}: {resp.text[:200]}")
 
-    candidates = resp.json().get("candidates") or []
+    resp_json = resp.json()
+    gmeta = extract_gemini_metadata(resp_json, getattr(resp, "headers", None))
+    candidates = resp_json.get("candidates") or []
     if not candidates:
+        record_llm_event(
+            provider="gemini",
+            model_name=model,
+            task_type="podcast_script",
+            caller="podcast_service._call_slm",
+            status="empty_response",
+            http_status_code=200,
+            error_message="Gemini SLM returned no candidates.",
+            latency_ms=latency_ms,
+            timeout_sec=45,
+            prompt_chars=len(prompt),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **gmeta,
+        )
         raise RuntimeError("Gemini SLM returned no candidates.")
     parts = candidates[0].get("content", {}).get("parts") or []
     if not parts or not parts[0].get("text"):
+        record_llm_event(
+            provider="gemini",
+            model_name=model,
+            task_type="podcast_script",
+            caller="podcast_service._call_slm",
+            status="empty_response",
+            http_status_code=200,
+            error_message="Gemini SLM returned empty text response.",
+            latency_ms=latency_ms,
+            timeout_sec=45,
+            prompt_chars=len(prompt),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **gmeta,
+        )
         raise RuntimeError("Gemini SLM returned empty text response.")
 
-    return parts[0]["text"].strip()
+    text_out = parts[0]["text"].strip()
+    record_llm_event(
+        provider="gemini",
+        model_name=model,
+        task_type="podcast_script",
+        caller="podcast_service._call_slm",
+        status="success",
+        http_status_code=200,
+        latency_ms=latency_ms,
+        timeout_sec=45,
+        prompt_chars=len(prompt),
+        response_chars=len(text_out),
+        temperature=temperature,
+        max_tokens=max_tokens,
+        **gmeta,
+    )
+    return text_out
 
 
 def slm_write_podcast_script(title: str, text: str, mode: str = "study") -> str:

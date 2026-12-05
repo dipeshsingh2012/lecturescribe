@@ -14,6 +14,7 @@ import {
 import { API_BASE } from '../../utils/constants';
 import { formatSecondsToTimestamp } from '../../utils/formatters';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
+import SlideOverDrawer from '../common/SlideOverDrawer';
 
 export default function TranscriptReviewDrawer({
   open,
@@ -95,95 +96,49 @@ export default function TranscriptReviewDrawer({
   const formatSeconds = formatSecondsToTimestamp;
 
   return (
-    <div style={{
-      position: 'absolute',
-      inset: 0,
-      zIndex: 50,
-      background: 'var(--panel-bg)',
-      display: 'flex',
-      flexDirection: 'column',
-      borderLeft: '1px solid var(--border-color)',
-      boxShadow: '-4px 0 20px rgba(0, 0, 0, 0.15)',
-      overflow: 'hidden'
-    }}>
-      {/* Header */}
-      <div style={{
-        padding: '12px 16px',
-        borderBottom: '1px solid var(--border-color)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        background: 'var(--card-bg)'
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <Sparkles size={17} color="var(--theme-primary)" />
-          <span style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary)' }}>
-            AI Transcript Review
-          </span>
-          <span style={{
-            fontSize: '0.72rem',
-            padding: '2px 8px',
-            borderRadius: '12px',
-            background: 'var(--highlight-bg)',
-            color: 'var(--theme-primary)',
-            fontWeight: 600
-          }}>
-            {pendingSuggestions.length} pending
-          </span>
-          <ResponseTimeBadge ms={reviewJob?.responseTimeMs || reviewJob?.response_time_ms} />
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          {onTriggerReview && (
-            <button
-              onClick={onTriggerReview}
-              disabled={reviewLoading}
-              title="Run AI Review on Transcript"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-                padding: '4px 10px',
-                borderRadius: '6px',
-                background: 'var(--theme-primary)',
-                color: '#fff',
-                border: 'none',
-                fontSize: '0.74rem',
-                fontWeight: 600,
-                cursor: reviewLoading ? 'not-allowed' : 'pointer',
-                opacity: reviewLoading ? 0.7 : 1
-              }}
-            >
-              {reviewLoading ? (
-                <>
-                  <Loader2 size={12} className="loading-pulse" />
-                  <span>Reviewing...</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles size={12} />
-                  <span>{suggestions.length > 0 ? 'Re-run Review' : 'Run Review'}</span>
-                </>
-              )}
-            </button>
-          )}
+    <SlideOverDrawer
+      icon={<Sparkles size={17} color="var(--theme-primary)" />}
+      title="AI Transcript Review"
+      countBadge={`${pendingSuggestions.length} pending`}
+      headerBadge={<ResponseTimeBadge ms={reviewJob?.responseTimeMs || reviewJob?.response_time_ms} />}
+      onClose={onClose}
+      closeAriaLabel="Close Review Panel"
+      headerActions={
+        onTriggerReview && (
           <button
-            onClick={onClose}
-            aria-label="Close Review Panel"
+            onClick={onTriggerReview}
+            disabled={reviewLoading}
+            title="Run AI Review on Transcript"
             style={{
-              background: 'transparent',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '5px',
+              padding: '4px 10px',
+              borderRadius: '6px',
+              background: 'var(--theme-primary)',
+              color: '#fff',
               border: 'none',
-              color: 'var(--text-secondary)',
-              cursor: 'pointer',
-              padding: '4px',
-              borderRadius: '4px',
-              display: 'flex',
-              alignItems: 'center'
+              fontSize: '0.74rem',
+              fontWeight: 600,
+              cursor: reviewLoading ? 'not-allowed' : 'pointer',
+              opacity: reviewLoading ? 0.7 : 1
             }}
           >
-            <X size={17} />
+            {reviewLoading ? (
+              <>
+                <Loader2 size={12} className="loading-pulse" />
+                <span>Reviewing...</span>
+              </>
+            ) : (
+              <>
+                <Sparkles size={12} />
+                <span>{suggestions.length > 0 ? 'Re-run Review' : 'Run Review'}</span>
+              </>
+            )}
           </button>
-        </div>
-      </div>
+        )
+      }
+    >
 
       {/* Content */}
       <div style={{
@@ -472,6 +427,6 @@ export default function TranscriptReviewDrawer({
           })
         )}
       </div>
-    </div>
+    </SlideOverDrawer>
   );
 }

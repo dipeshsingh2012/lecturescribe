@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import MarkdownWithTimestamps from '../common/MarkdownWithTimestamps';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
+import DetailedExplanationAccordion from '../common/DetailedExplanationAccordion';
 import { formatSecondsToTimestamp } from '../../utils/formatters';
 import PastQuizzesAccordion from './quiz/PastQuizzesAccordion';
 import QuizBriefingCard from './quiz/QuizBriefingCard';
@@ -1113,9 +1114,9 @@ export default function CourseQuiz({
 
             {/* Detailed AI Explanation Accordion (Only displayed when entire quiz is completed) */}
             {isGradedReview && isAnswered && (
-              <Accordion
+              <DetailedExplanationAccordion
                 expanded={expandedExplanation[currentQ.id] || false}
-                onChange={(e, isExpanded) => {
+                onToggle={(e, isExpanded) => {
                   if (typeof setExpandedExplanation === 'function') {
                     setExpandedExplanation(prev => ({ ...prev, [currentQ.id]: isExpanded }));
                   }
@@ -1125,83 +1126,20 @@ export default function CourseQuiz({
                     }
                   }
                 }}
-                sx={{
-                  mt: 2.5,
-                  bgcolor: 'rgba(99, 102, 241, 0.05)',
-                  border: `1px solid ${cardBorder}`,
-                  borderRadius: 1.5,
-                  '&:before': { display: 'none' },
-                  boxShadow: 'none'
-                }}
-              >
-                <AccordionSummary
-                  expandIcon={<ChevronDown size={18} />}
-                  sx={{
-                    minHeight: 48,
-                    '& .MuiAccordionSummary-content': {
-                      margin: '12px 0',
-                      alignItems: 'center'
-                    }
-                  }}
-                >
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flex: 1 }}>
-                    <BookOpen size={18} color={primaryColor} />
-                    <Typography
-                      variant="subtitle2"
-                      sx={{
-                        fontWeight: 700,
-                        color: textPrimary,
-                        fontSize: '0.9rem'
-                      }}
-                    >
-                      Detailed AI Explanation
-                    </Typography>
-                    {explanationLoading[currentQ.id] && (
-                      <CircularProgress size={14} sx={{ color: primaryColor }} />
-                    )}
-                    {detailedExplanations[currentQ.id] && !explanationLoading[currentQ.id] && (
-                      <>
-                        <Chip
-                          label="Ready"
-                          size="small"
-                          sx={{
-                            height: 20,
-                            fontSize: '0.65rem',
-                            fontWeight: 700,
-                            bgcolor: 'rgba(16, 185, 129, 0.15)',
-                            color: '#10b981'
-                          }}
-                        />
-                        <ResponseTimeBadge ms={explanationResponseTimes[currentQ.id]} />
-                      </>
-                    )}
-                  </Box>
-                </AccordionSummary>
-                <AccordionDetails sx={{ pt: 0 }}>
-                  <Divider sx={{ mb: 2, borderColor: cardBorder }} />
-                  {explanationLoading[currentQ.id] ? (
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, py: 2 }}>
-                      <CircularProgress size={20} sx={{ color: primaryColor }} />
-                      <Typography variant="body2" sx={{ color: textSecondary }}>
-                        Generating detailed explanation with cross-lecture context and transcript proofs...
-                      </Typography>
-                    </Box>
-                  ) : detailedExplanations[currentQ.id] ? (
-                    <Box sx={{ color: textPrimary, fontSize: '0.9rem', lineHeight: 1.7 }}>
-                      <MarkdownWithTimestamps
-                        content={detailedExplanations[currentQ.id]}
-                        text={detailedExplanations[currentQ.id]}
-                        onTimestampClick={(ts) => handleSelectLecture && handleSelectLecture(currentQ.lecture_id, courseName, ts)}
-                        onCueClick={(ts) => handleSelectLecture && handleSelectLecture(currentQ.lecture_id, courseName, ts)}
-                      />
-                    </Box>
-                  ) : (
-                    <Typography variant="body2" sx={{ color: textSecondary, fontStyle: 'italic' }}>
-                      Click to generate a comprehensive explanation using lecture transcript, cross-lecture context, and academic formulas.
-                    </Typography>
-                  )}
-                </AccordionDetails>
-              </Accordion>
+                title="Detailed AI Explanation"
+                loading={explanationLoading[currentQ.id]}
+                explanationText={detailedExplanations[currentQ.id]}
+                responseTimeMs={explanationResponseTimes[currentQ.id]}
+                loadingMessage="Generating detailed explanation with cross-lecture context and transcript proofs..."
+                emptyMessage="Click to generate a comprehensive explanation using lecture transcript, cross-lecture context, and academic formulas."
+                onTimestampClick={(ts) => handleSelectLecture && handleSelectLecture(currentQ.lecture_id, courseName, ts)}
+                onCueClick={(ts) => handleSelectLecture && handleSelectLecture(currentQ.lecture_id, courseName, ts)}
+                mt={2.5}
+                primaryColor={primaryColor}
+                textPrimary={textPrimary}
+                textSecondary={textSecondary}
+                cardBorder={cardBorder}
+              />
             )}
 
             {/* Question Quality Feedback & Calibration (visible during review/results) */}

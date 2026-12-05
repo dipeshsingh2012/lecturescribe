@@ -179,92 +179,28 @@ export default function MobileBottomNav({
           </Box>
 
           <Box sx={{ overflowY: 'auto', p: 1.5 }}>
-            <Typography variant="caption" sx={{ fontWeight: 800, color: palette.textSecondary, px: 1, py: 0.5, display: 'block', textTransform: 'uppercase', letterSpacing: 0.5 }}>
-              Study & Assessment
-            </Typography>
-            <List dense disablePadding sx={{ mb: 1.5 }}>
-              {studyTools.map((item) => {
-                const Icon = item.icon;
-                const isSelected = courseViewTab === item.id;
-                return (
-                  <ListItemButton
-                    key={item.id}
-                    onClick={() => handleSelectSecondaryTab(item.id)}
-                    sx={{
-                      borderRadius: 2,
-                      mb: 0.5,
-                      bgcolor: isSelected ? 'var(--highlight-bg)' : 'transparent',
-                      color: isSelected ? palette.primary : palette.textPrimary
-                    }}
-                  >
-                    <ListItemIcon sx={{ minWidth: 36, color: isSelected ? palette.primary : palette.textSecondary }}>
-                      <Icon size={18} />
-                    </ListItemIcon>
-                    <ListItemText
-                      primary={
-                        <Typography sx={{ fontWeight: isSelected ? 800 : 600, fontSize: '0.85rem' }}>
-                          {item.label}
-                        </Typography>
-                      }
-                      secondary={
-                        <Typography sx={{ fontSize: '0.72rem', color: palette.textSecondary }}>
-                          {item.desc}
-                        </Typography>
-                      }
-                    />
-                  </ListItemButton>
-                );
-              })}
-            </List>
-
-            <Divider sx={{ my: 1, borderColor: palette.cardBorder }} />
-
-            <Typography variant="caption" sx={{ fontWeight: 800, color: palette.textSecondary, px: 1, py: 0.5, display: 'block', textTransform: 'uppercase', letterSpacing: 0.5 }}>
-              Community & Mastery
-            </Typography>
-            <List dense disablePadding sx={{ mb: 1.5 }}>
-              {collabTools.map((item) => {
-                const Icon = item.icon;
-                const isSelected = courseViewTab === item.id;
-                return (
-                  <ListItemButton
-                    key={item.id}
-                    onClick={() => handleSelectSecondaryTab(item.id)}
-                    sx={{
-                      borderRadius: 2,
-                      mb: 0.5,
-                      bgcolor: isSelected ? 'var(--highlight-bg)' : 'transparent',
-                      color: isSelected ? palette.primary : palette.textPrimary
-                    }}
-                  >
-                    <ListItemIcon sx={{ minWidth: 36, color: isSelected ? palette.primary : palette.textSecondary }}>
-                      <Icon size={18} />
-                    </ListItemIcon>
-                    <ListItemText
-                      primary={
-                        <Typography sx={{ fontWeight: isSelected ? 800 : 600, fontSize: '0.85rem' }}>
-                          {item.label}
-                        </Typography>
-                      }
-                      secondary={
-                        <Typography sx={{ fontSize: '0.72rem', color: palette.textSecondary }}>
-                          {item.desc}
-                        </Typography>
-                      }
-                    />
-                  </ListItemButton>
-                );
-              })}
-            </List>
-
-            {isTutor && (
-              <>
-                <Divider sx={{ my: 1, borderColor: palette.cardBorder }} />
-                <Typography variant="caption" sx={{ fontWeight: 800, color: '#10b981', px: 1, py: 0.5, display: 'block', textTransform: 'uppercase', letterSpacing: 0.5 }}>
-                  Instructor Tools (Tutor Only)
+            {[
+              { key: 'study', heading: 'Study & Assessment', items: studyTools, iconColor: palette.textSecondary, dividerAfter: true },
+              { key: 'collab', heading: 'Community & Mastery', items: collabTools, iconColor: palette.textSecondary, dividerAfter: isTutor },
+              ...(isTutor ? [{ key: 'tutor', heading: 'Instructor Tools (Tutor Only)', items: tutorTools, headingColor: '#10b981', iconColor: '#10b981', dividerAfter: false }] : [])
+            ].map((section) => (
+              <React.Fragment key={section.key}>
+                <Typography
+                  variant="caption"
+                  sx={{
+                    fontWeight: 800,
+                    color: section.headingColor || palette.textSecondary,
+                    px: 1,
+                    py: 0.5,
+                    display: 'block',
+                    textTransform: 'uppercase',
+                    letterSpacing: 0.5
+                  }}
+                >
+                  {section.heading}
                 </Typography>
-                <List dense disablePadding>
-                  {tutorTools.map((item) => {
+                <List dense disablePadding sx={section.dividerAfter ? { mb: 1.5 } : undefined}>
+                  {section.items.map((item) => {
                     const Icon = item.icon;
                     const isSelected = courseViewTab === item.id;
                     return (
@@ -278,7 +214,7 @@ export default function MobileBottomNav({
                           color: isSelected ? palette.primary : palette.textPrimary
                         }}
                       >
-                        <ListItemIcon sx={{ minWidth: 36, color: isSelected ? palette.primary : '#10b981' }}>
+                        <ListItemIcon sx={{ minWidth: 36, color: isSelected ? palette.primary : section.iconColor }}>
                           <Icon size={18} />
                         </ListItemIcon>
                         <ListItemText
@@ -297,8 +233,9 @@ export default function MobileBottomNav({
                     );
                   })}
                 </List>
-              </>
-            )}
+                {section.dividerAfter && <Divider sx={{ my: 1, borderColor: palette.cardBorder }} />}
+              </React.Fragment>
+            ))}
           </Box>
         </Drawer>
       </>

@@ -72,67 +72,35 @@ def _call_gemini_or_llm(prompt: str, audio_bytes: Optional[bytes] = None, mime_t
     Call Google Gemini API (or fallback LLM) with text and optional multimodal audio.
     """
     from backend.llm_router import llm_router, TaskType
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
 
-    candidates = llm_router.get_candidate_models(TaskType.CORRECTION, multimodal=bool(audio_bytes))
-
-    for model_spec in candidates:
-        model_name = model_spec.name
-        if model_spec.provider == "gemini" and gemini_key:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
-            parts: List[Dict[str, Any]] = [{"text": prompt}]
-
-            if audio_bytes:
-                b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
-                parts.insert(0, {
-                    "inline_data": {
-                        "mime_type": mime_type,
-                        "data": b64_audio
-                    }
-                })
-
-            payload = {
-                "contents": [{"parts": parts}],
-                "generationConfig": {
-                    "temperature": 0.2,
-                    "maxOutputTokens": 2048
-                }
+    def _audio_parts(_spec) -> List[Dict[str, Any]]:
+        if not audio_bytes:
+            return []
+        return [{
+            "inline_data": {
+                "mime_type": mime_type,
+                "data": base64.b64encode(audio_bytes).decode("utf-8"),
             }
-            try:
-                resp = requests.post(url, json=payload, timeout=45)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    candidates_resp = data.get("candidates") or []
-                    if candidates_resp:
-                        content_parts = candidates_resp[0].get("content", {}).get("parts") or []
-                        if content_parts:
-                            llm_router.record_success(model_name)
-                            return content_parts[0].get("text", "")
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                print(f"[TranscriptCorrection] Gemini {model_name} call warning: {e}")
+        }]
 
-        elif model_spec.provider == "groq" and groq_key and not audio_bytes:
-            try:
-                url = "https://api.groq.com/openai/v1/chat/completions"
-                headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
-                payload = {
-                    "model": model_name,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.2,
-                    "max_tokens": 2048
-                }
-                resp = requests.post(url, headers=headers, json=payload, timeout=30)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    llm_router.record_success(model_name)
-                    return data["choices"][0]["message"]["content"]
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                print(f"[TranscriptCorrection] Groq {model_name} fallback notice: {e}")
+    raw = llm_router.invoke_chat(
+        TaskType.CORRECTION,
+        "",
+        prompt,
+        multimodal=bool(audio_bytes),
+        temperature=0.2,
+        max_tokens=2048,
+        groq_max_tokens=2048,
+        timeout=45,
+        groq_timeout=30,
+        gemini_extra_parts_fn=_audio_parts,
+        skip_model_fn=lambda spec: spec.provider == "groq" and bool(audio_bytes),
+        post_fn=lambda *a, **kw: requests.post(*a, **kw),
+        log_prefix="[TranscriptCorrection]",
+        log_fn=print,
+    )
+    if raw is not None:
+        return raw
 
     # Mock / heuristics fallback if no external keys configured
     return json.dumps({"suggestions": []})

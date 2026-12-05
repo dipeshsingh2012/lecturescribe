@@ -34,7 +34,11 @@ import {
   Copy,
   Check,
   Cpu,
-  Play
+  Play,
+  ShieldCheck,
+  AlertTriangle,
+  ExternalLink,
+  X
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkMath from 'remark-math';
@@ -49,6 +53,7 @@ import {
 } from '../../utils/notebookUtils';
 import ColabNotebookEditor from './ColabNotebookEditor';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
+import ResponseIdBadge from '../common/ResponseIdBadge';
 
 export default function AssignmentStudio({
   courseName = 'Active Course',
@@ -91,6 +96,7 @@ export default function AssignmentStudio({
   const [pdfBlobName, setPdfBlobName] = useState(null);
   const [availableModels, setAvailableModels] = useState([]);
   const [selectedModel, setSelectedModel] = useState('');
+  const [refreshingModels, setRefreshingModels] = useState(false);
 
   // UI state
   const [loadingSession, setLoadingSession] = useState(false);
@@ -98,6 +104,9 @@ export default function AssignmentStudio({
   const [messageInput, setMessageInput] = useState('');
   const [compilingPdf, setCompilingPdf] = useState(false);
   const [compilingIpynb, setCompilingIpynb] = useState(false);
+  const [verifyingContent, setVerifyingContent] = useState(false);
+  const [verificationReport, setVerificationReport] = useState(null);
+  const [showVerificationPanel, setShowVerificationPanel] = useState(false);
   const [isExecutingApproved, setIsExecutingApproved] = useState(false);
   const [pdfDownloadUrl, setPdfDownloadUrl] = useState(null);
   const [ipynbDownloadUrl, setIpynbDownloadUrl] = useState(null);
@@ -220,23 +229,33 @@ export default function AssignmentStudio({
     } catch (e) {}
   };
 
-  // Load available LLM models discovered dynamically from Redis/backend
+  // Load or refresh available LLM models discovered dynamically from Redis/backend
+  const fetchAvailableModels = async (refresh = false) => {
+    if (refresh) setRefreshingModels(true);
+    try {
+      const url = refresh
+        ? `${API_BASE}/api/llm/available-models?refresh=true`
+        : `${API_BASE}/api/llm/available-models`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error('Could not fetch models');
+      const data = await res.json();
+      if (data.status === 'success' && Array.isArray(data.models)) {
+        setAvailableModels(data.models);
+        setSelectedModel((prev) => {
+          if (prev && data.models.some((m) => m.id === prev)) return prev;
+          return data.recommended_model || data.models[0]?.id || 'gemini-4-hydrogen';
+        });
+      }
+    } catch (err) {
+      console.warn('Could not fetch available LLM models, using default:', err);
+      setSelectedModel((prev) => prev || 'gemini-4-hydrogen');
+    } finally {
+      if (refresh) setRefreshingModels(false);
+    }
+  };
+
   useEffect(() => {
-    fetch(`${API_BASE}/api/llm/available-models`)
-      .then((res) => {
-        if (!res.ok) throw new Error('Could not fetch models');
-        return res.json();
-      })
-      .then((data) => {
-        if (data.status === 'success' && Array.isArray(data.models)) {
-          setAvailableModels(data.models);
-          setSelectedModel((prev) => prev || data.recommended_model || data.models[0]?.id || 'gemini-3.8-flash');
-        }
-      })
-      .catch((err) => {
-        console.warn('Could not fetch available LLM models, using default:', err);
-        setSelectedModel((prev) => prev || 'gemini-3.8-flash');
-      });
+    fetchAvailableModels(false);
   }, []);
 
   // Flush any pending draft autosave immediately to backend
@@ -557,6 +576,63 @@ export default function AssignmentStudio({
     await handleSendMessage('Generate First Draft', 'generate_draft');
   };
 
+  // Verify content authenticity & citation grounding
+  const handleVerifyContent = async () => {
+    if (!sessionId || !courseSlug || !draftMarkdown.trim()) return;
+    setVerifyingContent(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          draft_markdown: draftMarkdown,
+          model_name: selectedModel || undefined,
+          include_llm_critic: true
+        })
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || 'Content verification failed.');
+      }
+      const data = await res.json();
+      setVerificationReport(data);
+      setShowVerificationPanel(true);
+    } catch (err) {
+      console.error('Content verification error:', err);
+      setErrorMsg(err.message || 'Failed to verify content.');
+    } finally {
+      setVerifyingContent(false);
+    }
+  };
+
+  // Ask Co-Pilot to fix issues surfaced by the verification report
+  const handleFixVerificationIssues = async () => {
+    if (!verificationReport || sendingMessage) return;
+    const parts = [];
+    const orphans = verificationReport.orphan_citations || [];
+    const unverifiedRefs = (verificationReport.references || []).filter((r) => r.status !== 'verified');
+    const flaggedClaims = (verificationReport.claims || []).filter((c) => c.verdict === 'needs_review');
+    const structural = verificationReport.structural_issues || [];
+
+    if (orphans.length > 0) {
+      parts.push(`Orphan inline citations missing from ## References: ${orphans.map((o) => o.raw).join('; ')}`);
+    }
+    if (unverifiedRefs.length > 0) {
+      parts.push(`Unverified bibliography entries (replace with Crossref/OpenAlex-verified DOIs or remove): ${unverifiedRefs.map((r) => r.raw).join(' | ')}`);
+    }
+    if (flaggedClaims.length > 0) {
+      parts.push(`Claims needing verification/correction: ${flaggedClaims.map((c) => `"${c.claim}" (${c.suggested_fix || c.evidence || 'verify source'})`).join(' | ')}`);
+    }
+    if (structural.length > 0) {
+      parts.push(`Structural issues: ${structural.map((s) => s.message).join(' | ')}`);
+    }
+    if (parts.length === 0) return;
+
+    const prompt = `Please audit and fix the following content authenticity issues in the draft without inventing unverified papers:\n- ${parts.join('\n- ')}`;
+    await handleSendMessage(prompt);
+  };
+
   // Compile PDF
   const handleCompilePdf = async () => {
     if (!sessionId || !courseSlug) return;
@@ -815,12 +891,25 @@ export default function AssignmentStudio({
             />
 
             <Box sx={{ mb: 3 }}>
-              <Typography variant="caption" sx={{ fontWeight: 700, color: palette.textSecondary, mb: 0.8, display: 'flex', alignItems: 'center', gap: 0.8 }}>
-                <Cpu size={14} /> AI Model (Discovered dynamically via Redis):
-              </Typography>
+              <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 0.8 }}>
+                <Typography variant="caption" sx={{ fontWeight: 700, color: palette.textSecondary, display: 'flex', alignItems: 'center', gap: 0.8 }}>
+                  <Cpu size={14} /> AI Model (Discovered dynamically via Redis):
+                </Typography>
+                <Tooltip title="Refresh available models from Gemini & Groq">
+                  <IconButton
+                    size="small"
+                    aria-label="Refresh available models"
+                    onClick={() => fetchAvailableModels(true)}
+                    disabled={refreshingModels}
+                    sx={{ p: 0.5, color: palette.textSecondary }}
+                  >
+                    {refreshingModels ? <CircularProgress size={13} /> : <RefreshCw size={13} />}
+                  </IconButton>
+                </Tooltip>
+              </Box>
               <FormControl fullWidth size="small">
                 <Select
-                  value={selectedModel || (availableModels[0]?.id || 'gemini-3.8-flash')}
+                  value={selectedModel || (availableModels[0]?.id || 'gemini-4-hydrogen')}
                   onChange={(e) => setSelectedModel(e.target.value)}
                   sx={{ borderRadius: 2 }}
                 >
@@ -842,7 +931,9 @@ export default function AssignmentStudio({
                     </MenuItem>
                   ))}
                   {availableModels.length === 0 && (
-                    <MenuItem value="gemini-3.8-flash">Gemini 3.8 Flash (Recommended)</MenuItem>
+                    <MenuItem value={selectedModel || 'gemini-4-hydrogen'}>
+                      {selectedModel || 'Gemini 4 Hydrogen (Recommended)'}
+                    </MenuItem>
                   )}
                 </Select>
               </FormControl>
@@ -912,31 +1003,44 @@ export default function AssignmentStudio({
 
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
           {/* Dynamic Model Selector in active studio */}
-          <FormControl size="small" sx={{ minWidth: 190 }}>
-            <Select
-              size="small"
-              value={selectedModel || (availableModels[0]?.id || 'gemini-3.8-flash')}
-              onChange={(e) => setSelectedModel(e.target.value)}
-              sx={{
-                height: 32,
-                fontSize: '0.78rem',
-                fontWeight: 600,
-                borderRadius: 2,
-                bgcolor: 'rgba(0,0,0,0.03)'
-              }}
-            >
-              {availableModels.map((m) => (
-                <MenuItem key={m.id} value={m.id} sx={{ fontSize: '0.8rem' }}>
-                  {m.displayName || m.id}
-                </MenuItem>
-              ))}
-              {availableModels.length === 0 && (
-                <MenuItem value="gemini-3.8-flash" sx={{ fontSize: '0.8rem' }}>
-                  Gemini 3.8 Flash (Recommended)
-                </MenuItem>
-              )}
-            </Select>
-          </FormControl>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+            <FormControl size="small" sx={{ minWidth: 190 }}>
+              <Select
+                size="small"
+                value={selectedModel || (availableModels[0]?.id || 'gemini-4-hydrogen')}
+                onChange={(e) => setSelectedModel(e.target.value)}
+                sx={{
+                  height: 32,
+                  fontSize: '0.78rem',
+                  fontWeight: 600,
+                  borderRadius: 2,
+                  bgcolor: 'rgba(0,0,0,0.03)'
+                }}
+              >
+                {availableModels.map((m) => (
+                  <MenuItem key={m.id} value={m.id} sx={{ fontSize: '0.8rem' }}>
+                    {m.displayName || m.id}
+                  </MenuItem>
+                ))}
+                {availableModels.length === 0 && (
+                  <MenuItem value={selectedModel || 'gemini-4-hydrogen'} sx={{ fontSize: '0.8rem' }}>
+                    {selectedModel || 'Gemini 4 Hydrogen (Recommended)'}
+                  </MenuItem>
+                )}
+              </Select>
+            </FormControl>
+            <Tooltip title="Refresh available models">
+              <IconButton
+                size="small"
+                aria-label="Refresh available models"
+                onClick={() => fetchAvailableModels(true)}
+                disabled={refreshingModels}
+                sx={{ color: palette.textSecondary }}
+              >
+                {refreshingModels ? <CircularProgress size={14} /> : <RefreshCw size={14} />}
+              </IconButton>
+            </Tooltip>
+          </Box>
 
           {/* Preview / Split / Edit Toggle */}
           <Box sx={{ bgcolor: 'rgba(0,0,0,0.04)', borderRadius: 2, p: 0.5, display: 'flex', gap: 0.5 }}>
@@ -1055,6 +1159,25 @@ export default function AssignmentStudio({
             </Button>
           )}
 
+          {/* Verify Content Button */}
+          {draftMarkdown.trim() && (
+            <Button
+              variant="outlined"
+              size="small"
+              disabled={verifyingContent || !draftMarkdown.trim()}
+              onClick={handleVerifyContent}
+              startIcon={verifyingContent ? <CircularProgress size={14} color="inherit" /> : <ShieldCheck size={14} />}
+              sx={{
+                textTransform: 'none',
+                fontWeight: 700,
+                color: '#0f766e',
+                borderColor: '#14b8a6'
+              }}
+            >
+              {verifyingContent ? 'Verifying...' : 'Verify Content'}
+            </Button>
+          )}
+
           {/* Compile PDF Button */}
           <Button
             variant={(showNotebookView || detectedNotebook) ? 'outlined' : 'contained'}
@@ -1145,6 +1268,7 @@ export default function AssignmentStudio({
                     <Typography variant="caption" sx={{ color: palette.textSecondary }}>
                       {isUser ? 'You' : 'Co-Pilot'}
                     </Typography>
+                    {!isUser && <ResponseIdBadge id={msg.request_id || msg.requestId} />}
                     {!isUser && <ResponseTimeBadge ms={msg.response_time_ms || msg.responseTimeMs} />}
                   </Box>
                   <Paper
@@ -1320,6 +1444,143 @@ export default function AssignmentStudio({
               </Typography>
             </Box>
           </Box>
+
+          {/* Content Authenticity & Verification Panel */}
+          {showVerificationPanel && verificationReport && (
+            <Paper
+              elevation={0}
+              data-testid="verification-report-panel"
+              sx={{
+                mx: 2,
+                mt: 2,
+                p: 2,
+                borderRadius: 2,
+                border: `1px solid ${
+                  verificationReport.overall_status === 'verified'
+                    ? '#86efac'
+                    : verificationReport.overall_status === 'warnings'
+                      ? '#fde68a'
+                      : '#fca5a5'
+                }`,
+                bgcolor:
+                  verificationReport.overall_status === 'verified'
+                    ? '#f0fdf4'
+                    : verificationReport.overall_status === 'warnings'
+                      ? '#fffbeb'
+                      : '#fef2f2',
+                maxHeight: 280,
+                overflowY: 'auto'
+              }}
+            >
+              <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1, gap: 1, flexWrap: 'wrap' }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                  {verificationReport.overall_status === 'verified'
+                    ? <ShieldCheck size={16} color="#15803d" />
+                    : <AlertTriangle size={16} color={verificationReport.overall_status === 'warnings' ? '#b45309' : '#b91c1c'} />}
+                  <Typography variant="subtitle2" sx={{ fontWeight: 800 }}>
+                    Content Authenticity Audit &bull; Score: {verificationReport.authenticity_score}/100
+                  </Typography>
+                  <Chip
+                    size="small"
+                    label={
+                      verificationReport.overall_status === 'verified'
+                        ? 'Verified'
+                        : verificationReport.overall_status === 'warnings'
+                          ? 'Warnings'
+                          : 'Issues Found'
+                    }
+                    color={
+                      verificationReport.overall_status === 'verified'
+                        ? 'success'
+                        : verificationReport.overall_status === 'warnings'
+                          ? 'warning'
+                          : 'error'
+                    }
+                    sx={{ height: 20, fontSize: '0.7rem', fontWeight: 700 }}
+                  />
+                </Box>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                  {verificationReport.overall_status !== 'verified' && (
+                    <Button
+                      size="small"
+                      variant="contained"
+                      disabled={sendingMessage}
+                      onClick={handleFixVerificationIssues}
+                      sx={{ textTransform: 'none', fontWeight: 700, fontSize: '0.72rem', py: 0.3, bgcolor: '#b45309', '&:hover': { bgcolor: '#92400e' } }}
+                    >
+                      Ask Co-Pilot to Fix Issues
+                    </Button>
+                  )}
+                  <IconButton size="small" aria-label="Close verification report" onClick={() => setShowVerificationPanel(false)}>
+                    <X size={14} />
+                  </IconButton>
+                </Box>
+              </Box>
+
+              <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', mb: 1.5 }}>
+                <Chip size="small" variant="outlined" label={`Verified Refs: ${verificationReport.summary?.verified_references_count ?? 0}/${verificationReport.summary?.references_count ?? 0}`} sx={{ fontSize: '0.7rem', height: 22 }} />
+                <Chip size="small" variant="outlined" label={`Orphan Citations: ${verificationReport.summary?.orphan_citations_count ?? 0}`} sx={{ fontSize: '0.7rem', height: 22 }} />
+                <Chip size="small" variant="outlined" label={`Flagged Claims: ${verificationReport.summary?.flagged_claims_count ?? 0}/${verificationReport.summary?.total_claims_checked ?? 0}`} sx={{ fontSize: '0.7rem', height: 22 }} />
+              </Box>
+
+              {(verificationReport.orphan_citations || []).length > 0 && (
+                <Box sx={{ mb: 1 }}>
+                  <Typography variant="caption" sx={{ fontWeight: 800, color: '#991b1b', display: 'block' }}>
+                    Orphan Inline Citations (missing from ## References):
+                  </Typography>
+                  <Typography variant="caption" sx={{ color: '#7f1d1d' }}>
+                    {verificationReport.orphan_citations.map((c) => c.raw).join(', ')}
+                  </Typography>
+                </Box>
+              )}
+
+              {(verificationReport.references || []).length > 0 && (
+                <Box sx={{ mb: 1 }}>
+                  <Typography variant="caption" sx={{ fontWeight: 800, display: 'block', mb: 0.4 }}>
+                    Bibliography Verification (Crossref / OpenAlex):
+                  </Typography>
+                  {verificationReport.references.map((r, rIdx) => (
+                    <Box key={rIdx} sx={{ display: 'flex', alignItems: 'center', gap: 0.8, mb: 0.3, flexWrap: 'wrap' }}>
+                      <Chip
+                        size="small"
+                        label={r.status === 'verified' ? 'Verified' : 'Unverified'}
+                        color={r.status === 'verified' ? 'success' : 'error'}
+                        sx={{ height: 18, fontSize: '0.65rem', fontWeight: 700 }}
+                      />
+                      <Typography variant="caption" sx={{ color: palette.textPrimary }}>
+                        {r.matched_title || r.title_hint || r.raw} {r.matched_year || r.year ? `(${r.matched_year || r.year})` : ''}
+                      </Typography>
+                      {r.verified_url && (
+                        <a href={r.verified_url} target="_blank" rel="noreferrer" style={{ display: 'inline-flex', alignItems: 'center', fontSize: '0.7rem', color: '#2563eb' }}>
+                          DOI <ExternalLink size={11} style={{ marginLeft: 2 }} />
+                        </a>
+                      )}
+                    </Box>
+                  ))}
+                </Box>
+              )}
+
+              {(verificationReport.claims || []).length > 0 && (
+                <Box>
+                  <Typography variant="caption" sx={{ fontWeight: 800, display: 'block', mb: 0.4 }}>
+                    Claim Faithfulness Audit:
+                  </Typography>
+                  {verificationReport.claims.map((c, cIdx) => (
+                    <Box key={cIdx} sx={{ mb: 0.5, pl: 1, borderLeft: `2px solid ${c.verdict === 'needs_review' ? '#ef4444' : '#10b981'}` }}>
+                      <Typography variant="caption" sx={{ fontWeight: 700, display: 'block', color: palette.textPrimary }}>
+                        [{c.verdict.replace('_', ' ')}] {c.claim}
+                      </Typography>
+                      {(c.suggested_fix || c.evidence) && (
+                        <Typography variant="caption" sx={{ color: palette.textSecondary, display: 'block' }}>
+                          {c.verdict === 'needs_review' && c.suggested_fix ? `Suggested fix: ${c.suggested_fix}` : c.evidence}
+                        </Typography>
+                      )}
+                    </Box>
+                  ))}
+                </Box>
+              )}
+            </Paper>
+          )}
 
           {/* Draft Content Area */}
           <Box sx={{ flex: 1, overflowY: 'auto', p: editorMode === 'split' ? 2.5 : 4 }}>

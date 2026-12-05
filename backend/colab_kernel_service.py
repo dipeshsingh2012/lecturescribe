@@ -44,8 +44,11 @@ import base64
 import io
 import json
 import os
+import shlex
+import subprocess
 import sys
 import traceback
+import warnings
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 try:
@@ -64,6 +67,174 @@ _PROTO_IN = sys.stdin
 _PROTO_OUT = sys.stdout
 
 _NAMESPACE = {"__name__": "__main__"}
+_ACTIVE_DISPLAY_OUTPUTS = []
+
+
+def _kernel_display(*objs, **kwargs):
+    for obj in objs:
+        if obj is None:
+            continue
+        data = {}
+        try:
+            if hasattr(obj, "_repr_html_") and callable(obj._repr_html_):
+                html_str = obj._repr_html_()
+                if isinstance(html_str, str) and html_str.strip():
+                    data["text/html"] = html_str
+            elif hasattr(obj, "to_html") and callable(obj.to_html):
+                html_str = obj.to_html()
+                if isinstance(html_str, str) and html_str.strip():
+                    data["text/html"] = html_str
+        except Exception:
+            pass
+        try:
+            plain = repr(obj)
+            if len(plain) > 8000:
+                plain = plain[:8000] + "\n... (truncated)"
+            data["text/plain"] = plain
+        except Exception:
+            data["text/plain"] = str(obj)
+        _ACTIVE_DISPLAY_OUTPUTS.append({
+            "output_type": "display_data",
+            "data": data,
+            "metadata": {}
+        })
+
+
+class _HTMLDisplay:
+    def __init__(self, data=""):
+        self.data = str(data or "")
+    def _repr_html_(self):
+        return self.data
+    def __repr__(self):
+        return self.data
+
+
+class _MarkdownDisplay:
+    def __init__(self, data=""):
+        self.data = str(data or "")
+    def __repr__(self):
+        return self.data
+
+
+_NAMESPACE["display"] = _kernel_display
+try:
+    import types as _types
+    _ip_mod = sys.modules.get("IPython") or _types.ModuleType("IPython")
+    if not hasattr(_ip_mod, "version_info"):
+        _ip_mod.version_info = (8, 25, 0, "")
+    if not hasattr(_ip_mod, "get_ipython"):
+        _ip_mod.get_ipython = lambda: None
+    _ip_disp = _types.ModuleType("IPython.display")
+    _ip_disp.display = _kernel_display
+    _ip_disp.HTML = _HTMLDisplay
+    _ip_disp.Markdown = _MarkdownDisplay
+    _ip_mod.display = _ip_disp
+    sys.modules["IPython"] = _ip_mod
+    sys.modules["IPython.display"] = _ip_disp
+except Exception:
+    pass
+
+
+def _run_shell_magic(cmd: str):
+    # Execute a Jupyter/Colab !shell or %pip command and stream output into cell stdout/stderr.
+    cmd_str = (cmd or "").strip()
+    if not cmd_str:
+        return
+    # Route pip/pip3 through the active kernel's exact Python interpreter into session site-packages
+    tokens = cmd_str.split(None, 1)
+    if tokens and tokens[0] in ("pip", "pip3"):
+        rest = tokens[1] if len(tokens) > 1 else ""
+        site_dir = os.environ.get("LS_SESSION_SITE_PACKAGES", "").strip()
+        if rest.startswith("install") and site_dir and "--target" not in rest and " -t " not in f" {rest} ":
+            os.makedirs(site_dir, exist_ok=True)
+            rest = f"{rest} --target {shlex.quote(site_dir)}"
+        cmd_str = f"{shlex.quote(sys.executable)} -m pip {rest}".strip()
+    proc = subprocess.run(cmd_str, shell=True, capture_output=True, text=True)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+        if not proc.stdout.endswith("\n"):
+            sys.stdout.write("\n")
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+        if not proc.stderr.endswith("\n"):
+            sys.stderr.write("\n")
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        detail = " | ".join(err_tail[-3:]) if err_tail else ""
+        suffix = f" — {detail}" if detail else ""
+        raise RuntimeError(f"Shell command exited with status {proc.returncode}: {cmd.strip()}{suffix}")
+
+
+def _write_cell_file(filename: str, content: str, append: bool = False):
+    clean_name = os.path.basename((filename or "").strip())
+    if not clean_name or clean_name in (".", ".."):
+        raise ValueError(f"Invalid %%writefile target: {filename!r}")
+    mode = "a" if append else "w"
+    with open(clean_name, mode, encoding="utf-8") as fh:
+        fh.write(content)
+    action = "Appending to" if append else "Writing"
+    print(f"{action} {clean_name}")
+
+
+_NAMESPACE["__ls_shell__"] = _run_shell_magic
+_NAMESPACE["__ls_writefile__"] = _write_cell_file
+_NAMESPACE["__ls_time__"] = __import__("time")
+
+
+def _preprocess_ipython_magics(code: str) -> str:
+    # Translate Jupyter/Colab %%cell magics, !shell, %line magics, and ?help into valid Python.
+    raw_lines = (code or "").splitlines()
+    if raw_lines:
+        first = raw_lines[0].strip()
+        body = "\n".join(raw_lines[1:])
+        if first in ("%%bash", "%%sh"):
+            return f"__ls_shell__({body!r})"
+        if first.startswith("%%writefile "):
+            args = first[len("%%writefile "):].strip().split()
+            append = "-a" in args
+            fname = next((a for a in args if not a.startswith("-")), "")
+            body_nl = body + ("\n" if body and not body.endswith("\n") else "")
+            return f"__ls_writefile__({fname!r}, {body_nl!r}, append={append!r})"
+        if first == "%%time":
+            inner_py = _preprocess_ipython_magics(body)
+            indented = "\n".join(("    " + ln if ln.strip() else "") for ln in inner_py.splitlines()) or "    pass"
+            return (
+                "__ls_t0__ = __ls_time__.perf_counter()\n"
+                "try:\n"
+                f"{indented}\n"
+                "finally:\n"
+                "    print(f'Wall time: {(__ls_time__.perf_counter() - __ls_t0__) * 1000:.2f} ms')"
+            )
+
+    out_lines = []
+    for line in raw_lines:
+        stripped = line.lstrip()
+        indent = line[:len(line) - len(stripped)]
+        if stripped.startswith("!"):
+            shell_cmd = stripped[1:].strip()
+            out_lines.append(f"{indent}__ls_shell__({shell_cmd!r})")
+        elif stripped.startswith("%pip ") or stripped == "%pip":
+            pip_args = stripped[4:].strip()
+            out_lines.append(f"{indent}__ls_shell__({('pip ' + pip_args).strip()!r})")
+        elif stripped.startswith("%cd "):
+            target_dir = stripped[4:].strip()
+            out_lines.append(f"{indent}__import__('os').chdir({target_dir!r})")
+        elif stripped == "%pwd":
+            out_lines.append(f"{indent}print(__import__('os').getcwd())")
+        elif stripped.startswith("%ls"):
+            rest = stripped[3:].strip()
+            out_lines.append(f"{indent}__ls_shell__({('ls ' + rest).strip()!r})")
+        elif stripped.startswith("%matplotlib") or stripped.startswith("%config") or stripped.startswith("%load_ext") or stripped.startswith("%autoreload"):
+            out_lines.append(f"{indent}pass  # {stripped}")
+        elif len(stripped) > 1 and (stripped.startswith("?") or stripped.endswith("?")) and " " not in stripped:
+            target = stripped.strip("?")
+            if target:
+                out_lines.append(f"{indent}help({target})")
+            else:
+                out_lines.append(line)
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines)
 
 
 def _collect_matplotlib_figures():
@@ -117,17 +288,60 @@ def _format_execute_result(val, exec_count):
     }
 
 
-def _run_code(code: str, exec_count: int):
+class _StreamEmitter:
+    def __init__(self, stream_name: str, req_id, backing_buf: io.StringIO, stream_events: bool):
+        self._name = stream_name
+        self._req_id = req_id
+        self._buf = backing_buf
+        self._stream_events = stream_events
+
+    def write(self, text):
+        if not text:
+            return 0
+        s = str(text)
+        self._buf.write(s)
+        if self._stream_events:
+            try:
+                _PROTO_OUT.write(json.dumps({
+                    "id": self._req_id,
+                    "event": "stream",
+                    "name": self._name,
+                    "text": s,
+                }) + "\n")
+                _PROTO_OUT.flush()
+            except Exception:
+                pass
+        return len(s)
+
+    def flush(self):
+        pass
+
+
+def _run_code(code: str, exec_count: int, req_id=None, stream_events: bool = False):
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     outputs = []
+    _ACTIVE_DISPLAY_OUTPUTS.clear()
     status = "ok"
 
     old_stdout, old_stderr = sys.stdout, sys.stderr
-    sys.stdout, sys.stderr = stdout_buf, stderr_buf
+    old_showwarning = warnings.showwarning
+    sys.stdout = _StreamEmitter("stdout", req_id, stdout_buf, stream_events)
+    sys.stderr = _StreamEmitter("stderr", req_id, stderr_buf, stream_events)
+    _seen_warning_counts = {}
+
+    def _dedup_showwarning(message, category, filename, lineno, file=None, line=None):
+        key = (getattr(category, "__name__", str(category)), str(filename), int(lineno or 0))
+        cnt = _seen_warning_counts.get(key, 0) + 1
+        _seen_warning_counts[key] = cnt
+        if cnt == 1:
+            old_showwarning(message, category, filename, lineno, file=file, line=line)
+
+    warnings.showwarning = _dedup_showwarning
     last_val = None
     try:
-        tree = ast.parse(code, mode="exec")
+        processed_code = _preprocess_ipython_magics(code)
+        tree = ast.parse(processed_code, mode="exec")
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             last_expr = ast.Expression(tree.body.pop().value)
             if tree.body:
@@ -153,6 +367,13 @@ def _run_code(code: str, exec_count: int):
             "traceback": tb_lines
         })
     finally:
+        suppressed = sum(max(0, c - 1) for c in _seen_warning_counts.values())
+        if suppressed > 0:
+            try:
+                sys.stderr.write(f"[Note: {suppressed} repeated warning(s) from the same source line suppressed]\n")
+            except Exception:
+                pass
+        warnings.showwarning = old_showwarning
         sys.stdout, sys.stderr = old_stdout, old_stderr
 
     out_text = stdout_buf.getvalue()
@@ -176,8 +397,10 @@ def _run_code(code: str, exec_count: int):
         })
 
     fig_outputs = _collect_matplotlib_figures()
+    disp_outputs = list(_ACTIVE_DISPLAY_OUTPUTS)
+    _ACTIVE_DISPLAY_OUTPUTS.clear()
     res_output = _format_execute_result(last_val, exec_count) if status == "ok" else None
-    all_outputs = stream_outputs + fig_outputs + ([res_output] if res_output else []) + outputs
+    all_outputs = stream_outputs + disp_outputs + fig_outputs + ([res_output] if res_output else []) + outputs
     return status, all_outputs
 
 
@@ -196,13 +419,16 @@ for raw_line in _PROTO_IN:
     req_id = req.get("id")
     code = req.get("code", "")
     exec_count = int(req.get("execution_count", 1))
-    status, outputs = _run_code(code, exec_count)
+    stream_mode = bool(req.get("stream", False))
+    status, outputs = _run_code(code, exec_count, req_id=req_id, stream_events=stream_mode)
     resp = {
         "id": req_id,
         "status": status,
         "execution_count": exec_count,
         "outputs": outputs
     }
+    if stream_mode:
+        resp["event"] = "done"
     _PROTO_OUT.write(json.dumps(resp) + "\n")
     _PROTO_OUT.flush()
 """
@@ -227,6 +453,57 @@ def get_session_work_dir(session_id: str) -> str:
     return path
 
 
+_SENSITIVE_ENV_KEYS = frozenset({
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "OPENAI_API_KEY",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "REDIS_PASSWORD",
+    "PINECONE_API_KEY",
+    "ALGOLIA_API_KEY",
+    "ALGOLIA_ADMIN_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "JWT_SECRET",
+    "SECRET_KEY",
+})
+
+
+_KERNEL_ALLOWED_ENV_KEYS = frozenset({
+    "PATH",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "VIRTUAL_ENV",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "OPENBLAS_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+})
+
+
+def _build_kernel_env(work_dir: str) -> Dict[str, str]:
+    """Build a strict allowlist-sanitized environment for the notebook kernel subprocess."""
+    env = {k: v for k, v in os.environ.items() if k in _KERNEL_ALLOWED_ENV_KEYS}
+    env["HOME"] = work_dir
+    env["PYTHONUNBUFFERED"] = "1"
+    env["MPLBACKEND"] = "Agg"
+    env["MPLCONFIGDIR"] = os.path.join(work_dir, ".mplconfig")
+    os.makedirs(env["MPLCONFIGDIR"], exist_ok=True)
+    site_dir = os.path.join(work_dir, ".ls_site_packages")
+    os.makedirs(site_dir, exist_ok=True)
+    env["LS_SESSION_SITE_PACKAGES"] = site_dir
+    env["PYTHONPATH"] = site_dir
+    return env
+
+
 class ColabKernelSession:
     """Manages a single persistent Python subprocess kernel for a studio session."""
 
@@ -244,9 +521,7 @@ class ColabKernelSession:
         if self._proc is not None and self._proc.poll() is None:
             return
         os.makedirs(self.work_dir, exist_ok=True)
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        env["MPLCONFIGDIR"] = "/tmp/matplotlib"
+        env = _build_kernel_env(self.work_dir)
         self._proc = subprocess.Popen(
             [sys.executable, "-u", "-c", _KERNEL_WORKER_SCRIPT],
             stdin=subprocess.PIPE,
@@ -369,6 +644,109 @@ class ColabKernelSession:
                     }]
                 }
 
+    def execute_stream(self, code: str, timeout_sec: int = DEFAULT_CELL_TIMEOUT_SEC):
+        """Execute code and yield live stream events followed by a final 'done' payload."""
+        with self._lock:
+            self._start_locked()
+            self.execution_count += 1
+            exec_num = self.execution_count
+            self._req_counter += 1
+            req_id = self._req_counter
+            self.state = "running"
+            self.last_used = time.time()
+            t0 = time.perf_counter()
+
+            payload = json.dumps({
+                "id": req_id,
+                "code": code or "",
+                "execution_count": exec_num,
+                "stream": True,
+            }) + "\n"
+
+            try:
+                assert self._proc is not None and self._proc.stdin is not None
+                self._proc.stdin.write(payload)
+                self._proc.stdin.flush()
+            except Exception as write_err:
+                self._kill_locked()
+                yield {
+                    "type": "done",
+                    "status": "error",
+                    "execution_count": exec_num,
+                    "elapsed_ms": max(1, int((time.perf_counter() - t0) * 1000)),
+                    "outputs": [{
+                        "output_type": "error",
+                        "ename": "KernelWriteError",
+                        "evalue": str(write_err),
+                        "traceback": [f"KernelWriteError: {write_err}"],
+                    }],
+                }
+                return
+
+            deadline = time.time() + float(timeout_sec)
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    resp_line = None
+                else:
+                    resp_line = self._readline_with_timeout(remaining)
+
+                elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                self.last_used = time.time()
+
+                if not resp_line:
+                    self._kill_locked()
+                    yield {
+                        "type": "done",
+                        "status": "timeout",
+                        "execution_count": exec_num,
+                        "elapsed_ms": elapsed_ms,
+                        "outputs": [{
+                            "output_type": "error",
+                            "ename": "TimeoutError",
+                            "evalue": f"Cell execution timed out after {timeout_sec}s. Kernel was restarted.",
+                            "traceback": [f"TimeoutError: Cell execution exceeded {timeout_sec}s limit."],
+                        }],
+                    }
+                    return
+
+                try:
+                    msg = json.loads(resp_line)
+                except Exception as parse_err:
+                    self.state = "idle"
+                    yield {
+                        "type": "done",
+                        "status": "error",
+                        "execution_count": exec_num,
+                        "elapsed_ms": elapsed_ms,
+                        "outputs": [{
+                            "output_type": "error",
+                            "ename": "KernelProtocolError",
+                            "evalue": str(parse_err),
+                            "traceback": [f"KernelProtocolError: {parse_err}"],
+                        }],
+                    }
+                    return
+
+                if msg.get("event") == "stream":
+                    yield {
+                        "type": "stream",
+                        "name": msg.get("name", "stdout"),
+                        "text": msg.get("text", ""),
+                        "execution_count": exec_num,
+                    }
+                    continue
+
+                self.state = "idle"
+                yield {
+                    "type": "done",
+                    "status": msg.get("status", "ok"),
+                    "execution_count": msg.get("execution_count", exec_num),
+                    "elapsed_ms": elapsed_ms,
+                    "outputs": msg.get("outputs", []),
+                }
+                return
+
     def interrupt(self) -> bool:
         proc = self._proc
         if proc is not None and proc.poll() is None:
@@ -432,6 +810,10 @@ class ColabKernelManager:
         ks = self.get_or_create(session_id)
         return ks.execute(code, timeout_sec=timeout_sec)
 
+    def execute_cell_stream(self, session_id: str, code: str, timeout_sec: int = DEFAULT_CELL_TIMEOUT_SEC):
+        ks = self.get_or_create(session_id)
+        return ks.execute_stream(code, timeout_sec=timeout_sec)
+
     def restart_kernel(self, session_id: str) -> Dict[str, Any]:
         ks = self.get_or_create(session_id)
         return ks.restart()
@@ -484,12 +866,73 @@ def _preview_csv_file(filepath: str, max_rows: int = 5) -> Optional[Dict[str, An
         return None
 
 
+_REHYDRATED_SESSIONS: set = set()
+_REHYDRATE_LOCK = threading.Lock()
+_IGNORED_WORKSPACE_ENTRIES = frozenset({".ls_site_packages", ".ipynb_checkpoints", "__pycache__"})
+
+
+def _session_files_blob_prefix(session_id: str, course_name: str) -> str:
+    """Return the canonical GCS object prefix for a session's workspace files."""
+    slug = to_course_slug(course_name or "course")
+    # Pass a dummy filename because clean_filename strips directory segments.
+    root = gcs_storage_service.get_assignment_blob_path(slug, session_id, "file").rsplit("/", 1)[0]
+    return f"{root}/files/"
+
+
+def rehydrate_session_files_from_gcs(session_id: str, course_name: str = "") -> int:
+    """Restore backed-up session workspace files from GCS when local work_dir is empty after restart."""
+    if not session_id or not course_name:
+        return 0
+    cache_key = f"{course_name}:{session_id}"
+    with _REHYDRATE_LOCK:
+        if cache_key in _REHYDRATED_SESSIONS:
+            return 0
+        _REHYDRATED_SESSIONS.add(cache_key)
+
+    work_dir = get_session_work_dir(session_id)
+    restored = 0
+    try:
+        bucket = gcs_storage_service._get_bucket()
+        if not bucket:
+            return 0
+        prefix = _session_files_blob_prefix(session_id, course_name)
+        blobs = list(bucket.list_blobs(prefix=prefix))
+        for blob in blobs:
+            rel = blob.name[len(prefix):] if blob.name.startswith(prefix) else os.path.basename(blob.name)
+            if not rel or "/" in rel:
+                continue
+            try:
+                safe_name = _safe_filename(rel)
+            except ValueError:
+                continue
+            dest = os.path.join(work_dir, safe_name)
+            if not os.path.exists(dest):
+                data = blob.download_as_bytes()
+                with open(dest, "wb") as f:
+                    f.write(data)
+                restored += 1
+        if restored:
+            logger.info(f"[Colab Files] Rehydrated {restored} workspace file(s) from GCS for session_id={session_id}")
+    except Exception as exc:
+        logger.debug(f"[Colab Files GCS Rehydrate Notice] ({session_id}): {exc}")
+    return restored
+
+
 def list_session_files(session_id: str, course_name: str = "") -> List[Dict[str, Any]]:
     """List all uploaded and code-generated files in the session kernel workspace."""
     work_dir = get_session_work_dir(session_id)
+    try:
+        user_entries = [n for n in os.listdir(work_dir) if n not in _IGNORED_WORKSPACE_ENTRIES and os.path.isfile(os.path.join(work_dir, n))]
+        if not user_entries and course_name:
+            rehydrate_session_files_from_gcs(session_id, course_name)
+    except Exception:
+        pass
+
     files: List[Dict[str, Any]] = []
     try:
         for name in sorted(os.listdir(work_dir)):
+            if name in _IGNORED_WORKSPACE_ENTRIES or name.startswith("."):
+                continue
             full = os.path.join(work_dir, name)
             if not os.path.isfile(full):
                 continue
@@ -525,8 +968,8 @@ def upload_session_file(
     with open(dest, "wb") as f:
         f.write(content_bytes)
 
-    slug = to_course_slug(course_name or "course")
-    blob_path = gcs_storage_service.get_assignment_blob_path(slug, session_id, f"files/{safe_name}")
+    prefix = _session_files_blob_prefix(session_id, course_name or "course")
+    blob_path = f"{prefix}{safe_name}"
     try:
         gcs_storage_service.upload_blob_bytes(blob_path, content_bytes)
     except Exception as gcs_err:
@@ -553,8 +996,8 @@ def get_session_file_bytes(session_id: str, course_name: str, filename: str) -> 
     if os.path.isfile(full):
         with open(full, "rb") as f:
             return f.read()
-    slug = to_course_slug(course_name or "course")
-    blob_path = gcs_storage_service.get_assignment_blob_path(slug, session_id, f"files/{safe_name}")
+    prefix = _session_files_blob_prefix(session_id, course_name or "course")
+    blob_path = f"{prefix}{safe_name}"
     try:
         data = gcs_storage_service.get_blob_bytes(blob_path)
         if data:

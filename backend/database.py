@@ -13,8 +13,9 @@ import json
 import uuid
 import datetime
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Mapping
+from typing import List, Dict, Any, Optional, Mapping, Tuple
 from collections import OrderedDict
 
 from backend.gcs_storage import to_gcs_course_slug
@@ -23,11 +24,34 @@ try:
 except ImportError:
     from video_client import parse_timestamp_to_seconds
 
+_GENERIC_RECORDING_TITLE_PATTERNS = (
+    # Zoom cloud/local recording filenames, e.g. GMT20261204-125401_Recording_2424x1516
+    re.compile(r'(?i)^GMT\d{8}[-_]\d{6}(?:[-_\s.].*)?$'),
+    # macOS / OS screen recordings, e.g. Screen Recording 2026-12-04 at 12.54.01 PM
+    re.compile(r'(?i)^screen\s+recording\s+\d{4}[-/.\s]\d{1,2}[-/.\s]\d{1,2}.*$'),
+    # Generic numeric/timestamped recording filenames, e.g. zoom_0, video1234567890, Recording_20261204_125401.mp4
+    re.compile(
+        r'(?i)^(?:recording|screen[-_.\s]?recording|zoom|meeting|video|vid|rec)'
+        r'[-_.\s]*\d[\d\-_.:xX\s]*(?:\.[a-z0-9]{2,5})?$'
+    ),
+)
+
+
+def is_generic_recording_title(title: str) -> bool:
+    """Return True if title looks like a raw Zoom/OS recording filename rather than a course name."""
+    t = (title or "").strip()
+    if not t:
+        return False
+    return any(p.match(t) for p in _GENERIC_RECORDING_TITLE_PATTERNS)
+
+
 def extract_course_name(title: str) -> str:
     """Extract canonical course name from lecture title."""
     if not title:
         return ""
     t = title.strip()
+    if is_generic_recording_title(t):
+        return ""
     # Remove dates in parentheses/brackets e.g. (18 / 9 / 2026), (18-09-2026), [25/09/2026]
     t = re.sub(r'[\(\[\{]\s*\d{1,2}[\s/.\-]+\d{1,2}[\s/.\-]+\d{2,4}\s*[\)\]\}]', '', t)
     # Match session, lecture, module, class, week dividers
@@ -451,6 +475,21 @@ class RelationalDBManager:
                 conn.autocommit = True
         except Exception:
             pass
+
+    @contextmanager
+    def _db_cursor(self, commit: bool = False):
+        """Yield a PostgreSQL cursor using the pooled connection and ensure cleanup."""
+        conn = None
+        try:
+            conn = self._get_connection()
+            with conn:
+                with conn.cursor() as cursor:
+                    yield cursor
+                    if commit:
+                        conn.commit()
+        finally:
+            if conn:
+                conn.close()
 
     def consume_last_courses_meta(self, user_email: str) -> Optional[Dict[str, Any]]:
         """Consume thread-local metadata (pinned_courses, library, db_error) populated by get_user_courses."""
@@ -1308,6 +1347,48 @@ class RelationalDBManager:
                             created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
                         );
                         CREATE INDEX IF NOT EXISTS idx_audit_logs_course ON lecturescribe_audit_logs(course_slug, created_at DESC);
+
+                        CREATE TABLE IF NOT EXISTS lecturescribe_llm_audit_logs (
+                            id BIGSERIAL PRIMARY KEY,
+                            request_id VARCHAR(64) NOT NULL,
+                            attempt_index INTEGER NOT NULL DEFAULT 0,
+                            provider VARCHAR(32) NOT NULL,
+                            model_name VARCHAR(128) NOT NULL,
+                            task_type VARCHAR(64) NOT NULL DEFAULT 'unknown',
+                            caller VARCHAR(128) DEFAULT '',
+                            preferred_model VARCHAR(128),
+                            status VARCHAR(32) NOT NULL,
+                            http_status_code INTEGER,
+                            error_type VARCHAR(64),
+                            error_message TEXT,
+                            finish_reason VARCHAR(64),
+                            latency_ms INTEGER,
+                            timeout_sec REAL,
+                            prompt_tokens INTEGER,
+                            completion_tokens INTEGER,
+                            total_tokens INTEGER,
+                            reasoning_tokens INTEGER,
+                            cached_tokens INTEGER,
+                            estimated_input_tokens INTEGER,
+                            prompt_chars INTEGER,
+                            response_chars INTEGER,
+                            tokens_per_sec REAL,
+                            temperature REAL,
+                            max_tokens INTEGER,
+                            json_mode BOOLEAN,
+                            multimodal BOOLEAN,
+                            video_id VARCHAR(128),
+                            course_name VARCHAR(255),
+                            user_email VARCHAR(255),
+                            cooldown_triggered_sec REAL,
+                            extra_metadata JSONB DEFAULT '{}'::jsonb,
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_llm_audit_created ON lecturescribe_llm_audit_logs(created_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_llm_audit_model_created ON lecturescribe_llm_audit_logs(model_name, created_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_llm_audit_task_status ON lecturescribe_llm_audit_logs(task_type, status, created_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_llm_audit_status_created ON lecturescribe_llm_audit_logs(status, created_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_llm_audit_request_id ON lecturescribe_llm_audit_logs(request_id);
 
                         CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
@@ -2536,46 +2617,53 @@ class RelationalDBManager:
             if conn:
                 conn.close()
 
+    def _get_cached_json_record(
+        self,
+        cache: Dict[str, Any],
+        cache_key: str,
+        sql: str,
+        params: Tuple[Any, ...],
+        column: str,
+        warn_label: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Shared L1-cache-then-PostgreSQL JSON record loader."""
+        if not cache_key:
+            return None
+        if cache_key in cache:
+            data = cache[cache_key]
+            if isinstance(data, dict):
+                data["persisted"] = True
+            return data
+        if not self.postgres_url:
+            return None
+        try:
+            with self._db_cursor() as cursor:
+                cursor.execute(sql, params)
+                row = cursor.fetchone()
+                if row and row.get(column):
+                    raw = row[column]
+                    data = raw if isinstance(raw, dict) else json.loads(raw)
+                    data["persisted"] = True
+                    cache[cache_key] = data
+                    return data
+        except Exception as e:
+            print(f"[PostgreSQL Warning] {warn_label} error for '{cache_key}': {e}")
+            return None
+        return None
+
     def get_saved_quiz(self, video_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve persisted quiz from In-Memory cache or PostgreSQL."""
         if not video_id:
             return None
-
         clean_vid = str(video_id).strip()
-        if clean_vid in self._quiz_memory_cache:
-            data = self._quiz_memory_cache[clean_vid]
-            if isinstance(data, dict):
-                data["persisted"] = True
-            return data
-
-        if not self.postgres_url:
-            return None
-
-        conn = None
-        try:
-            conn = self._get_connection()
-            with conn:
-                with conn.cursor() as cursor:
-                    cursor.execute("""
-                        SELECT quiz_json 
-                        FROM lecturescribe_quizzes 
-                        WHERE video_id = %s 
-                        LIMIT 1;
-                    """, (clean_vid,))
-                    row = cursor.fetchone()
-                    if row and row.get("quiz_json"):
-                        raw = row["quiz_json"]
-                        data = raw if isinstance(raw, dict) else json.loads(raw)
-                        data["persisted"] = True
-                        self._quiz_memory_cache[clean_vid] = data
-                        return data
-        except Exception as e:
-            print(f"[PostgreSQL Warning] get_saved_quiz error for video '{clean_vid}': {e}")
-            return None
-        finally:
-            if conn:
-                conn.close()
-        return None
+        return self._get_cached_json_record(
+            self._quiz_memory_cache,
+            clean_vid,
+            "SELECT quiz_json FROM lecturescribe_quizzes WHERE video_id = %s LIMIT 1;",
+            (clean_vid,),
+            "quiz_json",
+            "get_saved_quiz",
+        )
 
     def save_course_quiz(self, course_name: str, quiz_data: Dict[str, Any], lecture_count: int = 0) -> bool:
         """Persist generated course-wide quiz into PostgreSQL and L1 In-Memory Cache."""
@@ -2629,44 +2717,15 @@ class RelationalDBManager:
         """Retrieve persisted course-wide quiz from In-Memory cache or PostgreSQL."""
         if not course_name:
             return None
-
-        clean_name = str(course_name).strip()
-        course_slug = to_course_slug(clean_name)
-        if not course_slug:
-            return None
-        if course_slug in self._course_quiz_memory_cache:
-            data = self._course_quiz_memory_cache[course_slug]
-            if isinstance(data, dict):
-                data["persisted"] = True
-            return data
-
-        if not self.postgres_url:
-            return None
-
-        conn = None
-        try:
-            conn = self._get_connection()
-            with conn:
-                with conn.cursor() as cursor:
-                    cursor.execute("""
-                        SELECT quiz_json 
-                        FROM lecturescribe_course_quizzes 
-                        WHERE course_slug = %s 
-                        LIMIT 1;
-                    """, (course_slug,))
-                    row = cursor.fetchone()
-                    if row and row.get("quiz_json"):
-                        raw = row["quiz_json"]
-                        data = raw if isinstance(raw, dict) else json.loads(raw)
-                        data["persisted"] = True
-                        self._course_quiz_memory_cache[course_slug] = data
-                        return data
-        except Exception as e:
-            print(f"[PostgreSQL Warning] get_saved_course_quiz error for '{course_slug}': {e}")
-            return None
-        finally:
-            if conn:
-                conn.close()
+        course_slug = to_course_slug(str(course_name).strip())
+        return self._get_cached_json_record(
+            self._course_quiz_memory_cache,
+            course_slug,
+            "SELECT quiz_json FROM lecturescribe_course_quizzes WHERE course_slug = %s LIMIT 1;",
+            (course_slug,),
+            "quiz_json",
+            "get_saved_course_quiz",
+        )
 
     def save_course_summary(self, course_name: str, summary_data: Dict[str, Any]) -> bool:
         """Persist synthesized course-wide summary into PostgreSQL and in-memory cache."""
@@ -2732,45 +2791,15 @@ class RelationalDBManager:
         """Retrieve persisted course summary from In-Memory cache or PostgreSQL."""
         if not course_name:
             return None
-
-        clean_name = str(course_name).strip()
-        course_slug = to_course_slug(clean_name)
-        if not course_slug:
-            return None
-
-        if course_slug in self._course_summaries_memory_cache:
-            data = self._course_summaries_memory_cache[course_slug]
-            if isinstance(data, dict):
-                data["persisted"] = True
-            return data
-
-        if not self.postgres_url:
-            return None
-
-        conn = None
-        try:
-            conn = self._get_connection()
-            with conn:
-                with conn.cursor() as cursor:
-                    cursor.execute("""
-                        SELECT summary_json 
-                        FROM lecturescribe_course_summaries 
-                        WHERE course_slug = %s 
-                        LIMIT 1;
-                    """, (course_slug,))
-                    row = cursor.fetchone()
-                    if row and row.get("summary_json"):
-                        raw = row["summary_json"]
-                        data = raw if isinstance(raw, dict) else json.loads(raw)
-                        data["persisted"] = True
-                        self._course_summaries_memory_cache[course_slug] = data
-                        return data
-        except Exception as e:
-            print(f"[PostgreSQL Warning] get_saved_course_summary error for '{course_slug}': {e}")
-            return None
-        finally:
-            if conn:
-                conn.close()
+        course_slug = to_course_slug(str(course_name).strip())
+        return self._get_cached_json_record(
+            self._course_summaries_memory_cache,
+            course_slug,
+            "SELECT summary_json FROM lecturescribe_course_summaries WHERE course_slug = %s LIMIT 1;",
+            (course_slug,),
+            "summary_json",
+            "get_saved_course_summary",
+        )
 
     def save_course_quiz_history(
         self,
@@ -8358,6 +8387,91 @@ class RelationalDBManager:
 
         return updated_item
 
+    def find_empty_blank_notebook(
+        self,
+        course_name: str,
+        user_email: Optional[str] = None,
+        title: str = "Untitled_Notebook.ipynb",
+    ) -> Optional[Dict[str, Any]]:
+        """Fast single-row lookup for an untouched blank notebook without scanning full course assignments."""
+        clean_course = (course_name or "").strip()
+        clean_slug = to_course_slug(clean_course)
+        clean_email = (user_email or "").strip().lower() if user_email else None
+        clean_title = (title or "Untitled_Notebook.ipynb").strip()
+
+        conn = None
+        try:
+            conn = self._get_connection()
+            with conn:
+                with conn.cursor() as cursor:
+                    if clean_email:
+                        cursor.execute(
+                            """
+                            SELECT assignment_id, course_name, user_email, title, draft_markdown,
+                                   notebook_json, COALESCE(chat_history, '[]'::jsonb) AS chat_history
+                            FROM lecturescribe_course_assignments
+                            WHERE assignment_id LIKE 'asgn_studio_nb_%%'
+                              AND title = %s
+                              AND LOWER(COALESCE(user_email, '')) = %s
+                              AND (
+                                  LOWER(TRIM(course_name)) = LOWER(TRIM(%s))
+                                  OR regexp_replace(lower(trim(course_name)), '[^a-z0-9]+', '-', 'g') = %s
+                              )
+                              AND (COALESCE(TRIM(draft_markdown), '') = '' OR TRIM(draft_markdown) = E'```python\\n\\n```')
+                              AND jsonb_array_length(COALESCE(chat_history, '[]'::jsonb)) = 0
+                            ORDER BY updated_at DESC, id DESC
+                            LIMIT 1;
+                            """,
+                            (clean_title, clean_email, clean_course, clean_slug),
+                        )
+                    else:
+                        cursor.execute(
+                            """
+                            SELECT assignment_id, course_name, user_email, title, draft_markdown,
+                                   notebook_json, COALESCE(chat_history, '[]'::jsonb) AS chat_history
+                            FROM lecturescribe_course_assignments
+                            WHERE assignment_id LIKE 'asgn_studio_nb_%%'
+                              AND title = %s
+                              AND (user_email IS NULL OR TRIM(user_email) = '')
+                              AND (
+                                  LOWER(TRIM(course_name)) = LOWER(TRIM(%s))
+                                  OR regexp_replace(lower(trim(course_name)), '[^a-z0-9]+', '-', 'g') = %s
+                              )
+                              AND (COALESCE(TRIM(draft_markdown), '') = '' OR TRIM(draft_markdown) = E'```python\\n\\n```')
+                              AND jsonb_array_length(COALESCE(chat_history, '[]'::jsonb)) = 0
+                            ORDER BY updated_at DESC, id DESC
+                            LIMIT 1;
+                            """,
+                            (clean_title, clean_course, clean_slug),
+                        )
+                    row = cursor.fetchone()
+                    if row:
+                        return dict(row)
+                    return None
+        except Exception:
+            pass
+        finally:
+            if conn:
+                conn.close()
+
+        initial_md = "```python\n\n```"
+        for item in reversed(self._assignments_memory_cache):
+            aid = str(item.get("assignment_id") or "")
+            ic = (item.get("course_name") or "").strip()
+            ie = (item.get("user_email") or "").strip().lower() or None
+            imd = (item.get("draft_markdown") or "").strip()
+            ichat = item.get("chat_history") or []
+            if (
+                aid.startswith("asgn_studio_nb_")
+                and str(item.get("title") or "").strip() == clean_title
+                and ie == clean_email
+                and (ic.lower() == clean_course.lower() or to_course_slug(ic) == clean_slug)
+                and (not imd or imd == initial_md)
+                and len(ichat) == 0
+            ):
+                return dict(item)
+        return None
+
     def create_studio_assignment(
         self,
         assignment_id: str,
@@ -8369,7 +8483,8 @@ class RelationalDBManager:
         citations: Optional[List[Dict[str, Any]]] = None,
         draft_markdown: str = "",
         status: str = "discussing",
-        selected_model: Optional[str] = None
+        selected_model: Optional[str] = None,
+        notebook_json: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Create a new interactive assignment studio session tracking record."""
         clean_id = (assignment_id or "").strip()
@@ -8380,6 +8495,7 @@ class RelationalDBManager:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         chat_json = json.dumps(chat_history or [])
         citations_json = json.dumps(citations or [])
+        nb_json_str = json.dumps(notebook_json) if notebook_json is not None else None
 
         record = {
             "assignment_id": clean_id,
@@ -8390,6 +8506,7 @@ class RelationalDBManager:
             "source_blob_name": None,
             "notebook_blob_name": None,
             "pdf_blob_name": None,
+            "notebook_json": notebook_json,
             "status": status,
             "questions_summary": [],
             "required_files": [],
@@ -8415,15 +8532,15 @@ class RelationalDBManager:
                 with conn.cursor() as cursor:
                     cursor.execute("""
                         INSERT INTO lecturescribe_course_assignments
-                        (assignment_id, course_name, user_email, title, source_filename, source_blob_name, status,
+                        (assignment_id, course_name, user_email, title, source_filename, source_blob_name, notebook_json, status,
                          assignment_type, problem_statement, draft_markdown, chat_history, citations, selected_model, created_at, updated_at)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, NOW(), NOW())
+                        VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, NOW(), NOW())
                         RETURNING id, assignment_id, course_name, user_email, title, source_filename,
-                                  source_blob_name, notebook_blob_name, pdf_blob_name, status,
+                                  source_blob_name, notebook_blob_name, pdf_blob_name, notebook_json, status,
                                   questions_summary, required_files, dataset_files, due_date, max_marks, is_published,
                                   assignment_type, problem_statement, draft_markdown, chat_history, citations,
                                   selected_model, error_message, created_at, updated_at;
-                    """, (clean_id, clean_course, clean_email, clean_title, "Interactive Studio", None, status,
+                    """, (clean_id, clean_course, clean_email, clean_title, "Interactive Studio", None, nb_json_str, status,
                           "studio", problem_statement, draft_markdown, chat_json, citations_json, clean_model))
                     row = cursor.fetchone()
                     if row:
@@ -8796,6 +8913,7 @@ class RelationalDBManager:
                         cursor.execute("""
                             SELECT id, assignment_id, course_name, user_email, title, source_filename,
                                    source_blob_name, notebook_blob_name, pdf_blob_name, status,
+                                   (notebook_json IS NOT NULL OR COALESCE(notebook_blob_name, '') <> '') AS has_notebook,
                                    questions_summary, required_files, dataset_files,
                                    COALESCE(progress_logs, '[]'::jsonb) AS progress_logs,
                                    due_date, max_marks, is_published,
@@ -8818,6 +8936,7 @@ class RelationalDBManager:
                         cursor.execute("""
                             SELECT id, assignment_id, course_name, user_email, title, source_filename,
                                    source_blob_name, notebook_blob_name, pdf_blob_name, status,
+                                   (notebook_json IS NOT NULL OR COALESCE(notebook_blob_name, '') <> '') AS has_notebook,
                                    questions_summary, required_files, dataset_files,
                                    COALESCE(progress_logs, '[]'::jsonb) AS progress_logs,
                                    due_date, max_marks, is_published,
@@ -8871,7 +8990,8 @@ class RelationalDBManager:
                 with conn.cursor() as cursor:
                     cursor.execute("""
                         SELECT id, assignment_id, course_name, user_email, title, source_filename,
-                               source_blob_name, notebook_blob_name, pdf_blob_name, status,
+                               source_blob_name, notebook_blob_name, pdf_blob_name, notebook_json, status,
+                               (notebook_json IS NOT NULL OR COALESCE(notebook_blob_name, '') <> '') AS has_notebook,
                                questions_summary, required_files, dataset_files,
                                COALESCE(progress_logs, '[]'::jsonb) AS progress_logs,
                                due_date, max_marks, is_published,
@@ -13206,6 +13326,337 @@ class RelationalDBManager:
                 surviving.append(s)
         self._quick_solves_memory = surviving
         return cleared_count
+
+    # ==========================================================================
+    # LLM Performance Audit & Rolling Analytics
+    # ==========================================================================
+
+    @staticmethod
+    def _parse_llm_audit_window(window: str) -> tuple:
+        """Return (hours_back, pg_trunc_unit, normalized_window)."""
+        w = (window or "7d").strip().lower()
+        mapping = {
+            "1h": (1, "minute", "1h"),
+            "6h": (6, "hour", "6h"),
+            "24h": (24, "hour", "24h"),
+            "7d": (24 * 7, "day", "7d"),
+            "30d": (24 * 30, "day", "30d"),
+            "90d": (24 * 90, "day", "90d"),
+        }
+        return mapping.get(w, (24 * 7, "day", "7d"))
+
+    def _get_llm_audit_memory(self) -> List[Dict[str, Any]]:
+        buf = getattr(self, "_llm_audit_memory", None)
+        if buf is None:
+            buf = []
+            self._llm_audit_memory = buf
+        return buf
+
+    def insert_llm_audit_event(self, event: Dict[str, Any]) -> bool:
+        """Persist a single LLM audit event to PostgreSQL with in-memory ring fallback."""
+        if not isinstance(event, dict):
+            return False
+
+        mem = self._get_llm_audit_memory()
+        mem.append(dict(event))
+        if len(mem) > 1000:
+            del mem[:-1000]
+
+        conn = None
+        try:
+            conn = self._get_connection()
+            with conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO lecturescribe_llm_audit_logs (
+                            request_id, attempt_index, provider, model_name, task_type, caller,
+                            preferred_model, status, http_status_code, error_type, error_message,
+                            finish_reason, latency_ms, timeout_sec, prompt_tokens, completion_tokens,
+                            total_tokens, reasoning_tokens, cached_tokens, estimated_input_tokens,
+                            prompt_chars, response_chars, tokens_per_sec, temperature, max_tokens,
+                            json_mode, multimodal, video_id, course_name, user_email,
+                            cooldown_triggered_sec, extra_metadata
+                        ) VALUES (
+                            %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s,
+                            %s, %s::jsonb
+                        );
+                        """,
+                        (
+                            event.get("request_id") or "",
+                            int(event.get("attempt_index") or 0),
+                            event.get("provider") or "unknown",
+                            event.get("model_name") or "unknown",
+                            event.get("task_type") or "unknown",
+                            event.get("caller") or "",
+                            event.get("preferred_model"),
+                            event.get("status") or "unknown",
+                            event.get("http_status_code"),
+                            event.get("error_type"),
+                            event.get("error_message"),
+                            event.get("finish_reason"),
+                            event.get("latency_ms"),
+                            event.get("timeout_sec"),
+                            event.get("prompt_tokens"),
+                            event.get("completion_tokens"),
+                            event.get("total_tokens"),
+                            event.get("reasoning_tokens"),
+                            event.get("cached_tokens"),
+                            event.get("estimated_input_tokens"),
+                            event.get("prompt_chars"),
+                            event.get("response_chars"),
+                            event.get("tokens_per_sec"),
+                            event.get("temperature"),
+                            event.get("max_tokens"),
+                            event.get("json_mode"),
+                            event.get("multimodal"),
+                            event.get("video_id"),
+                            event.get("course_name"),
+                            event.get("user_email"),
+                            event.get("cooldown_triggered_sec"),
+                            json.dumps(event.get("extra_metadata") or {}),
+                        ),
+                    )
+                    conn.commit()
+            return True
+        except Exception as e:
+            print(f"[LLM Audit DB Notice] insert_llm_audit_event fallback: {e}")
+            return False
+        finally:
+            if conn:
+                conn.close()
+
+    @staticmethod
+    def _percentile(values: List[float], pct: float) -> Optional[float]:
+        if not values:
+            return None
+        s = sorted(values)
+        k = (len(s) - 1) * pct
+        f = int(k)
+        c = min(f + 1, len(s) - 1)
+        if f == c:
+            return round(float(s[f]), 1)
+        return round(float(s[f] + (s[c] - s[f]) * (k - f)), 1)
+
+    def _compute_llm_audit_dashboard_from_rows(
+        self,
+        rows: List[Dict[str, Any]],
+        norm_window: str,
+        trunc_unit: str,
+    ) -> Dict[str, Any]:
+        total = len(rows)
+        success_count = sum(1 for r in rows if r.get("status") == "success")
+        timeout_count = sum(1 for r in rows if r.get("status") == "timeout")
+        rate_limited_count = sum(1 for r in rows if r.get("status") == "rate_limited")
+        parse_error_count = sum(1 for r in rows if r.get("status") == "parse_error")
+        other_error_count = total - success_count - timeout_count - rate_limited_count - parse_error_count
+        fallback_attempts = sum(1 for r in rows if int(r.get("attempt_index") or 0) > 0)
+
+        latencies = [float(r["latency_ms"]) for r in rows if r.get("latency_ms") is not None]
+        tps_vals = [float(r["tokens_per_sec"]) for r in rows if r.get("tokens_per_sec") is not None]
+        total_prompt_tokens = sum(int(r.get("prompt_tokens") or 0) for r in rows)
+        total_completion_tokens = sum(int(r.get("completion_tokens") or 0) for r in rows)
+        total_tokens = sum(int(r.get("total_tokens") or 0) for r in rows)
+
+        kpis = {
+            "total_calls": total,
+            "success_count": success_count,
+            "success_rate": round((success_count / total) * 100.0, 2) if total else 0.0,
+            "timeout_count": timeout_count,
+            "timeout_rate": round((timeout_count / total) * 100.0, 2) if total else 0.0,
+            "rate_limited_count": rate_limited_count,
+            "rate_limited_rate": round((rate_limited_count / total) * 100.0, 2) if total else 0.0,
+            "parse_error_count": parse_error_count,
+            "other_error_count": other_error_count,
+            "fallback_attempts": fallback_attempts,
+            "fallback_rate": round((fallback_attempts / total) * 100.0, 2) if total else 0.0,
+            "avg_latency_ms": round(sum(latencies) / len(latencies), 1) if latencies else None,
+            "p50_latency_ms": self._percentile(latencies, 0.50),
+            "p95_latency_ms": self._percentile(latencies, 0.95),
+            "avg_tokens_per_sec": round(sum(tps_vals) / len(tps_vals), 2) if tps_vals else None,
+            "total_prompt_tokens": total_prompt_tokens,
+            "total_completion_tokens": total_completion_tokens,
+            "total_tokens": total_tokens,
+        }
+
+        by_model_map: Dict[tuple, List[Dict[str, Any]]] = {}
+        by_task_map: Dict[str, List[Dict[str, Any]]] = {}
+        buckets_map: Dict[str, List[Dict[str, Any]]] = {}
+        for r in rows:
+            mkey = (r.get("model_name") or "unknown", r.get("provider") or "unknown")
+            by_model_map.setdefault(mkey, []).append(r)
+            tkey = r.get("task_type") or "unknown"
+            by_task_map.setdefault(tkey, []).append(r)
+
+            ts = str(r.get("created_at") or "")
+            if trunc_unit == "minute" and len(ts) >= 16:
+                bkey = ts[:16] + ":00Z"
+            elif trunc_unit == "hour" and len(ts) >= 13:
+                bkey = ts[:13] + ":00:00Z"
+            elif len(ts) >= 10:
+                bkey = ts[:10]
+            else:
+                bkey = "unknown"
+            buckets_map.setdefault(bkey, []).append(r)
+
+        def _summarize_group(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+            n = len(items)
+            ok = sum(1 for x in items if x.get("status") == "success")
+            to = sum(1 for x in items if x.get("status") == "timeout")
+            rl = sum(1 for x in items if x.get("status") == "rate_limited")
+            pe = sum(1 for x in items if x.get("status") == "parse_error")
+            err = n - ok - to - rl - pe
+            lats = [float(x["latency_ms"]) for x in items if x.get("latency_ms") is not None]
+            tps = [float(x["tokens_per_sec"]) for x in items if x.get("tokens_per_sec") is not None]
+            return {
+                "total_calls": n,
+                "success_count": ok,
+                "success_rate": round((ok / n) * 100.0, 2) if n else 0.0,
+                "timeout_count": to,
+                "timeout_rate": round((to / n) * 100.0, 2) if n else 0.0,
+                "rate_limited_count": rl,
+                "rate_limited_rate": round((rl / n) * 100.0, 2) if n else 0.0,
+                "parse_error_count": pe,
+                "error_count": err,
+                "avg_latency_ms": round(sum(lats) / len(lats), 1) if lats else None,
+                "p50_latency_ms": self._percentile(lats, 0.50),
+                "p95_latency_ms": self._percentile(lats, 0.95),
+                "avg_tokens_per_sec": round(sum(tps) / len(tps), 2) if tps else None,
+                "total_tokens": sum(int(x.get("total_tokens") or 0) for x in items),
+            }
+
+        models = sorted(
+            [{"model_name": m, "provider": p, **_summarize_group(items)} for (m, p), items in by_model_map.items()],
+            key=lambda x: (-x["total_calls"], x["model_name"]),
+        )
+        tasks = sorted(
+            [{"task_type": t, **_summarize_group(items)} for t, items in by_task_map.items()],
+            key=lambda x: (-x["total_calls"], x["task_type"]),
+        )
+        series = [
+            {"bucket": b, **_summarize_group(items)}
+            for b, items in sorted(buckets_map.items())
+        ]
+
+        return {
+            "window": norm_window,
+            "bucket_unit": trunc_unit,
+            "kpis": kpis,
+            "series": series,
+            "models": models,
+            "tasks": tasks,
+        }
+
+    def get_llm_audit_dashboard(
+        self,
+        window: str = "7d",
+        task_type: Optional[str] = None,
+        provider: Optional[str] = None,
+        model_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Compute rolling LLM audit KPIs, time-series buckets, model leaderboard, and task breakdown."""
+        hours_back, trunc_unit, norm_window = self._parse_llm_audit_window(window)
+        rows = self.get_llm_audit_events(
+            window=norm_window,
+            model_name=model_name,
+            task_type=task_type,
+            provider=provider,
+            limit=5000,
+        )
+        return self._compute_llm_audit_dashboard_from_rows(rows, norm_window, trunc_unit)
+
+    def get_llm_audit_events(
+        self,
+        window: str = "7d",
+        model_name: Optional[str] = None,
+        status: Optional[str] = None,
+        task_type: Optional[str] = None,
+        provider: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Fetch recent LLM audit events filtered by rolling window and dimensions."""
+        hours_back, _, _ = self._parse_llm_audit_window(window)
+        safe_limit = max(1, min(int(limit or 100), 10000))
+        clean_model = (model_name or "").strip() or None
+        clean_status = (status or "").strip().lower() or None
+        clean_task = (task_type or "").strip() or None
+        clean_provider = (provider or "").strip().lower() or None
+
+        conn = None
+        try:
+            conn = self._get_connection()
+            with conn:
+                with conn.cursor() as cursor:
+                    clauses = ["created_at >= NOW() - (%s || ' hours')::interval"]
+                    params: List[Any] = [str(hours_back)]
+                    if clean_model:
+                        clauses.append("model_name = %s")
+                        params.append(clean_model)
+                    if clean_status:
+                        clauses.append("status = %s")
+                        params.append(clean_status)
+                    if clean_task:
+                        clauses.append("task_type = %s")
+                        params.append(clean_task)
+                    if clean_provider:
+                        clauses.append("provider = %s")
+                        params.append(clean_provider)
+                    params.append(safe_limit)
+
+                    cursor.execute(
+                        f"""
+                        SELECT id, request_id, attempt_index, provider, model_name, task_type, caller,
+                               preferred_model, status, http_status_code, error_type, error_message,
+                               finish_reason, latency_ms, timeout_sec, prompt_tokens, completion_tokens,
+                               total_tokens, reasoning_tokens, cached_tokens, estimated_input_tokens,
+                               prompt_chars, response_chars, tokens_per_sec, temperature, max_tokens,
+                               json_mode, multimodal, video_id, course_name, user_email,
+                               cooldown_triggered_sec, extra_metadata, created_at
+                        FROM lecturescribe_llm_audit_logs
+                        WHERE {' AND '.join(clauses)}
+                        ORDER BY created_at DESC, id DESC
+                        LIMIT %s;
+                        """,
+                        tuple(params),
+                    )
+                    db_rows = cursor.fetchall() or []
+                    out: List[Dict[str, Any]] = []
+                    for r in db_rows:
+                        item = dict(r)
+                        if item.get("created_at") and hasattr(item["created_at"], "isoformat"):
+                            item["created_at"] = item["created_at"].isoformat()
+                        if isinstance(item.get("extra_metadata"), str):
+                            try:
+                                item["extra_metadata"] = json.loads(item["extra_metadata"])
+                            except Exception:
+                                item["extra_metadata"] = {}
+                        out.append(item)
+                    return out
+        except Exception as e:
+            print(f"[LLM Audit DB Notice] get_llm_audit_events fallback: {e}")
+            mem = list(reversed(self._get_llm_audit_memory()))
+            filtered = []
+            for item in mem:
+                if clean_model and item.get("model_name") != clean_model:
+                    continue
+                if clean_status and item.get("status") != clean_status:
+                    continue
+                if clean_task and item.get("task_type") != clean_task:
+                    continue
+                if clean_provider and item.get("provider") != clean_provider:
+                    continue
+                filtered.append(item)
+                if len(filtered) >= safe_limit:
+                    break
+            return filtered
+        finally:
+            if conn:
+                conn.close()
 
 
 # Export singleton instance

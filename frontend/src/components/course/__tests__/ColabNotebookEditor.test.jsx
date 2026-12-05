@@ -3,6 +3,13 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import ColabNotebookEditor from '../ColabNotebookEditor';
 import CourseAssignments from '../CourseAssignments';
+import LectureScribeNotebook from '../LectureScribeNotebook';
+import {
+  isNotebookContent,
+  parseDraftToNotebookCells,
+  notebookCellsToMarkdown,
+  buildIpynbObject
+} from '../../../utils/notebookUtils';
 
 describe('ColabNotebookEditor Component', () => {
   beforeEach(() => {
@@ -199,6 +206,643 @@ describe('ColabNotebookEditor Component', () => {
       expect(screen.getByText(/Python 3 • Connected/i)).toBeInTheDocument();
       expect(screen.getByRole('button', { name: /^File$/i })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: /^Runtime$/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Download PDF/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Toggle AI Assistant/i })).toBeInTheDocument();
     });
+
+    // Colab AI Assistant is open by default on the right — ask for code and insert into notebook
+    global.fetch = vi.fn().mockImplementation(async (url) => {
+      if (url.includes('/notebook/chat')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'success',
+            reply: 'Generated 80/20 split using scikit-learn.',
+            actions: [
+              {
+                type: 'insert_code',
+                cell_index: null,
+                title: '80/20 Train-Test Split',
+                content: 'from sklearn.model_selection import train_test_split\nprint("split ready")'
+              }
+            ]
+          })
+        };
+      }
+      return { ok: true, json: async () => ({ status: 'success' }) };
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('colab-ai-assistant-panel')).toBeInTheDocument();
+      expect(screen.getByText(/LectureScribe Co-Pilot/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/Ask Colab AI Assistant/i), {
+      target: { value: 'Write an 80/20 train test split' }
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Send AI prompt/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Generated 80\/20 split using scikit-learn/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Insert AI Code Cell/i }));
+    await waitFor(() => {
+      expect(screen.getByDisplayValue(/split ready/i)).toBeInTheDocument();
+    });
+  });
+
+  it('supports Run All, Clear Outputs, Restart Kernel, +Code/+Markdown, reorder, copy, and delete cell', async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText: writeTextMock } });
+
+    const calledUrls = [];
+    global.fetch = vi.fn().mockImplementation(async (url) => {
+      calledUrls.push(url);
+      if (url.includes('/notebook/execute-all')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'ok',
+            notebook_json: {
+              nbformat: 4,
+              nbformat_minor: 5,
+              metadata: {},
+              cells: [
+                { cell_type: 'markdown', source: ['# Lab 7'] },
+                {
+                  cell_type: 'code',
+                  execution_count: 1,
+                  source: ['print("all ran")'],
+                  outputs: [
+                    { output_type: 'stream', name: 'stdout', text: ['all ran\n'] },
+                    { output_type: 'stream', name: 'stderr', text: ['warn msg\n'] },
+                    { output_type: 'execute_result', execution_count: 1, data: { 'text/html': '<table><tr><th>col</th></tr><tr><td>99</td></tr></table>' } }
+                  ]
+                }
+              ]
+            },
+            kernel: { state: 'idle', execution_count: 1 }
+          })
+        };
+      }
+      if (url.includes('/notebook/kernel/restart')) {
+        return { ok: true, json: async () => ({ status: 'restarted', kernel: { state: 'idle' } }) };
+      }
+      return { ok: true, json: async () => ({ status: 'success', files: [] }) };
+    });
+
+    render(
+      <ColabNotebookEditor
+        courseSlug="data-science-lab"
+        sessionId="sess_full_ops"
+        draftMarkdown={sampleDraft}
+      />
+    );
+
+    // 1. Run All -> renders stdout, stderr, and HTML DataFrame table
+    fireEvent.click(screen.getByRole('button', { name: /Run All Cells/i }));
+    await waitFor(() => {
+      const outBox = screen.getByTestId('notebook-cell-outputs');
+      expect(within(outBox).getByText(/all ran/i)).toBeInTheDocument();
+      expect(within(outBox).getByText(/warn msg/i)).toBeInTheDocument();
+      expect(within(outBox).getByText('99')).toBeInTheDocument();
+    });
+
+    // 2. Clear Outputs removes output box
+    fireEvent.click(screen.getByRole('button', { name: /Clear Outputs/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('notebook-cell-outputs')).not.toBeInTheDocument();
+    });
+
+    // 3. Restart Kernel calls restart endpoint
+    fireEvent.click(screen.getByRole('button', { name: /Restart Kernel/i }));
+    await waitFor(() => {
+      expect(calledUrls.some((u) => u.includes('/notebook/kernel/restart'))).toBe(true);
+    });
+
+    // 4. Add Code and Markdown cells
+    expect(screen.getAllByTestId('notebook-code-cell')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: /^Code$/i }));
+    expect(screen.getAllByTestId('notebook-code-cell')).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole('button', { name: /^Markdown$/i }));
+    expect(screen.getAllByTestId('notebook-markdown-cell')).toHaveLength(2);
+
+    // 5. Copy code cell writes to clipboard
+    fireEvent.click(screen.getByRole('button', { name: /Copy code cell 1/i }));
+    expect(writeTextMock).toHaveBeenCalledWith('print("all ran")');
+  });
+
+  it('supports Shift+Enter and Ctrl+Enter execution inside a code cell', async () => {
+    const executedCalls = [];
+    global.fetch = vi.fn().mockImplementation(async (url, opts) => {
+      if (url.includes('/notebook/execute-cell')) {
+        executedCalls.push(JSON.parse(opts.body).code);
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'ok',
+            execution_count: executedCalls.length,
+            elapsed_ms: 15,
+            outputs: [{ output_type: 'execute_result', execution_count: executedCalls.length, data: { 'text/plain': '42' } }],
+            kernel: { state: 'idle' }
+          })
+        };
+      }
+      return { ok: true, json: async () => ({ status: 'success' }) };
+    });
+
+    render(
+      <ColabNotebookEditor
+        courseSlug="data-science-lab"
+        sessionId="sess_keys"
+        draftMarkdown={'```python\nval = 42\n```'}
+      />
+    );
+
+    const textarea = screen.getByDisplayValue('val = 42');
+    // Shift+Enter triggers cell run
+    fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true });
+
+    await waitFor(() => {
+      expect(executedCalls).toHaveLength(1);
+      expect(screen.getByText(/Out\[1\]: 42/i)).toBeInTheDocument();
+    });
+
+    // Ctrl+Enter also triggers cell run
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+
+    await waitFor(() => {
+      expect(executedCalls).toHaveLength(2);
+      expect(screen.getByText(/Out\[2\]: 42/i)).toBeInTheDocument();
+    });
+  });
+
+  it('supports Explain cell action and Undo after applying Co-Pilot fix', async () => {
+    const nbWithErr = {
+      nbformat: 4,
+      nbformat_minor: 5,
+      metadata: {},
+      cells: [
+        {
+          cell_type: 'code',
+          execution_count: 1,
+          source: ['print(bad_var)'],
+          outputs: [{ output_type: 'error', ename: 'NameError', evalue: 'not defined', traceback: ['NameError'] }]
+        }
+      ]
+    };
+
+    global.fetch = vi.fn().mockImplementation(async (url, opts) => {
+      if (url.includes('/notebook/cell-assist')) {
+        const body = JSON.parse(opts.body);
+        if (body.action === 'explain') {
+          return {
+            ok: true,
+            json: async () => ({ status: 'success', action: 'explain', explanation: 'Prints bad_var to stdout.', updated_source: body.cell_source })
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({ status: 'success', action: 'fix', explanation: 'Initialized bad_var.', updated_source: 'bad_var = 1\nprint(bad_var)' })
+        };
+      }
+      return { ok: true, json: async () => ({ status: 'success' }) };
+    });
+
+    render(
+      <ColabNotebookEditor
+        courseSlug="data-science-lab"
+        sessionId="sess_undo"
+        notebookJson={nbWithErr}
+        draftMarkdown={'```python\nprint(bad_var)\n```'}
+      />
+    );
+
+    // Explain action
+    fireEvent.click(screen.getByRole('button', { name: /^Explain$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Prints bad_var to stdout/i)).toBeInTheDocument();
+    });
+
+    // Fix -> Apply -> Undo restores original code
+    fireEvent.click(screen.getByRole('button', { name: /Fix with Co-Pilot/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Initialized bad_var/i)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Apply Code/i }));
+    await waitFor(() => {
+      expect(screen.getByDisplayValue(/bad_var = 1/i)).toBeInTheDocument();
+    });
+
+    // Undo button appears and restores original source
+    const undoBtn = screen.getByLabelText(/Undo Co-Pilot edit/i);
+    fireEvent.click(undoBtn);
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('print(bad_var)')).toBeInTheDocument();
+    });
+  });
+
+  it('handles LectureScribeNotebook TOC sidebar, filename edit, Download PDF, and Download .ipynb', async () => {
+    const calledEndpoints = [];
+    global.URL.createObjectURL = vi.fn(() => 'blob:mock');
+    global.URL.revokeObjectURL = vi.fn();
+
+    global.fetch = vi.fn().mockImplementation(async (url) => {
+      calledEndpoints.push(url);
+      if (url.includes('/assignments/studio/asgn_nb_toc')) {
+        if (url.includes('/compile-pdf')) {
+          return { ok: true, json: async () => ({ status: 'completed', pdf_blob_name: 'a.pdf' }) };
+        }
+        if (url.includes('/compile-ipynb')) {
+          return {
+            ok: true,
+            json: async () => ({
+              status: 'completed',
+              ipynb_filename: 'Renamed_Lab.ipynb',
+              notebook_json: { nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [] }
+            })
+          };
+        }
+        if (url.includes('/notebook/state')) {
+          return { ok: true, json: async () => ({ status: 'success' }) };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'success',
+            session_id: 'asgn_nb_toc',
+            title: 'Lab_7.ipynb',
+            draft_markdown: '# Introduction\n\n## Data Split\n\n```python\nprint(1)\n```',
+            notebook_json: {
+              nbformat: 4,
+              nbformat_minor: 5,
+              metadata: {},
+              cells: [
+                { cell_type: 'markdown', source: ['# Introduction\n\n## Data Split'] },
+                { cell_type: 'code', execution_count: null, outputs: [], source: ['print(1)'] }
+              ]
+            }
+          })
+        };
+      }
+      return { ok: true, json: async () => ({ status: 'success', files: [] }) };
+    });
+
+    render(
+      <LectureScribeNotebook
+        courseName="Data Science Lab"
+        initialSessionId="asgn_nb_toc"
+        onClose={vi.fn()}
+        userEmail="student@example.com"
+        userName="Dipesh"
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('Lab_7.ipynb')).toBeInTheDocument();
+    });
+
+    // 1. Toggle Table of Contents sidebar -> shows extracted headings
+    fireEvent.click(screen.getByRole('button', { name: /Toggle Table of Contents/i }));
+    await waitFor(() => {
+      const toc = screen.getByTestId('colab-toc-sidebar');
+      expect(within(toc).getByText('Introduction')).toBeInTheDocument();
+      expect(within(toc).getByText('Data Split')).toBeInTheDocument();
+    });
+
+    // 2. Rename notebook inline -> triggers PUT /notebook/state on blur
+    const nameInput = screen.getByLabelText(/Notebook filename/i);
+    fireEvent.change(nameInput, { target: { value: 'Renamed_Lab.ipynb' } });
+    fireEvent.blur(nameInput);
+    await waitFor(() => {
+      expect(calledEndpoints.some((u) => u.includes('/notebook/state'))).toBe(true);
+    });
+
+    // 3. Download PDF triggers /compile-pdf
+    fireEvent.click(screen.getByRole('button', { name: /Download PDF/i }));
+    await waitFor(() => {
+      expect(calledEndpoints.some((u) => u.includes('/compile-pdf'))).toBe(true);
+    });
+
+    // 4. Download .ipynb triggers /compile-ipynb
+    fireEvent.click(screen.getByRole('button', { name: /Download \.ipynb/i }));
+    await waitFor(() => {
+      expect(calledEndpoints.some((u) => u.includes('/compile-ipynb'))).toBe(true);
+    });
+  });
+
+  it('verifies notebookUtils parsing, round-trip markdown sync, and nbformat v4 export', () => {
+    const md = '# Title\n\n```python\nx = 1\nprint(x)\n```\n\nSummary text.';
+    expect(isNotebookContent(md)).toBe(true);
+    expect(isNotebookContent('Plain essay paragraph.', 'essay')).toBe(false);
+
+    const cells = parseDraftToNotebookCells(md);
+    expect(cells).toHaveLength(3);
+    expect(cells.map((c) => c.cell_type)).toEqual(['markdown', 'code', 'markdown']);
+
+    const roundTrip = notebookCellsToMarkdown(cells);
+    expect(roundTrip).toContain('# Title');
+    expect(roundTrip).toContain('```python\nx = 1\nprint(x)\n```');
+    expect(roundTrip).toContain('Summary text.');
+
+    const ipynb = buildIpynbObject(md);
+    expect(ipynb.nbformat).toBe(4);
+    expect(ipynb.cells[1].cell_type).toBe('code');
+    expect(parseDraftToNotebookCells(JSON.stringify(ipynb))).toHaveLength(3);
+  });
+
+  it('renders Python syntax highlighting, line numbers, Ctrl+Space autocomplete, and handles SSE streams', async () => {
+    const encoder = new TextEncoder();
+    global.fetch = vi.fn().mockImplementation(async (url) => {
+      if (url.includes('/notebook/execute-cell-stream')) {
+        const sseBody = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"type":"stream","name":"stdout","text":"step 1\\n","execution_count":1}\n\n'));
+            controller.enqueue(encoder.encode('data: {"type":"done","status":"ok","execution_count":1,"elapsed_ms":19,"outputs":[{"output_type":"stream","name":"stdout","text":["step 1\\n"]}],"kernel":{"state":"idle"}}\n\n'));
+            controller.close();
+          }
+        });
+        return {
+          ok: true,
+          headers: { get: () => 'text/event-stream' },
+          body: sseBody
+        };
+      }
+      return { ok: true, json: async () => ({ status: 'success' }) };
+    });
+
+    render(
+      <ColabNotebookEditor
+        courseSlug="data-science-lab"
+        sessionId="sess_stream_ac"
+        draftMarkdown={'```python\npri\n```'}
+      />
+    );
+
+    expect(screen.getByTestId('python-line-gutter')).toBeInTheDocument();
+    expect(screen.getByTestId('python-syntax-highlight')).toBeInTheDocument();
+
+    const textarea = screen.getByDisplayValue('pri');
+    textarea.focus();
+    textarea.setSelectionRange(3, 3);
+    fireEvent.keyDown(textarea, { key: ' ', ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByTestId('python-autocomplete-menu')).toBeInTheDocument();
+      expect(within(screen.getByTestId('python-autocomplete-menu')).getByText('print')).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('print')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Run code cell 1/i }));
+    await waitFor(() => {
+      const outBox = screen.getByTestId('notebook-cell-outputs');
+      expect(within(outBox).getByText(/step 1/i)).toBeInTheDocument();
+    });
+  });
+
+  it('imports an uploaded .ipynb file via LectureScribeNotebook File menu', async () => {
+    const mockImportedNb = {
+      nbformat: 4,
+      nbformat_minor: 5,
+      cells: [
+        { cell_type: 'markdown', metadata: {}, source: ['# Uploaded Notebook\n'] },
+        { cell_type: 'code', execution_count: 1, metadata: {}, outputs: [], source: ['z = 123\n'] }
+      ]
+    };
+
+    global.fetch = vi.fn().mockImplementation(async (url) => {
+      if (url.includes('/notebook/new')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'success',
+            session_id: 'nb_import_test',
+            title: 'Untitled_Notebook.ipynb',
+            draft_markdown: '```python\n\n```',
+            notebook_json: { nbformat: 4, nbformat_minor: 5, cells: [{ cell_type: 'code', source: [''], outputs: [], execution_count: null }] }
+          })
+        };
+      }
+      if (url.includes('/notebook/import-ipynb')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'success',
+            session_id: 'nb_import_test',
+            title: 'uploaded_lab.ipynb',
+            notebook_json: mockImportedNb,
+            draft_markdown: '# Uploaded Notebook\n\n```python\nz = 123\n```'
+          })
+        };
+      }
+      return { ok: true, json: async () => ({ status: 'success' }) };
+    });
+
+    render(<LectureScribeNotebook courseName="Data Science Lab" onClose={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('Untitled_Notebook.ipynb')).toBeInTheDocument();
+    });
+
+    const uploadInput = screen.getByLabelText(/Upload \.ipynb file/i);
+    const file = new File([JSON.stringify(mockImportedNb)], 'uploaded_lab.ipynb', { type: 'application/json' });
+    fireEvent.change(uploadInput, { target: { files: [file] } });
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('uploaded_lab.ipynb')).toBeInTheDocument();
+      expect(screen.getByDisplayValue('z = 123')).toBeInTheDocument();
+    });
+  });
+
+  it('restores saved chat history and persists new chat messages and notebook edits', async () => {
+    const savedStateCalls = [];
+    const existingSession = {
+      status: 'success',
+      session_id: 'asgn_studio_nb_saved1',
+      title: 'Saved_Notebook.ipynb',
+      draft_markdown: '```python\na = 10\n```',
+      notebook_json: {
+        nbformat: 4,
+        nbformat_minor: 5,
+        metadata: {},
+        cells: [
+          { cell_type: 'code', execution_count: null, metadata: {}, outputs: [], source: ['a = 10'] }
+        ]
+      },
+      chat_history: [
+        { role: 'user', content: 'Previous question about regression' },
+        { role: 'assistant', content: 'Previous regression answer', code: 'print("prev")' }
+      ]
+    };
+
+    global.fetch = vi.fn().mockImplementation(async (url, opts = {}) => {
+      if (url.endsWith('/assignments/studio/asgn_studio_nb_saved1') && (!opts.method || opts.method === 'GET')) {
+        return { ok: true, json: async () => existingSession };
+      }
+      if (url.includes('/notebook/chat')) {
+        const body = JSON.parse(opts.body);
+        expect(Array.isArray(body.chat_history)).toBe(true);
+        expect(body.chat_history).toHaveLength(2);
+        expect(Array.isArray(body.cells)).toBe(true);
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'success',
+            reply: 'Generated mean calculation.',
+            actions: [
+              {
+                type: 'insert_code',
+                cell_index: null,
+                title: 'Compute mean',
+                content: 'print(sum([1, 2, 3]) / 3)'
+              }
+            ]
+          })
+        };
+      }
+      if (url.includes('/notebook/state') && opts.method === 'PUT') {
+        savedStateCalls.push(JSON.parse(opts.body));
+        return { ok: true, json: async () => ({ status: 'success' }) };
+      }
+      return { ok: true, json: async () => ({ status: 'success' }) };
+    });
+
+    const onSessionChange = vi.fn();
+    render(
+      <LectureScribeNotebook
+        courseName="Data Science Lab"
+        initialSessionId="asgn_studio_nb_saved1"
+        onClose={vi.fn()}
+        onSessionChange={onSessionChange}
+      />
+    );
+
+    // 1. Restores saved title, cell content, and prior chat messages
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('Saved_Notebook.ipynb')).toBeInTheDocument();
+      expect(screen.getByDisplayValue('a = 10')).toBeInTheDocument();
+      expect(screen.getByText('Previous question about regression')).toBeInTheDocument();
+      expect(screen.getByText('Previous regression answer')).toBeInTheDocument();
+    });
+    expect(onSessionChange).toHaveBeenCalledWith('asgn_studio_nb_saved1');
+
+    // 2. Sending a new AI prompt persists the updated chat_history via PUT /notebook/state
+    const chatInput = screen.getByLabelText(/Ask Colab AI Assistant/i);
+    fireEvent.change(chatInput, { target: { value: 'Compute mean of 1, 2, 3' } });
+    fireEvent.click(screen.getByLabelText(/Send AI prompt/i));
+
+    await waitFor(() => {
+      expect(screen.getByText('Generated mean calculation.')).toBeInTheDocument();
+      expect(screen.getAllByTestId('ai-response-time').length).toBeGreaterThanOrEqual(1);
+    });
+
+    await waitFor(() => {
+      const chatSave = savedStateCalls.find((p) => Array.isArray(p.chat_history) && p.chat_history.length === 4);
+      expect(chatSave).toBeTruthy();
+      expect(chatSave.chat_history[2]).toEqual({ role: 'user', content: 'Compute mean of 1, 2, 3' });
+      expect(chatSave.chat_history[3]).toEqual({
+        role: 'assistant',
+        content: 'Generated mean calculation.',
+        response_time_ms: expect.any(Number),
+        actions: [
+          {
+            type: 'insert_code',
+            cell_index: null,
+            title: 'Compute mean',
+            content: 'print(sum([1, 2, 3]) / 3)'
+          }
+        ]
+      });
+    });
+
+    // 3. Editing code in a cell triggers debounced autosave to PUT /notebook/state
+    const codeEditor = screen.getByDisplayValue('a = 10');
+    fireEvent.change(codeEditor, { target: { value: 'a = 999' } });
+
+    await waitFor(
+      () => {
+        const contentSave = savedStateCalls.find((p) => (p.draft_markdown || '').includes('a = 999'));
+        expect(contentSave).toBeTruthy();
+      },
+      { timeout: 2500 }
+    );
+  });
+
+  it('provides Pandas DataFrame/Series autocomplete, column hints, and live call signature helpers', async () => {
+    const { default: PythonCodeCellEditor } = await import('../PythonCodeCellEditor');
+    let currentCode = "sales = pd.read_csv('Dataset_CSV.csv')\n";
+    const { rerender } = render(
+      <PythonCodeCellEditor
+        value={currentCode}
+        onChange={(v) => { currentCode = v; }}
+        allNotebookCode={currentCode}
+        workspaceFiles={[{ filename: 'Dataset_CSV.csv', columns: ['A', 'B', 'Revenue'] }]}
+        colabDark={true}
+      />
+    );
+
+    const textarea = screen.getByRole('textbox');
+
+    // 1. Inferred DataFrame variable `sales.me` suggests mean/median/merge with API doc
+    const typed1 = "sales = pd.read_csv('Dataset_CSV.csv')\nsales.me";
+    fireEvent.change(textarea, { target: { value: typed1, selectionStart: typed1.length } });
+    rerender(
+      <PythonCodeCellEditor
+        value={typed1}
+        onChange={(v) => { currentCode = v; }}
+        allNotebookCode={typed1}
+        workspaceFiles={[{ filename: 'Dataset_CSV.csv', columns: ['A', 'B', 'Revenue'] }]}
+        colabDark={true}
+      />
+    );
+    const menu = screen.getByTestId('python-autocomplete-menu');
+    expect(menu).toHaveTextContent('mean');
+    expect(menu).toHaveTextContent('median');
+    expect(menu).toHaveTextContent(/Return the mean/i);
+
+    // 2. Bracket column-name completion `sales['Re` suggests Revenue
+    const typed2 = "sales = pd.read_csv('Dataset_CSV.csv')\nsales['Re";
+    fireEvent.change(textarea, { target: { value: typed2, selectionStart: typed2.length } });
+    expect(screen.getByTestId('python-autocomplete-menu')).toHaveTextContent('Revenue');
+
+    // 3. Live call-signature helper inside `sales.mean(`
+    const typed3 = "sales = pd.read_csv('Dataset_CSV.csv')\nsales.mean(";
+    fireEvent.change(textarea, { target: { value: typed3, selectionStart: typed3.length } });
+    const sigHelp = screen.getByTestId('python-signature-help');
+    expect(sigHelp).toHaveTextContent('DataFrame.mean');
+    expect(sigHelp).toHaveTextContent('numeric_only=False');
+
+    // 4. Multi-line Ctrl+/ toggles # comments on all selected lines
+    let multiCode = 'x = 1\ny = 2\nz = 3';
+    rerender(
+      <PythonCodeCellEditor
+        value={multiCode}
+        onChange={(v) => { multiCode = v; }}
+        allNotebookCode={multiCode}
+        colabDark={true}
+      />
+    );
+    textarea.selectionStart = 0;
+    textarea.selectionEnd = 11; // spans lines 1 and 2
+    fireEvent.keyDown(textarea, { key: '/', code: 'Slash', ctrlKey: true });
+    expect(multiCode).toBe('# x = 1\n# y = 2\nz = 3');
+
+    // Pressing Ctrl+/ again uncomments the selected lines
+    rerender(
+      <PythonCodeCellEditor
+        value={multiCode}
+        onChange={(v) => { multiCode = v; }}
+        allNotebookCode={multiCode}
+        colabDark={true}
+      />
+    );
+    textarea.selectionStart = 0;
+    textarea.selectionEnd = 15;
+    fireEvent.keyDown(textarea, { key: '/', code: 'Slash', ctrlKey: true });
+    expect(multiCode).toBe('x = 1\ny = 2\nz = 3');
   });
 });

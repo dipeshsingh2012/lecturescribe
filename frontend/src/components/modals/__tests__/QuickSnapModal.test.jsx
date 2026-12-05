@@ -8,12 +8,13 @@ describe('QuickSnapModal Component', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders the floating quick solver button with hotkey label', () => {
+  it('renders the compact icon-only floating quick solver button with tooltip', () => {
     render(<QuickSnapModal courseContext="Calculus I" />);
     const btn = screen.getByRole('button', { name: /Quick Snap & Solve/i });
     expect(btn).toBeInTheDocument();
-    expect(screen.getByText('Quick Solver')).toBeInTheDocument();
-    expect(screen.getByText('Ctrl+Shift+V')).toBeInTheDocument();
+    expect(btn).toHaveAttribute('title', expect.stringContaining('Ctrl+Shift+V'));
+    expect(screen.queryByText('Quick Solver')).toBeNull();
+    expect(screen.queryByText('Ctrl+Shift+V')).toBeNull();
   });
 
   it('opens modal when clicking the floating button', () => {

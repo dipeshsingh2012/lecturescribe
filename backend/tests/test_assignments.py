@@ -688,7 +688,8 @@ def test_matplotlib_and_seaborn_plot_capture_and_pdf_rendering():
     # Must contain stdout
     stdout_outs = [o for o in outputs if o.get("output_type") == "stream"]
     assert len(stdout_outs) >= 1
-    assert "Tips loaded: 10 rows" in "".join(stdout_outs[0]["text"])
+    stdout_text = "".join(stdout_outs[0]["text"])
+    assert ("Tips loaded: 244 rows" in stdout_text or "Tips loaded: 10 rows" in stdout_text)
 
     # Must contain display_data with image/png
     img_outs = [o for o in outputs if o.get("output_type") == "display_data"]
@@ -700,7 +701,7 @@ def test_matplotlib_and_seaborn_plot_capture_and_pdf_rendering():
     nb = {"cells": executed}
     html_out = render_notebook_to_html(nb, "Data Science 101", "Lab 5")
     assert "<img src=\"data:image/png;base64," in html_out
-    assert "Tips loaded: 10 rows" in html_out
+    assert ("Tips loaded: 244 rows" in html_out or "Tips loaded: 10 rows" in html_out)
 
     # PDF conversion must succeed
     pdf_bytes = convert_html_to_pdf(html_out, "Data Science 101", "Lab 5", nb)

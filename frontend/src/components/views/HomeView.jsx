@@ -147,6 +147,31 @@ export default function HomeView({
   currentTheme
 }) {
   const [isHeaderRenameOpen, setIsHeaderRenameOpen] = React.useState(false);
+  const [assignmentsResetSignal, setAssignmentsResetSignal] = React.useState(0);
+  const [isNotebookChromeCollapsed, setIsNotebookChromeCollapsed] = React.useState(false);
+  const [isNotebookActive, setIsNotebookActive] = React.useState(false);
+
+  React.useEffect(() => {
+    const onCollapseEvent = (ev) => {
+      setIsNotebookChromeCollapsed(Boolean(ev?.detail?.collapsed));
+    };
+    const onNotebookActiveEvent = (ev) => {
+      setIsNotebookActive(Boolean(ev?.detail?.active));
+    };
+    window.addEventListener('lecturescribe:notebook-scroll-collapse', onCollapseEvent);
+    window.addEventListener('lecturescribe:notebook-active', onNotebookActiveEvent);
+    return () => {
+      window.removeEventListener('lecturescribe:notebook-scroll-collapse', onCollapseEvent);
+      window.removeEventListener('lecturescribe:notebook-active', onNotebookActiveEvent);
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!selectedCourse || courseViewTab !== 'assignments') {
+      setIsNotebookChromeCollapsed(false);
+      setIsNotebookActive(false);
+    }
+  }, [selectedCourse, courseViewTab]);
 
   const handleHeaderRename = async (courseId, newName) => {
     if (typeof handleRenameCourse === 'function') {
@@ -280,7 +305,14 @@ export default function HomeView({
   }
 
   return (
-    <Box sx={{ maxWidth: '1600px', width: '100%', mx: 'auto', p: { xs: 1.5, sm: 2.5, md: 4 } }}>
+    <Box
+      sx={{
+        maxWidth: isNotebookActive ? '100%' : '1600px',
+        width: '100%',
+        mx: 'auto',
+        p: isNotebookActive ? 0 : { xs: 1.5, sm: 2.5, md: 4 }
+      }}
+    >
       {!selectedCourse && (
         <HeroBanner
           googleUser={googleUser}
@@ -337,7 +369,19 @@ export default function HomeView({
         </Box>
       )}
 
-      {/* Library Header & Search Bar */}
+      {/* Library Header & Search Bar + Course View Tabs (auto-collapses on notebook scroll) */}
+      <Box
+        data-testid="course-outer-header-collapse"
+        sx={{
+          maxHeight: isNotebookChromeCollapsed ? 0 : 280,
+          opacity: isNotebookChromeCollapsed ? 0 : 1,
+          overflow: 'hidden',
+          pointerEvents: isNotebookChromeCollapsed ? 'none' : 'auto',
+          px: isNotebookActive && !isNotebookChromeCollapsed ? { xs: 1.5, sm: 2.5, md: 4 } : 0,
+          pt: isNotebookActive && !isNotebookChromeCollapsed ? { xs: 1.5, sm: 2, md: 2.5 } : 0,
+          transition: 'max-height 0.22s ease, opacity 0.18s ease, padding 0.22s ease'
+        }}
+      >
       <Box sx={{
         mb: selectedCourse && courseViewTab === 'tutor' ? { xs: 1.25, md: 2.5 } : 2.5,
         display: 'flex',
@@ -709,7 +753,10 @@ export default function HomeView({
               variant={courseViewTab === 'assignments' ? 'contained' : 'outlined'}
               size="small"
               startIcon={<FileCode size={15} />}
-              onClick={() => setCourseViewTab('assignments')}
+              onClick={() => {
+                setAssignmentsResetSignal((n) => n + 1);
+                setCourseViewTab('assignments');
+              }}
               aria-label="Course Assignments"
               sx={{
                 textTransform: 'none',
@@ -928,6 +975,7 @@ export default function HomeView({
           </Box>
         </Box>
       )}
+      </Box>
 
       {/* LEVEL 1: COURSE CARDS VIEW & ACADEMIC CALENDAR & PREDICTED QUIZZES */}
       {!selectedCourse && (
@@ -1159,6 +1207,7 @@ export default function HomeView({
           isTutor={isTutor}
           userEmail={googleUser?.email || ''}
           userName={googleUser?.name || ''}
+          resetSignal={assignmentsResetSignal}
         />
       ) : courseViewTab === 'notes' ? (
         /* LEVEL 2N: COURSE NOTES & SCRATCHPADS TAB */

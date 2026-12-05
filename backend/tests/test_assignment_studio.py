@@ -220,13 +220,20 @@ def test_compile_studio_pdf():
 
 def test_academic_html_rendering():
     md = (
-        "# Title of Research\n\n"
+        "# Math Research\n\n"
         "## Abstract\n"
         "This is an abstract.\n\n"
         "---\n\n"
         "## Evaluation Strategy\n"
         "Early Prediction Lead Time (Δ_{\\text{lead}}): Measuring lead time.\n"
         "Alternative notation: (\\Delta_{\\text{lead}}) and lead rate $\\Delta_{lead}$.\n\n"
+        "$$\n"
+        "\\text{Ideation} \\xrightarrow{\\text{Phase I}} \\text{Discovery}\n"
+        "$$\n\n"
+        "Vector query $\\vec{q}$ and document $\\vec{d}_i$ with $f^*(x) = a * b$ and "
+        "$$\\text{Similarity}(\\vec{q}, \\vec{d}_i) = \\frac{\\vec{q} \\cdot \\vec{d}_i}{\\|\\vec{q}\\| \\|\\vec{d}_i\\|}$$\n\n"
+        "1. First numbered step\n\n"
+        "2. Second numbered step\n\n"
         "---\n\n"
         "| Model | Score |\n"
         "|---|---|\n"
@@ -234,22 +241,36 @@ def test_academic_html_rendering():
         "$$x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$\n"
     )
     html_out = render_academic_document_to_html(md, "CS 101", "Math Research", "Dr. Jane")
-    assert "CS 101" in html_out
     assert "Math Research" in html_out
-    assert "Dr. Jane" in html_out
-    # 1. Date should not be in author header
+    # 1. Top-right course running header, course banner, author, and date must NOT appear
+    assert "@top-right" not in html_out
+    assert "CS 101" not in html_out
+    assert "Dr. Jane" not in html_out
+    assert "Author:" not in html_out
     assert "Date:" not in html_out
-    assert "Author: <strong>Dr. Jane</strong></div>" in html_out
+    # Leading H1 duplicating assignment title must be suppressed
+    assert "<h1 class='doc-title'>Math Research</h1>" not in html_out
     # 2. Section dividers '---' must not be rendered as paragraph text
     assert "<p class='academic-para'>---</p>" not in html_out
     # 3. Subscripts for Delta lead must be properly formatted
     assert "(&Delta;<sub>lead</sub>):" in html_out
     assert "(&Delta;<sub>lead</sub>)" in html_out
     assert "&Delta;<sub>lead</sub>" in html_out
-    # 4. Standard tables and display math
-    assert "<table class='academic-table'>" in html_out
+    # 4. LaTeX fractions, xrightarrow, vectors, norms, and '*' inside math render cleanly
+    assert "math-xarrow" in html_out
+    assert "Phase I" in html_out
+    assert "\\xrightarrow" not in html_out
+    assert "math-frac" in html_out
+    assert "\\frac" not in html_out
+    assert "math-accent-vec" in html_out
+    assert "\\vec" not in html_out
+    assert "&#8214;" in html_out
+    assert "<em>" not in html_out
+    # 5. Ordered list preserved across blank line and table has thead/tbody
+    assert "<ol class='academic-list'>" in html_out
+    assert "<table class='academic-table'><thead>" in html_out
     assert "math-display" in html_out
-    # 5. Internal course lecture video titles or timestamps must NEVER be injected into the academic PDF
+    # 6. Internal course lecture video titles or timestamps must NEVER be injected into the academic PDF
     assert "Course References & Citations" not in html_out
     assert "Timestamp:" not in html_out
 
@@ -324,7 +345,10 @@ def test_available_models_endpoint_and_studio_model_selection(mock_llm_responses
     assert isinstance(data["models"], list)
     assert len(data["models"]) > 0
     assert any("gemini" in m["id"] for m in data["models"])
-    assert data["recommended_model"] == "gemini-3.8-flash"
+    assert data["recommended_model"] == "gemini-4-hydrogen"
+    rec_entry = next(m for m in data["models"] if m["id"] == data["recommended_model"])
+    assert rec_entry["isRecommended"] is True
+    assert "(Recommended)" in rec_entry["displayName"]
 
     # 2. Start studio with explicit model
     chosen_model = "gemini-3.8-flash"
@@ -576,3 +600,300 @@ def test_studio_chat_refinement_preserves_dialogue_context(monkeypatch):
     assert "Dr. Manjunath" in updated_draft
     assert "Bi-weekly progress reviews" in updated_draft
     assert "I have updated the research plan for Dr. Manjunath" in explanation
+
+
+def test_refresh_available_models_filters_and_syncs(monkeypatch):
+    from backend.llm_router import LLMRouter
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setenv("GROQ_API_KEY", "fake-groq-key")
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, headers=None, timeout=10):
+        if "generativelanguage.googleapis.com" in url:
+            return FakeResp(200, {
+                "models": [
+                    {
+                        "name": "models/gemini-3.8-flash",
+                        "displayName": "Gemini 3.8 Flash",
+                        "supportedGenerationMethods": ["generateContent"],
+                        "inputTokenLimit": 1048576,
+                    },
+                    {
+                        "name": "models/gemini-4-hydrogen",
+                        "displayName": "Gemini 4 Hydrogen",
+                        "supportedGenerationMethods": ["generateContent"],
+                        "inputTokenLimit": 1048576,
+                    },
+                    {
+                        "name": "models/lyria-3.5",
+                        "displayName": "Lyria 3.5",
+                        "supportedGenerationMethods": ["generateContent"],
+                        "inputTokenLimit": 1048576,
+                    },
+                    {
+                        "name": "models/gemini-3-pro-image",
+                        "displayName": "Nano Banana Pro",
+                        "supportedGenerationMethods": ["generateContent"],
+                        "inputTokenLimit": 131072,
+                    },
+                ]
+            })
+        if "api.groq.com" in url:
+            return FakeResp(200, {
+                "data": [
+                    {"id": "openai/gpt-oss-120b", "active": True, "context_window": 131072},
+                    {"id": "canopylabs/orpheus-v1-english", "active": True, "context_window": 4000},
+                    {"id": "meta-llama/llama-prompt-guard-2-22m", "active": True, "context_window": 512},
+                ]
+            })
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("backend.llm_router.requests.get", fake_get)
+    monkeypatch.setattr(LLMRouter, "_get_redis_client", lambda self: None)
+
+    router = LLMRouter()
+    models = router.sync_available_models_to_redis()
+    ids = [m["id"] for m in models]
+
+    assert "gemini-3.8-flash" in ids
+    assert "gemini-4-hydrogen" in ids
+    assert "openai/gpt-oss-120b" in ids
+    assert "lyria-3.5" not in ids
+    assert "gemini-3-pro-image" not in ids
+    assert "canopylabs/orpheus-v1-english" not in ids
+    assert "meta-llama/llama-prompt-guard-2-22m" not in ids
+    # Stale default Groq models not in live response should be pruned
+    assert "openai/gpt-oss-20b" not in ids
+
+    h_model = next(m for m in models if m["id"] == "gemini-4-hydrogen")
+    assert h_model["displayName"] == "Gemini 4 Hydrogen (Recommended)"
+    assert h_model["isRecommended"] is True
+
+
+def test_available_models_refresh_endpoints(monkeypatch):
+    refreshed_list = [
+        {
+            "id": "gemini-3.8-flash",
+            "displayName": "Gemini 3.8 Flash (Recommended)",
+            "provider": "Google Gemini",
+            "contextWindow": 1048576,
+            "isRecommended": True,
+            "supportsJson": True,
+            "priority": 0,
+        },
+        {
+            "id": "gemini-4-hydrogen",
+            "displayName": "Gemini 4 Hydrogen",
+            "provider": "Google Gemini",
+            "contextWindow": 1048576,
+            "isRecommended": False,
+            "supportsJson": True,
+            "priority": 1,
+        },
+    ]
+
+    with patch("backend.llm_router.llm_router.sync_available_models_to_redis", return_value=refreshed_list) as mock_sync:
+        resp_get = client.get("/api/llm/available-models?refresh=true")
+        assert resp_get.status_code == 200
+        assert resp_get.json()["refreshed"] is True
+        assert [m["id"] for m in resp_get.json()["models"]] == ["gemini-3.8-flash", "gemini-4-hydrogen"]
+
+        resp_post = client.post("/api/llm/available-models/refresh")
+        assert resp_post.status_code == 200
+        assert resp_post.json()["refreshed"] is True
+        assert resp_post.json()["recommended_model"] == "gemini-3.8-flash"
+        assert mock_sync.call_count == 2
+
+
+def test_studio_content_verification_and_citation_audit(monkeypatch):
+    from backend.studio_verification_service import (
+        parse_inline_citations,
+        parse_references_section,
+        reconcile_citations,
+        verify_draft_content,
+    )
+
+    sample_md = (
+        "# How to Use Different GenAI Tools for Research\n\n"
+        "Drawing on systematic frameworks (Booth et al., 2016; Kitchenham, 2004), "
+        "recent attention architectures (Vaswani et al., 2017) enable literature synthesis. "
+        "See also [Live session -3, 12:40].\n\n"
+        "## References\n"
+        "1. Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones, L., Gomez, A. N., & Polosukhin, I. (2017). "
+        "Attention is all you need. Advances in Neural Information Processing Systems, 10.48550/arXiv.1706.03762.\n"
+        "2. FakeAuthor, Z. (2099). Completely Fabricated Study on Quantum Broccoli. Fake Journal.\n"
+    )
+
+    inline = parse_inline_citations(sample_md)
+    inline_pairs = {(c["author_hint"], c["year"]) for c in inline if c["type"] == "author_year"}
+    assert ("Booth", "2016") in inline_pairs
+    assert ("Kitchenham", "2004") in inline_pairs
+    assert ("Vaswani", "2017") in inline_pairs
+
+    refs = parse_references_section(sample_md)
+    assert len(refs) == 2
+    assert refs[0]["doi"].lower() == "10.48550/arxiv.1706.03762"
+
+    orphans, unused = reconcile_citations(inline, refs)
+    orphan_authors = {o["author_hint"] for o in orphans}
+    assert "Booth" in orphan_authors
+    assert "Kitchenham" in orphan_authors
+    assert len(unused) == 1 and unused[0]["author_hint"] == "FakeAuthor"
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, params=None, headers=None, timeout=5.0):
+        if "10.48550/arxiv.1706.03762" in url:
+            return FakeResp(200, {
+                "message": {
+                    "title": ["Attention Is All You Need"],
+                    "author": [{"given": "Ashish", "family": "Vaswani"}],
+                    "issued": {"date-parts": [[2017]]},
+                    "abstract": "We propose a new simple network architecture, the Transformer.",
+                }
+            })
+        return FakeResp(200, {"message": {"items": []}, "results": []})
+
+    monkeypatch.setattr("backend.studio_verification_service.requests.get", fake_get)
+    monkeypatch.setattr(
+        "backend.assignment_studio_service._call_studio_llm",
+        lambda **kwargs: (
+            '{"claims": ['
+            '{"claim": "Attention architectures (Vaswani et al., 2017) enable synthesis.", "verdict": "verified_literature", "evidence": "Confirmed via Crossref DOI.", "suggested_fix": ""},'
+            '{"claim": "Booth et al. (2016) and Kitchenham (2004) cited without bibliography entry.", "verdict": "needs_review", "evidence": "Missing from ## References.", "suggested_fix": "Add verified entries to ## References."}'
+            ']}'
+        ),
+    )
+
+    report = verify_draft_content(
+        course_name="1.8 Introduction to Research",
+        title="How to Use Different GenAI Tools for Research",
+        draft_markdown=sample_md,
+        course_context="Research exploration frameworks and systematic literature reviews.",
+        include_llm_critic=True,
+    )
+
+    assert report["overall_status"] == "issues_found"
+    assert report["summary"]["verified_references_count"] == 1
+    assert report["summary"]["unverified_references_count"] == 1
+    assert report["summary"]["orphan_citations_count"] == 2
+    assert report["summary"]["flagged_claims_count"] == 1
+    assert any(i["category"] == "internal_timestamp" for i in report["structural_issues"])
+
+    # Also test endpoint /verify
+    resp = client.post(
+        "/api/course/1.8%20Introduction%20to%20Research/assignments/studio/asgn_studio_verify/verify",
+        json={"draft_markdown": sample_md, "include_llm_critic": True},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["overall_status"] == "issues_found"
+    assert resp.json()["summary"]["verified_references_count"] == 1
+
+
+def test_academic_html_does_not_inject_hardcoded_sepsis_references():
+    from backend.assignment_studio_service import render_academic_document_to_html
+
+    md = "# Attention in GenAI Research\n\n## Overview\nModern attention tools help literature search.\n"
+    html_out = render_academic_document_to_html(md, "Research", "Attention in GenAI Research")
+    assert "MIMIC-IV" not in html_out
+    assert "Sepsis-3" not in html_out
+
+
+def test_assignment_generation_flow_emits_structured_logs(caplog, mock_llm_responses):
+    import logging
+    from backend.assignment_studio_service import verify_studio_session_draft
+
+    with caplog.at_level(logging.INFO, logger="lecturescribe"):
+        init_res = start_studio_session(
+            course_name="Deep Learning Systems",
+            user_email="student@iiitdwd.ac.in",
+            role="student",
+            prompt="Compare Bahdanau and Luong attention.",
+            title="Attention Study",
+        )
+        sid = init_res["session_id"]
+        studio_chat_turn(sid, "Deep Learning Systems", "Generate First Draft", action="generate_draft")
+        studio_chat_turn(sid, "Deep Learning Systems", "Refine the derivation.")
+        verify_studio_session_draft(sid, "Deep Learning Systems", include_llm_critic=False)
+        compile_studio_pdf(sid, "Deep Learning Systems", title="Attention Study")
+
+    log_text = caplog.text
+    for tag in ("[Studio Start]", "[Studio Knowledge]", "[Studio Chat]", "[Studio Draft]", "[Studio Refine]", "[Studio Verify]", "[Studio PDF]"):
+        assert tag in log_text
+
+
+def test_assignment_recommended_model_override_and_cooldown_failover(monkeypatch):
+    from backend.llm_router import LLMRouter, TaskType
+
+    monkeypatch.setattr(LLMRouter, "_get_redis_client", lambda self: None)
+    router = LLMRouter()
+
+    # Default picks Gemini 4 Hydrogen first for assignments
+    assert router.get_recommended_assignment_model() == "gemini-4-hydrogen"
+    cands = router.get_candidate_models(TaskType.ASSIGNMENT, est_tokens=1000)
+    if cands:
+        assert cands[0].name == "gemini-4-hydrogen"
+
+    # Env override takes precedence when available
+    monkeypatch.setenv("ASSIGNMENT_RECOMMENDED_MODEL", "gemini-3.8-flash")
+    assert router.get_recommended_assignment_model() == "gemini-3.8-flash"
+
+    # Cooldown on override falls back to next healthy model in preference chain
+    router.record_error("gemini-3.8-flash", status_code=429, error_msg="quota")
+    assert router.get_recommended_assignment_model() == "gemini-4-hydrogen"
+
+
+def test_prompts_forbid_course_name_and_verify_apa_references(monkeypatch):
+    from backend.assignment_studio_service import generate_first_draft
+    from backend.studio_verification_service import parse_references_section, _detect_structural_issues
+
+    captured = {}
+
+    def fake_llm(**kwargs):
+        captured["system_prompt"] = kwargs.get("system_prompt", "")
+        return "# Draft\n\nClean content."
+
+    monkeypatch.setattr("backend.assignment_studio_service._call_studio_llm", fake_llm)
+    monkeypatch.setattr(
+        "backend.studio_verification_service.gather_verified_literature_context",
+        lambda *a, **kw: {"papers": [], "formatted_context": ""},
+    )
+
+    generate_first_draft(
+        course_name="1.8 Introduction to Research",
+        title="How to Use GenAI Tools",
+        problem_statement="Write an academic guide.",
+        chat_history=[],
+        course_context="",
+    )
+    assert "NEVER mention the course name" in captured["system_prompt"]
+
+    # Unnumbered APA references separated by newlines/blank lines
+    apa_md = (
+        "# Paper\n\n"
+        "Grounded in 1.8 Introduction to Research.\n\n"
+        "## References\n\n"
+        "Chiu, T. K. F. (2023). The impact of Generative AI. https://doi.org/10.1080/10494820.2023.2253861\n"
+        "Heil, J., Ifenthaler, D. (2025). Individual AI competence. https://doi.org/10.1186/s40561-025-00395-0\n"
+    )
+    refs = parse_references_section(apa_md)
+    assert len(refs) == 2
+    assert refs[0]["author_hint"] == "Chiu"
+    assert refs[1]["author_hint"] == "Heil"
+
+    issues = _detect_structural_issues(apa_md, course_name="1.8 Introduction to Research")
+    assert any(i["category"] == "course_self_reference" for i in issues)

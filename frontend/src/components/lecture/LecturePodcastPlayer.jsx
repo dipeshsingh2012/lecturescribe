@@ -310,42 +310,30 @@ export default function LecturePodcastPlayer({
 
           {/* Quick Skip Buttons */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
-            <button
-              type="button"
-              onClick={() => handleSkip(-10)}
-              title="Skip back 10 seconds"
-              aria-label="Skip back 10 seconds"
-              style={{
-                background: 'var(--card-bg)',
-                border: '1px solid var(--border-color)',
-                borderRadius: '5px',
-                color: 'var(--text-secondary)',
-                cursor: 'pointer',
-                padding: '4px 6px',
-                display: 'flex',
-                alignItems: 'center'
-              }}
-            >
-              <RotateCcw size={12} />
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSkip(10)}
-              title="Skip forward 10 seconds"
-              aria-label="Skip forward 10 seconds"
-              style={{
-                background: 'var(--card-bg)',
-                border: '1px solid var(--border-color)',
-                borderRadius: '5px',
-                color: 'var(--text-secondary)',
-                cursor: 'pointer',
-                padding: '4px 6px',
-                display: 'flex',
-                alignItems: 'center'
-              }}
-            >
-              <RotateCw size={12} />
-            </button>
+            {[
+              { delta: -10, label: 'Skip back 10 seconds', Icon: RotateCcw },
+              { delta: 10, label: 'Skip forward 10 seconds', Icon: RotateCw }
+            ].map(({ delta, label, Icon }) => (
+              <button
+                key={delta}
+                type="button"
+                onClick={() => handleSkip(delta)}
+                title={label}
+                aria-label={label}
+                style={{
+                  background: 'var(--card-bg)',
+                  border: '1px solid var(--border-color)',
+                  borderRadius: '5px',
+                  color: 'var(--text-secondary)',
+                  cursor: 'pointer',
+                  padding: '4px 6px',
+                  display: 'flex',
+                  alignItems: 'center'
+                }}
+              >
+                <Icon size={12} />
+              </button>
+            ))}
           </div>
 
           {/* Timeline Progress Slider */}

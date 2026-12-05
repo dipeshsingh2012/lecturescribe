@@ -72,11 +72,9 @@ export default function CourseAssignments({
   currentTheme,
   isTutor = true,
   userEmail = '',
-  userName = ''
+  userName = '',
+  resetSignal = 0
 }) {
-  const [selectedFile, setSelectedFile] = useState(null);
-  const [selectedDatasetFile, setSelectedDatasetFile] = useState(null);
-  const [customTitle, setCustomTitle] = useState('');
   const [expandedDetails, setExpandedDetails] = useState({});
   const [pendingDatasetFiles, setPendingDatasetFiles] = useState({});
   const [uploadingDataset, setUploadingDataset] = useState({});
@@ -91,30 +89,107 @@ export default function CourseAssignments({
   const [loadingNotebook, setLoadingNotebook] = useState(false);
   const courseSlug = normalizeCourseSlug(courseName);
 
-  const [activeNotebookSessionId, setActiveNotebookSessionId] = useState(null);
-
-  const [activeStudioSessionId, setActiveStudioSessionId] = useState(() => {
+  const readSessionParamFromUrl = (key) => {
     try {
-      if (typeof window !== 'undefined' && courseSlug) {
-        return localStorage.getItem(`lecturescribe_active_studio_session_${courseSlug}`) || null;
+      if (typeof window !== 'undefined') {
+        const val = new URLSearchParams(window.location.search).get(key);
+        return val && val.trim() ? val.trim() : null;
       }
-    } catch (e) {}
+    } catch {}
     return null;
-  });
+  };
 
-  // Keep studio session in sync across tab changes and course transitions
+  const syncSessionParamToUrl = (nbId, stId) => {
+    try {
+      if (typeof window === 'undefined') return;
+      const url = new URL(window.location.href);
+      if (nbId) {
+        url.searchParams.set('tab', 'assignments');
+        url.searchParams.set('notebook', nbId);
+        url.searchParams.delete('studio');
+      } else if (stId) {
+        url.searchParams.set('tab', 'assignments');
+        url.searchParams.set('studio', stId);
+        url.searchParams.delete('notebook');
+      } else {
+        url.searchParams.delete('notebook');
+        url.searchParams.delete('studio');
+      }
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    } catch {}
+  };
+
+  const [activeNotebookSessionId, setActiveNotebookSessionId] = useState(() => readSessionParamFromUrl('notebook'));
+  const [activeStudioSessionId, setActiveStudioSessionId] = useState(() => readSessionParamFromUrl('studio'));
+  const prevCourseSlugRef = React.useRef(courseSlug);
+  const prevResetSignalRef = React.useRef(resetSignal);
+
+  // Return to the Assignments overview ONLY when the course changes or the Assignments tab is explicitly clicked
   useEffect(() => {
+    const courseChanged = prevCourseSlugRef.current !== courseSlug;
+    const resetTriggered = prevResetSignalRef.current !== resetSignal;
+    prevCourseSlugRef.current = courseSlug;
+    prevResetSignalRef.current = resetSignal;
+    if (!courseChanged && !resetTriggered) return;
+
+    setActiveNotebookSessionId(null);
+    setActiveStudioSessionId(null);
+    syncSessionParamToUrl(null, null);
     if (!courseSlug) return;
     try {
-      const saved = localStorage.getItem(`lecturescribe_active_studio_session_${courseSlug}`);
-      if (saved) {
-        setActiveStudioSessionId(saved);
+      localStorage.removeItem(`lecturescribe_active_notebook_session_${courseSlug}`);
+      localStorage.removeItem(`lecturescribe_active_studio_session_${courseSlug}`);
+    } catch (e) {}
+  }, [courseSlug, resetSignal]);
+
+  // Keep active Notebook / Studio in sync with browser Back/Forward navigation
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onPopState = () => {
+      setActiveNotebookSessionId(readSessionParamFromUrl('notebook'));
+      setActiveStudioSessionId(readSessionParamFromUrl('studio'));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const handleOpenNotebook = (sid = 'new') => {
+    setActiveStudioSessionId(null);
+    setActiveNotebookSessionId(sid);
+    syncSessionParamToUrl(sid, null);
+    try {
+      if (courseSlug) {
+        localStorage.setItem(`lecturescribe_active_notebook_session_${courseSlug}`, sid);
       }
     } catch (e) {}
-  }, [courseSlug]);
+  };
+
+  const handleCloseNotebook = () => {
+    setActiveNotebookSessionId(null);
+    syncSessionParamToUrl(null, null);
+    try {
+      if (courseSlug) {
+        localStorage.removeItem(`lecturescribe_active_notebook_session_${courseSlug}`);
+      }
+    } catch (e) {}
+  };
+
+  const handleNotebookSessionChange = (newSessionId) => {
+    setActiveNotebookSessionId(newSessionId);
+    if (newSessionId) {
+      syncSessionParamToUrl(newSessionId, null);
+    }
+    try {
+      if (courseSlug && newSessionId) {
+        localStorage.setItem(`lecturescribe_active_notebook_session_${courseSlug}`, newSessionId);
+      }
+    } catch (e) {}
+  };
 
   const handleOpenStudio = (sid = 'new') => {
+    setActiveNotebookSessionId(null);
     setActiveStudioSessionId(sid);
+    syncSessionParamToUrl(null, sid);
     try {
       if (courseSlug) {
         localStorage.setItem(`lecturescribe_active_studio_session_${courseSlug}`, sid);
@@ -124,6 +199,7 @@ export default function CourseAssignments({
 
   const handleCloseStudio = () => {
     setActiveStudioSessionId(null);
+    syncSessionParamToUrl(null, null);
     try {
       if (courseSlug) {
         localStorage.removeItem(`lecturescribe_active_studio_session_${courseSlug}`);
@@ -133,6 +209,9 @@ export default function CourseAssignments({
 
   const handleSessionChange = (newSessionId) => {
     setActiveStudioSessionId(newSessionId);
+    if (newSessionId) {
+      syncSessionParamToUrl(null, newSessionId);
+    }
     try {
       if (courseSlug && newSessionId) {
         localStorage.setItem(`lecturescribe_active_studio_session_${courseSlug}`, newSessionId);
@@ -415,42 +494,7 @@ export default function CourseAssignments({
     }
   };
 
-  const fileInputRef = useRef(null);
-  const datasetInputRef = useRef(null);
   const provideInputRefs = useRef({});
-
-  const handleFileChange = (e) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      if (!file.name.toLowerCase().endsWith('.pdf')) {
-        alert('Please select a valid PDF assignment file.');
-        return;
-      }
-      setSelectedFile(file);
-      if (!customTitle) {
-        const cleanName = file.name.replace(/\.pdf$/i, '').replace(/[-_]/g, ' ');
-        setCustomTitle(cleanName);
-      }
-    }
-  };
-
-  const handleStartUpload = async () => {
-    if (!selectedFile) return;
-    try {
-      await onUploadAssignment(selectedFile, customTitle, selectedDatasetFile);
-      setSelectedFile(null);
-      setSelectedDatasetFile(null);
-      setCustomTitle('');
-      if (fileInputRef.current) {
-        fileInputRef.current.value = '';
-      }
-      if (datasetInputRef.current) {
-        datasetInputRef.current.value = '';
-      }
-    } catch (err) {
-      // handled by parent hook
-    }
-  };
 
   const handleDatasetFileSelected = (assignmentId, file) => {
     if (file) {
@@ -500,7 +544,8 @@ export default function CourseAssignments({
       <LectureScribeNotebook
         courseName={courseName}
         initialSessionId={activeNotebookSessionId === 'new' ? null : activeNotebookSessionId}
-        onClose={() => setActiveNotebookSessionId(null)}
+        onClose={handleCloseNotebook}
+        onSessionChange={handleNotebookSessionChange}
         onAssignmentUpdated={() => {
           if (onRefreshAssignments) onRefreshAssignments();
         }}
@@ -571,13 +616,13 @@ export default function CourseAssignments({
         </Typography>
         <Box sx={{ display: 'flex', flexDirection: { xs: 'column', md: 'row' }, alignItems: { xs: 'flex-start', md: 'center' }, justifyContent: 'space-between', gap: 2, mt: 1 }}>
           <Typography variant="body2" sx={{ color: palette.textSecondary, maxWidth: 680, lineHeight: 1.6 }}>
-            Upload assignment questions in PDF format for automated Jupyter execution, or launch the <strong>Interactive Studio</strong> to paste free-text problems, discuss scope with the Co-Pilot, and co-create course-grounded solutions.
+            Launch <strong>LectureScribe Notebook</strong> for interactive Jupyter execution and dataset analysis, or open the <strong>Free-Text Studio</strong> to paste problem prompts, verify sources, and co-create course-grounded solutions.
           </Typography>
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.25, flexShrink: 0, alignItems: { xs: 'stretch', md: 'flex-end' } }}>
             <Button
               variant="contained"
               startIcon={<Code2 size={16} />}
-              onClick={() => setActiveNotebookSessionId('new')}
+              onClick={() => handleOpenNotebook('new')}
               sx={{
                 textTransform: 'none',
                 fontWeight: 800,
@@ -614,147 +659,11 @@ export default function CourseAssignments({
         </Box>
       </Paper>
 
-      {/* UPLOAD DROPZONE / ACTION CARD */}
-      <Paper
-        elevation={0}
-        sx={{
-          p: 3,
-          mb: 4,
-          borderRadius: 3,
-          border: `1px dashed ${selectedFile ? palette.primary : palette.cardBorder}`,
-          bgcolor: selectedFile ? 'rgba(59, 130, 246, 0.03)' : palette.cardBg,
-          transition: 'all 0.2s ease-in-out'
-        }}
-      >
-        <Box sx={{ display: 'flex', flexDirection: { xs: 'column', md: 'row' }, gap: 2.5, alignItems: 'center' }}>
-          <Box
-            onClick={() => fileInputRef.current?.click()}
-            sx={{
-              flex: 1,
-              width: '100%',
-              display: 'flex',
-              alignItems: 'center',
-              gap: 2,
-              cursor: 'pointer',
-              p: 2,
-              borderRadius: 2,
-              bgcolor: 'rgba(0,0,0,0.02)',
-              '&:hover': { bgcolor: 'rgba(59, 130, 246, 0.05)' }
-            }}
-          >
-            <Box
-              sx={{
-                width: 48,
-                height: 48,
-                borderRadius: 2,
-                bgcolor: 'rgba(59, 130, 246, 0.12)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: palette.primary,
-                flexShrink: 0
-              }}
-            >
-              <Upload size={24} />
-            </Box>
-            <Box sx={{ flex: 1, overflow: 'hidden' }}>
-              <Typography variant="subtitle2" sx={{ fontWeight: 700, color: palette.textPrimary }}>
-                {selectedFile ? selectedFile.name : 'Select or drop Assignment PDF'}
-              </Typography>
-              <Typography variant="caption" sx={{ color: palette.textSecondary }}>
-                {selectedFile
-                  ? `${(selectedFile.size / 1024 / 1024).toFixed(2)} MB • Ready to solve`
-                  : 'Supports homework PDFs, problem sheets, and lab tasks'}
-              </Typography>
-            </Box>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".pdf,application/pdf"
-              style={{ display: 'none' }}
-              onChange={handleFileChange}
-            />
-          </Box>
-
-          {/* Optional Title input */}
-          {selectedFile && (
-            <TextField
-              size="small"
-              label="Assignment Title (Optional)"
-              value={customTitle}
-              onChange={(e) => setCustomTitle(e.target.value)}
-              sx={{ minWidth: { xs: '100%', md: 240 } }}
-            />
-          )}
-
-          {/* Optional Dataset file attachment */}
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-            <input
-              ref={datasetInputRef}
-              type="file"
-              accept=".csv,.tsv,.xlsx,.xls,.json,.txt,.parquet"
-              style={{ display: 'none' }}
-              onChange={(e) => setSelectedDatasetFile(e.target.files?.[0] || null)}
-            />
-            {selectedDatasetFile ? (
-              <Chip
-                icon={<Database size={13} color="#059669" />}
-                label={`Dataset: ${selectedDatasetFile.name}`}
-                onDelete={() => {
-                  setSelectedDatasetFile(null);
-                  if (datasetInputRef.current) datasetInputRef.current.value = '';
-                }}
-                size="small"
-                sx={{ bgcolor: '#ecfdf5', color: '#047857', fontWeight: 600 }}
-              />
-            ) : (
-              <Tooltip title="If your assignment requires a dataset file (e.g. titanic.csv, sales.xlsx), attach it here to solve without pausing">
-                <Button
-                  variant="outlined"
-                  size="small"
-                  startIcon={<Database size={14} />}
-                  onClick={() => datasetInputRef.current?.click()}
-                  sx={{
-                    textTransform: 'none',
-                    fontSize: '0.78rem',
-                    borderRadius: 2,
-                    borderColor: palette.cardBorder,
-                    color: palette.textSecondary,
-                    '&:hover': { bgcolor: 'rgba(59, 130, 246, 0.05)' }
-                  }}
-                >
-                  + Attach Dataset
-                </Button>
-              </Tooltip>
-            )}
-          </Box>
-
-          <Button
-            variant="contained"
-            disabled={!selectedFile || uploading}
-            onClick={handleStartUpload}
-            startIcon={uploading ? <CircularProgress size={16} color="inherit" /> : <Sparkles size={16} />}
-            sx={{
-              px: 3,
-              py: 1.2,
-              fontWeight: 700,
-              borderRadius: 2,
-              textTransform: 'none',
-              bgcolor: palette.primary,
-              minWidth: { xs: '100%', md: 'auto' },
-              flexShrink: 0
-            }}
-          >
-            {uploading ? 'Processing Solution...' : 'Generate Solution'}
-          </Button>
-        </Box>
-
-        {uploadError && (
-          <Alert severity="error" sx={{ mt: 2, borderRadius: 2 }}>
-            {uploadError}
-          </Alert>
-        )}
-      </Paper>
+      {uploadError && (
+        <Alert severity="error" sx={{ mb: 2, borderRadius: 2 }}>
+          {uploadError}
+        </Alert>
+      )}
 
       {error && (
         <Alert severity="error" sx={{ mb: 2, borderRadius: 2 }}>
@@ -810,16 +719,26 @@ export default function CourseAssignments({
             No assignments added yet
           </Typography>
           <Typography variant="body2" sx={{ color: palette.textSecondary, maxWidth: 520, mx: 'auto', mb: 3 }}>
-            Upload an assignment PDF above to generate code-verified solutions aligned with your lecture notes and downloadable as both <strong>.ipynb</strong> and <strong>PDF</strong>.
+            Start a new <strong>LectureScribe Notebook</strong> to write and execute Python cells with course datasets, or open <strong>Free-Text Studio</strong> to co-create verified solutions aligned with your lecture notes.
           </Typography>
-          <Button
-            variant="outlined"
-            startIcon={<Upload size={16} />}
-            onClick={() => fileInputRef.current?.click()}
-            sx={{ borderRadius: 2, textTransform: 'none', fontWeight: 600 }}
-          >
-            Select Assignment PDF
-          </Button>
+          <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+            <Button
+              variant="contained"
+              startIcon={<Code2 size={16} />}
+              onClick={() => handleOpenNotebook('new')}
+              sx={{ borderRadius: 2, textTransform: 'none', fontWeight: 700, bgcolor: '#e37400', '&:hover': { bgcolor: '#c26100' } }}
+            >
+              Create Blank Notebook
+            </Button>
+            <Button
+              variant="outlined"
+              startIcon={<Sparkles size={16} />}
+              onClick={() => handleOpenStudio('new')}
+              sx={{ borderRadius: 2, textTransform: 'none', fontWeight: 600, color: '#7e22ce', borderColor: '#7e22ce' }}
+            >
+              Open Free-Text Studio
+            </Button>
+          </Box>
         </Paper>
       ) : (
         <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
@@ -855,14 +774,6 @@ export default function CourseAssignments({
                       <Typography variant="h6" sx={{ fontWeight: 800, color: palette.textPrimary, fontSize: '1.05rem' }}>
                         {asgn.title || 'Assignment Solution'}
                       </Typography>
-                      {asgn.assignment_type === 'studio' && (
-                        <Chip
-                          icon={<Sparkles size={13} color="#7e22ce" />}
-                          label="Studio Co-Pilot"
-                          size="small"
-                          sx={{ bgcolor: 'rgba(147, 51, 234, 0.1)', color: '#7e22ce', fontWeight: 700, fontSize: '0.72rem' }}
-                        />
-                      )}
                       {isAwaitingApproval && (
                         <Chip
                           icon={<Sparkles size={13} color="#d97706" />}
@@ -1078,19 +989,23 @@ export default function CourseAssignments({
                             <Button
                               variant="outlined"
                               size="small"
-                              startIcon={<Sparkles size={14} color="#7e22ce" />}
-                              onClick={() => handleOpenStudio(asgn.assignment_id)}
+                              startIcon={String(asgn.assignment_id || '').startsWith('asgn_studio_nb_') ? <Code2 size={14} color="#e37400" /> : <Sparkles size={14} color="#7e22ce" />}
+                              onClick={() =>
+                                String(asgn.assignment_id || '').startsWith('asgn_studio_nb_')
+                                  ? handleOpenNotebook(asgn.assignment_id)
+                                  : handleOpenStudio(asgn.assignment_id)
+                              }
                               sx={{
                                 textTransform: 'none',
                                 fontWeight: 700,
                                 borderRadius: 2,
-                                borderColor: '#d8b4fe',
-                                color: '#7e22ce',
-                                bgcolor: 'rgba(147, 51, 234, 0.05)',
-                                '&:hover': { bgcolor: 'rgba(147, 51, 234, 0.12)' }
+                                borderColor: String(asgn.assignment_id || '').startsWith('asgn_studio_nb_') ? '#fdba74' : '#d8b4fe',
+                                color: String(asgn.assignment_id || '').startsWith('asgn_studio_nb_') ? '#c2410c' : '#7e22ce',
+                                bgcolor: String(asgn.assignment_id || '').startsWith('asgn_studio_nb_') ? 'rgba(227, 116, 0, 0.06)' : 'rgba(147, 51, 234, 0.05)',
+                                '&:hover': { bgcolor: String(asgn.assignment_id || '').startsWith('asgn_studio_nb_') ? 'rgba(227, 116, 0, 0.14)' : 'rgba(147, 51, 234, 0.12)' }
                               }}
                             >
-                              Open in Studio Co-Pilot
+                              {String(asgn.assignment_id || '').startsWith('asgn_studio_nb_') ? 'Open in Notebook' : 'Open in Studio Co-Pilot'}
                             </Button>
                           ) : (
                             <Button
@@ -1228,65 +1143,99 @@ export default function CourseAssignments({
 
                   {/* ACTION BUTTONS */}
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
-                    {(asgn.assignment_type === 'studio' || asgn.chat_history?.length > 0) && (
-                      <Button
-                        variant="outlined"
-                        size="small"
-                        startIcon={<Sparkles size={14} color="#7e22ce" />}
-                        onClick={() => handleOpenStudio(asgn.assignment_id)}
-                        sx={{
-                          textTransform: 'none',
-                          fontWeight: 700,
-                          borderRadius: 2,
-                          borderColor: '#d8b4fe',
-                          color: '#7e22ce',
-                          bgcolor: 'rgba(147, 51, 234, 0.05)',
-                          '&:hover': { bgcolor: 'rgba(147, 51, 234, 0.12)' }
-                        }}
-                      >
-                        Open in Studio
-                      </Button>
-                    )}
+                    {(() => {
+                      const isStandaloneNotebook = String(asgn.assignment_id || '').startsWith('asgn_studio_nb_');
+                      const isStudioAsgn = asgn.assignment_type === 'studio' || asgn.chat_history?.length > 0;
+                      const hasGeneratedNotebook = Boolean(
+                        isStandaloneNotebook ||
+                        asgn.has_notebook ||
+                        asgn.notebook_blob_name ||
+                        asgn.notebook_json ||
+                        (asgn.draft_markdown && /```(?:python|py)\b/i.test(asgn.draft_markdown))
+                      );
+                      return (
+                        <>
+                          {hasGeneratedNotebook && (
+                            <Button
+                              variant="outlined"
+                              size="small"
+                              startIcon={<Code2 size={14} color="#e37400" />}
+                              onClick={() => handleOpenNotebook(asgn.assignment_id)}
+                              sx={{
+                                textTransform: 'none',
+                                fontWeight: 700,
+                                borderRadius: 2,
+                                borderColor: '#fdba74',
+                                color: '#c2410c',
+                                bgcolor: 'rgba(227, 116, 0, 0.06)',
+                                '&:hover': { bgcolor: 'rgba(227, 116, 0, 0.14)' }
+                              }}
+                            >
+                              Open in Notebook
+                            </Button>
+                          )}
+                          {isStudioAsgn && !isStandaloneNotebook && (
+                            <Button
+                              variant="outlined"
+                              size="small"
+                              startIcon={<Sparkles size={14} color="#7e22ce" />}
+                              onClick={() => handleOpenStudio(asgn.assignment_id)}
+                              sx={{
+                                textTransform: 'none',
+                                fontWeight: 700,
+                                borderRadius: 2,
+                                borderColor: '#d8b4fe',
+                                color: '#7e22ce',
+                                bgcolor: 'rgba(147, 51, 234, 0.05)',
+                                '&:hover': { bgcolor: 'rgba(147, 51, 234, 0.12)' }
+                              }}
+                            >
+                              Open in Studio
+                            </Button>
+                          )}
+                        </>
+                      );
+                    })()}
 
                     {isCompleted && (
                       <>
                         {asgn.assignment_type !== 'studio' && (
-                          <>
-                            <Button
-                              variant="outlined"
-                              size="small"
-                              startIcon={<Eye size={14} color="#2563eb" />}
-                              onClick={() => handleOpenNotebookPreview(asgn)}
-                              sx={{
-                                textTransform: 'none',
-                                fontWeight: 700,
-                                borderRadius: 2,
-                                borderColor: '#93c5fd',
-                                color: '#2563eb',
-                                bgcolor: 'rgba(37, 99, 235, 0.05)',
-                                '&:hover': { bgcolor: 'rgba(37, 99, 235, 0.12)' }
-                              }}
-                            >
-                              Preview Executed Notebook
-                            </Button>
-                            <Button
-                              variant="outlined"
-                              size="small"
-                              startIcon={<Terminal size={14} />}
-                              href={ipynbUrl}
-                              download
-                              sx={{
-                                textTransform: 'none',
-                                fontWeight: 700,
-                                borderRadius: 2,
-                                borderColor: '#cbd5e1',
-                                color: '#0f172a',
-                                '&:hover': { bgcolor: 'rgba(0,0,0,0.03)' }
-                              }}
-                            >
-                              Download .ipynb
-                            </Button>
-                          </>
+                          <Button
+                            variant="outlined"
+                            size="small"
+                            startIcon={<Eye size={14} color="#2563eb" />}
+                            onClick={() => handleOpenNotebookPreview(asgn)}
+                            sx={{
+                              textTransform: 'none',
+                              fontWeight: 700,
+                              borderRadius: 2,
+                              borderColor: '#93c5fd',
+                              color: '#2563eb',
+                              bgcolor: 'rgba(37, 99, 235, 0.05)',
+                              '&:hover': { bgcolor: 'rgba(37, 99, 235, 0.12)' }
+                            }}
+                          >
+                            Preview Executed Notebook
+                          </Button>
+                        )}
+                        {(asgn.assignment_type !== 'studio' || asgn.notebook_blob_name) && (
+                          <Button
+                            variant="outlined"
+                            size="small"
+                            startIcon={<Terminal size={14} />}
+                            href={ipynbUrl}
+                            download
+                            sx={{
+                              textTransform: 'none',
+                              fontWeight: 700,
+                              borderRadius: 2,
+                              borderColor: '#cbd5e1',
+                              color: '#0f172a',
+                              '&:hover': { bgcolor: 'rgba(0,0,0,0.03)' }
+                            }}
+                          >
+                            Download .ipynb
+                          </Button>
                         )}
                         <Button
                           variant="contained"

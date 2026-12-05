@@ -56,6 +56,11 @@ export const isCalendarPath = (path = (typeof window !== 'undefined' ? window.lo
   return /^\/calendar(?:\/|$|\?)/i.test(path);
 };
 
+export const isLlmAuditPath = (path = (typeof window !== 'undefined' ? window.location.pathname : '/')) => {
+  if (!path) return false;
+  return /^\/llm-audit(?:\/|$|\?)/i.test(path);
+};
+
 export const getCourseNameFromPath = (path = (typeof window !== 'undefined' ? window.location.pathname : '/')) => {
   return parsePathRoute(path).courseName;
 };

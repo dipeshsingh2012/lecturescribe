@@ -21,6 +21,7 @@ import time
 import html
 import logging
 import datetime
+import threading
 import traceback
 from typing import List, Dict, Any, Optional, Tuple
 
@@ -52,75 +53,53 @@ def _call_studio_llm(
     task_type: TaskType = TaskType.ASSIGNMENT,
     json_mode: bool = False,
     max_tokens: int = 8192,
-    preferred_model: Optional[str] = None
+    preferred_model: Optional[str] = None,
+    model_out: Optional[List[str]] = None,
+    timeout: int = 75,
+    groq_timeout: int = 60,
+    request_id: Optional[str] = None,
+    course_name: Optional[str] = None,
 ) -> str:
     """Call candidate LLMs from router with automatic provider failover, prioritizing user-selected model if provided."""
-    gemini_key = os.getenv("GEMINI_API_KEY")
-    groq_key = os.getenv("GROQ_API_KEY")
     est_tokens = (len(system_prompt) + len(user_prompt)) // 4
-
     candidates = llm_router.get_candidate_models(task_type, est_tokens=est_tokens, preferred_model=preferred_model)
+    logger.info(
+        f"[Studio LLM] Routing task={task_type.value} est_tokens={est_tokens} "
+        f"preferred_model={preferred_model or 'auto'} json_mode={json_mode} "
+        f"timeout={timeout}s req_id={request_id or 'auto'} candidates={[c.name for c in candidates[:5]]}"
+    )
 
-    for model_spec in candidates:
-        model_name = model_spec.name
+    def _capture_model(raw_text: str, spec: Any) -> str:
+        if model_out is not None and getattr(spec, "name", None):
+            model_out.append(str(spec.name))
+        return raw_text
 
-        # 1. Google Gemini via REST
-        if model_spec.provider == "gemini" and gemini_key:
-            try:
-                api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
-                gen_config: Dict[str, Any] = {
-                    "temperature": 0.25,
-                    "maxOutputTokens": max_tokens
-                }
-                if json_mode:
-                    gen_config["responseMimeType"] = "application/json"
-
-                payload = {
-                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "generationConfig": gen_config
-                }
-                resp = requests.post(api_url, headers={"Content-Type": "application/json"}, json=payload, timeout=75)
-                if resp.status_code == 200:
-                    cand = (resp.json().get("candidates") or [{}])[0]
-                    parts = (cand.get("content") or {}).get("parts") or []
-                    raw = "".join(p.get("text", "") for p in parts).strip()
-                    if raw:
-                        llm_router.record_success(model_name)
-                        return raw
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                logger.warning(f"[Studio LLM Gemini Notice] ({model_name}) error: {e}")
-
-        # 2. Groq
-        elif model_spec.provider == "groq" and groq_key:
-            try:
-                headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
-                payload: Dict[str, Any] = {
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ],
-                    "temperature": 0.25,
-                    "max_tokens": min(max_tokens, 4096)
-                }
-                if json_mode:
-                    payload["response_format"] = {"type": "json_object"}
-
-                resp = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=60)
-                if resp.status_code == 200:
-                    raw = resp.json()["choices"][0]["message"]["content"].strip()
-                    if raw:
-                        llm_router.record_success(model_name)
-                        return raw
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                logger.warning(f"[Studio LLM Groq Notice] ({model_name}) error: {e}")
+    t_call = time.perf_counter()
+    raw = llm_router.invoke_chat(
+        task_type,
+        system_prompt,
+        user_prompt,
+        est_tokens=est_tokens,
+        json_mode=json_mode,
+        temperature=0.25,
+        max_tokens=max_tokens,
+        groq_max_tokens=min(max_tokens, 4096),
+        timeout=timeout,
+        groq_timeout=groq_timeout,
+        preferred_model=preferred_model,
+        validate_and_parse=_capture_model if model_out is not None else None,
+        log_prefix="[Studio LLM]",
+        log_fn=logger.warning,
+        course_name=course_name,
+        request_id=request_id,
+    )
+    if raw:
+        elapsed_ms = int(round((time.perf_counter() - t_call) * 1000))
+        logger.info(f"[Studio LLM] Completed in {elapsed_ms}ms (output_chars={len(raw)})")
+        return raw
 
     # Fallback response if no active LLM keys in test or offline
+    logger.warning("[Studio LLM] All candidates exhausted or provider keys unavailable; returning offline fallback.")
     if json_mode:
         return json.dumps({
             "explanation": "Draft updated according to requested revisions.",
@@ -146,8 +125,10 @@ def gather_course_knowledge(
     2. Lecture Summaries & Course Summary.
     3. Slide notes & Course Resources.
     """
+    t_know = time.perf_counter()
     cname = (course_name or "").strip()
     clean_query = (query or "").strip()
+    logger.info(f"[Studio Knowledge] Triangulating course context for course='{cname}' query='{clean_query[:80]}'")
     citations = []
     cues_list = []
     summaries_list = []
@@ -260,6 +241,12 @@ def gather_course_knowledge(
         for sl in slides_list[:4]:
             context_lines.append(f"- {sl['title']} ({sl['file_type']})")
 
+    know_ms = int(round((time.perf_counter() - t_know) * 1000))
+    logger.info(
+        f"[Studio Knowledge] Retrieved cues={len(cues_list)} summaries={len(summaries_list)} "
+        f"slides={len(slides_list)} citations={len(citations)} for course='{cname}' in {know_ms}ms"
+    )
+
     return {
         "cues": cues_list,
         "summaries": summaries_list,
@@ -294,6 +281,10 @@ def start_studio_session(
     clean_email = (user_email or "").strip().lower() if user_email else None
     auto_title = (title or "").strip() or clean_prompt.split("\n")[0][:60].strip() or f"{clean_course} Assignment"
     session_id = f"asgn_studio_{uuid.uuid4().hex[:12]}"
+    logger.info(
+        f"[Studio Start] Initializing session_id={session_id} course='{clean_course}' "
+        f"role={clean_role} title='{auto_title}' model={model_name or 'auto'}"
+    )
 
     # Step 3 pre-fetch: Gather course knowledge
     knowledge = gather_course_knowledge(clean_course, clean_prompt, user_email=clean_email)
@@ -319,13 +310,17 @@ def start_studio_session(
         "Please provide your initial co-pilot analysis, course references, proposed outline, and scoping questions."
     )
 
+    from backend.llm_audit import new_request_id
+    req_id = new_request_id()
     try:
         co_pilot_reply = _call_studio_llm(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             task_type=TaskType.ASSIGNMENT,
             max_tokens=1400,
-            preferred_model=model_name
+            preferred_model=model_name,
+            request_id=req_id,
+            course_name=clean_course,
         )
     except Exception as llm_err:
         logger.error(f"[Studio Start LLM Error]: {llm_err}")
@@ -348,6 +343,7 @@ def start_studio_session(
             "role": "assistant",
             "content": co_pilot_reply,
             "response_time_ms": response_time_ms,
+            "request_id": req_id,
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
         }
     ]
@@ -364,6 +360,10 @@ def start_studio_session(
         status="discussing",
         selected_model=model_name
     )
+    logger.info(
+        f"[Studio Start] Session {session_id} created in {response_time_ms}ms "
+        f"(req_id={req_id}, citations={len(citations)}, reply_chars={len(co_pilot_reply)})"
+    )
 
     return {
         "status": "success",
@@ -375,6 +375,7 @@ def start_studio_session(
         "citations": citations,
         "selected_model": model_name,
         "response_time_ms": response_time_ms,
+        "request_id": req_id,
         "record": record
     }
 
@@ -383,17 +384,21 @@ def create_blank_notebook_session(
     course_name: str,
     user_email: Optional[str] = None,
     title: Optional[str] = None,
+    force_new: bool = False,
 ) -> Dict[str, Any]:
     """
     Instantly create a clean, blank LectureScribe Notebook (Colab) session with one
     ready-to-run Python code cell and zero LLM latency.
+    Reuses an existing untouched empty 'Untitled_Notebook.ipynb' for the same course/user
+    unless force_new=True to prevent duplicate rows on reloads or React StrictMode mounts.
     """
     from backend.assignment_service import build_ipynb_structure
 
+    t_start = time.perf_counter()
     clean_course = db_manager.resolve_course_canonical_name((course_name or "").strip())
+    t_resolve = int(round((time.perf_counter() - t_start) * 1000))
     clean_email = (user_email or "").strip().lower() if user_email else None
     clean_title = (title or "").strip() or "Untitled_Notebook.ipynb"
-    session_id = f"asgn_studio_nb_{uuid.uuid4().hex[:12]}"
 
     initial_nb = build_ipynb_structure([
         {
@@ -406,7 +411,38 @@ def create_blank_notebook_session(
     ])
     initial_md = "```python\n\n```"
 
-    record = db_manager.create_studio_assignment(
+    t_reuse_ms = 0
+    if not force_new and clean_title == "Untitled_Notebook.ipynb":
+        t_reuse = time.perf_counter()
+        try:
+            existing_row = db_manager.find_empty_blank_notebook(clean_course, clean_email, clean_title)
+            t_reuse_ms = int(round((time.perf_counter() - t_reuse) * 1000))
+            if existing_row:
+                aid = str(existing_row.get("assignment_id") or "")
+                total_ms = int(round((time.perf_counter() - t_start) * 1000))
+                print(
+                    f"⏱️ [Notebook Load] create_blank_notebook REUSED session={aid} "
+                    f"resolve={t_resolve}ms lookup={t_reuse_ms}ms total={total_ms}ms"
+                )
+                return {
+                    "status": "success",
+                    "session_id": aid,
+                    "course_name": clean_course,
+                    "title": str(existing_row.get("title") or clean_title).strip(),
+                    "draft_markdown": (existing_row.get("draft_markdown") or "").strip() or initial_md,
+                    "notebook_json": existing_row.get("notebook_json") or initial_nb,
+                    "chat_history": existing_row.get("chat_history") or [],
+                    "reused": True,
+                    "record": existing_row,
+                }
+        except Exception as reuse_err:
+            t_reuse_ms = int(round((time.perf_counter() - t_reuse) * 1000))
+            logger.warning(f"[Blank Notebook Reuse Notice]: {reuse_err}")
+
+    session_id = f"asgn_studio_nb_{uuid.uuid4().hex[:12]}"
+
+    t_insert = time.perf_counter()
+    updated = db_manager.create_studio_assignment(
         assignment_id=session_id,
         course_name=clean_course,
         user_email=clean_email,
@@ -417,14 +453,14 @@ def create_blank_notebook_session(
         draft_markdown=initial_md,
         status="drafting",
         selected_model=None,
-    )
-    updated = db_manager.update_studio_session(
-        assignment_id=session_id,
         notebook_json=initial_nb,
-        draft_markdown=initial_md,
-        title=clean_title,
-        status="drafting",
-    ) or record
+    )
+    t_insert_ms = int(round((time.perf_counter() - t_insert) * 1000))
+    total_ms = int(round((time.perf_counter() - t_start) * 1000))
+    print(
+        f"⏱️ [Notebook Load] create_blank_notebook CREATED session={session_id} "
+        f"resolve={t_resolve}ms lookup={t_reuse_ms}ms insert={t_insert_ms}ms total={total_ms}ms"
+    )
 
     return {
         "status": "success",
@@ -433,6 +469,7 @@ def create_blank_notebook_session(
         "title": clean_title,
         "draft_markdown": initial_md,
         "notebook_json": initial_nb,
+        "chat_history": [],
         "record": updated,
     }
 
@@ -526,7 +563,12 @@ def generate_first_draft(
     model_name: Optional[str] = None
 ) -> str:
     """Synthesize a complete, rigorous, course-grounded first draft (Jupyter Notebook or Academic Document)."""
+    t_draft = time.perf_counter()
     is_notebook = _is_jupyter_notebook_request(problem_statement, chat_history, title)
+    logger.info(
+        f"[Studio Draft] Generating first draft course='{course_name}' title='{title}' "
+        f"mode={'notebook' if is_notebook else 'academic_paper'} model={model_name or 'auto'}"
+    )
 
     if is_notebook:
         system_prompt = (
@@ -537,7 +579,7 @@ def generate_first_draft(
             "2. NO ACADEMIC PAPER BOILERPLATE: Do NOT wrap the solution in a journal paper format (no 'Abstract', no 'Literature Review', no fabricated '## References' journal bibliography unless explicitly requested).\n"
             "3. COMPLETE, RUNNABLE PYTHON CODE: Every ```python block must be clean, self-contained, and executable in Jupyter/Google Colab (proper imports, data loading/generation, train-test split, model training, evaluation metrics, visualizations with matplotlib/seaborn, and clear print outputs).\n"
             "4. HONOR ALL LOCKED-IN PREFERENCES: Strictly follow every requirement agreed in the problem statement and discussion (e.g., exact train/test split ratio, models, evaluation metrics, bias-variance discussion, lab tasks).\n"
-            "5. MATHEMATICAL CLARITY: Use LaTeX math ($...$ inline, $$...$$ display) inside Markdown explanation cells where helpful, and connect interpretations to the underlying course concepts without citing internal lecture video timestamps.\n"
+            "5. MATHEMATICAL CLARITY: Use LaTeX math ($...$ inline, $$...$$ display) inside Markdown explanation cells where helpful, and connect interpretations to the underlying technical concepts without mentioning the course name, course code, phrases like 'taught in course sessions', or internal lecture video timestamps.\n"
             "6. DIRECT OUTPUT ONLY: Output ONLY the notebook Markdown and ```python code cells—never output a conversational confirmation or ask the user to say 'Generate First Draft'."
         )
     else:
@@ -549,10 +591,27 @@ def generate_first_draft(
             "1. STRICT USER FORMAT & CONSTRAINT PRECEDENCE: Always honor the exact deliverable format, layout, methodology, and preferences locked in during the discussion.\n"
             "2. Default Academic Structure (when no custom layout is requested): Use Markdown headings (# Title, ## Section, ### Subsection). Include an Abstract / Overview, Theoretical Formulation, Detailed Exposition / Derivations, Practical Analysis / Examples, Conclusion, and conclude with an authoritative '## References' section.\n"
             "3. Mathematical Rigor: Format all formulas using standard LaTeX math ($...$ inline, $$...$$ display equations). Show step-by-step mathematical logic and deductions.\n"
-            "4. Scholarly Literature & External Citations: All citations in the document and any '## References' section MUST cite authentic, peer-reviewed scientific literature (journal articles, conference proceedings, seminal papers e.g., IEEE, ACM, JAMA, Nature, NeurIPS, Science, Lancet). NEVER cite internal course lecture video titles or timestamps (e.g. do NOT write '[Live session -3, 1:23:13]' or '[Lecture 4, 18:30]'). Course concepts should inspire the problem formulation and technical methodology, while all citations must point to formal academic publications.\n"
-            "5. Tables & Code: If comparing methods, architectures, or complexities, provide structured Markdown tables. If code is requested, provide clean, executable Python code blocks. If the student specifies no code, exclude all code.\n"
-            "6. Tone: Scholarly, authentic, objective, publication-grade. Output ONLY the complete document/solution content in markdown—never output a conversational confirmation or ask the user to say 'Generate First Draft'."
+            "4. Scholarly Literature & External Citations: All citations in the document and any '## References' section MUST cite authentic, peer-reviewed scientific literature from the Verified External Academic Literature Pool below or explicitly supplied user sources. NEVER invent papers, DOIs, authors, or years from memory, and NEVER cite internal course lecture video titles or timestamps (e.g. do NOT write '[Live session -3, 1:23:13]' or '[Lecture 4, 18:30]'). Every inline citation MUST appear in '## References' with its verified DOI/URL when available.\n"
+            "5. Standalone Academic Framing (No Course Self-References): NEVER mention the course name, course code, curriculum/syllabus title (e.g. do NOT write 'Within the curriculum of ...', 'Grounded in the methodological frameworks of ...', 'in this course', or 'taught in course sessions') anywhere in the document unless the user explicitly asks to include it. Write as an independent, publication-grade work.\n"
+            "6. Tables & Code: If comparing methods, architectures, or complexities, provide structured Markdown tables. If code is requested, provide clean, executable Python code blocks. If the student specifies no code, exclude all code.\n"
+            "7. Tone: Scholarly, authentic, objective, publication-grade. Output ONLY the complete document/solution content in markdown—never output a conversational confirmation or ask the user to say 'Generate First Draft'."
         )
+
+    lit_context_str = ""
+    if not is_notebook:
+        try:
+            from backend.studio_verification_service import gather_verified_literature_context
+            lit_res = gather_verified_literature_context(
+                f"{title} {problem_statement[:180]}",
+                course_name=course_name,
+                limit=5,
+            )
+            lit_context_str = lit_res.get("formatted_context") or ""
+            logger.info(
+                f"[Studio Draft] Literature pool retrieved: {len(lit_res.get('papers', []))} verified papers"
+            )
+        except Exception as lit_err:
+            logger.warning(f"[Studio Draft Literature Notice]: {lit_err}")
 
     discussion_summary = "\n".join([f"{m['role'].upper()}: {m['content']}" for m in chat_history[-14:]])
     format_instruction = (
@@ -560,12 +619,14 @@ def generate_first_draft(
         if is_notebook
         else "Generate the complete, exhaustive first draft in Markdown with LaTeX math."
     )
+    lit_block = f"{lit_context_str}\n\n" if lit_context_str else ""
     user_prompt = (
         f"Document Title: {title}\n"
         f"Course: {course_name}\n"
         f"Original Problem Statement:\n{problem_statement}\n\n"
         f"Discussion & Outline History:\n{discussion_summary}\n\n"
         f"Course Knowledge Base:\n{course_context}\n\n"
+        f"{lit_block}"
         f"{format_instruction}"
     )
 
@@ -576,7 +637,13 @@ def generate_first_draft(
         max_tokens=8192,
         preferred_model=model_name
     )
-    return draft.strip()
+    clean_draft = draft.strip()
+    draft_ms = int(round((time.perf_counter() - t_draft) * 1000))
+    logger.info(
+        f"[Studio Draft] Completed first draft in {draft_ms}ms "
+        f"(chars={len(clean_draft)}, mode={'notebook' if is_notebook else 'academic_paper'})"
+    )
+    return clean_draft
 
 
 def refine_existing_draft(
@@ -595,8 +662,7 @@ def refine_existing_draft(
         "1. STRICT USER CONSTRAINT PRECEDENCE: The student's instructions, corrections, and scope guidelines ALWAYS override generic course templates. "
         "If the student instructs to remove code or theoretical equations, completely eliminate them. "
         "If the student states specific institutional requirements (e.g. mentor name, 4-semester trajectory, first-semester scope, mentor communication cadence), strictly integrate them.\n"
-        "2. PRESERVE EXTERNAL ACADEMIC REFERENCES & EXCLUDE LECTURE TIMESTAMPS: The document MUST conclude with an authentic '## References' section citing peer-reviewed external scientific literature (journals, conference proceedings, e.g. JAMA, IEEE, ACM, NeurIPS, Science). "
-        "NEVER delete or omit the external literature references. If the student previously asked to 'remove course citations', they mean remove internal course video/lecture timestamps (e.g. [Lecture 4, 18:30] or 'Live session -3'), NOT the authentic academic journal papers! Ensure peer-reviewed external academic citations (e.g., Singer et al., 2016; Johnson et al., 2023; Vaswani et al., 2017) are always retained and accurately cited.\n"
+        "2. PRESERVE VERIFIED ACADEMIC REFERENCES & EXCLUDE COURSE/LECTURE SELF-REFERENCES: Keep an authentic '## References' section citing verified peer-reviewed scientific literature (with DOIs/URLs where known) matching all inline citations in the text. NEVER invent unverified papers or DOIs, remove any internal course video/lecture timestamps (e.g. [Lecture 4, 18:30] or 'Live session -3'), and NEVER mention the course name, course code, or phrases like 'in this course' / 'taught in course sessions' inside the document text unless the user explicitly asks to include it.\n"
         "3. FULL DIALOGUE AWARENESS: Maintain full continuity with the conversation history. Understand references like 'you have not updated' or 'remove formulas' in the context of prior messages.\n"
         "4. RIGOROUS & POLISHED REVISION: Produce a publication-grade, well-organized markdown document reflecting all cumulative feedback.\n"
         "4. OUTPUT FORMAT REQUIREMENTS:\n"
@@ -635,6 +701,11 @@ def refine_existing_draft(
         "Please revise the document and provide your response with <explanation> and <updated_draft>."
     )
 
+    t_refine = time.perf_counter()
+    logger.info(
+        f"[Studio Refine] Starting draft revision course='{course_name}' "
+        f"current_chars={len(current_draft or '')} feedback='{user_feedback[:80]}' model={model_name or 'auto'}"
+    )
     try:
         raw_res = _call_studio_llm(
             system_prompt=system_prompt,
@@ -654,10 +725,10 @@ def refine_existing_draft(
                 from backend.latex_utils import safe_json_loads_with_latex, repair_corrupted_latex_text
                 data = safe_json_loads_with_latex(clean_json)
                 if data.get("updated_draft"):
-                    return (
-                        repair_corrupted_latex_text(data["updated_draft"]).strip(),
-                        repair_corrupted_latex_text(data.get("explanation", "I have updated the draft according to your feedback.")),
-                    )
+                    updated = repair_corrupted_latex_text(data["updated_draft"]).strip()
+                    expl = repair_corrupted_latex_text(data.get("explanation", "I have updated the draft according to your feedback."))
+                    logger.info(f"[Studio Refine] Parsed JSON revision in {int(round((time.perf_counter() - t_refine) * 1000))}ms (updated_chars={len(updated)})")
+                    return updated, expl
             except Exception:
                 pass
 
@@ -668,25 +739,31 @@ def refine_existing_draft(
         if expl_match and draft_match:
             expl = expl_match.group(1).strip()
             updated = draft_match.group(1).strip()
+            logger.info(f"[Studio Refine] Parsed tagged revision in {int(round((time.perf_counter() - t_refine) * 1000))}ms (updated_chars={len(updated)})")
             return updated, expl
         elif draft_match:
             updated = draft_match.group(1).strip()
             expl = re.sub(r"<updated_draft>.*?</updated_draft>", "", res_str, flags=re.DOTALL | re.IGNORECASE).strip()
             if not expl:
                 expl = "I have revised the draft to address your latest feedback and conversation context."
+            logger.info(f"[Studio Refine] Parsed draft-tag revision in {int(round((time.perf_counter() - t_refine) * 1000))}ms (updated_chars={len(updated)})")
             return updated, expl
         elif expl_match:
             expl = expl_match.group(1).strip()
             updated = re.sub(r"<explanation>.*?</explanation>", "", res_str, flags=re.DOTALL | re.IGNORECASE).strip()
             if not updated:
                 updated = current_draft
+            logger.info(f"[Studio Refine] Parsed explanation-tag revision in {int(round((time.perf_counter() - t_refine) * 1000))}ms (updated_chars={len(updated)})")
             return updated, expl
 
         # If model returned markdown document directly with a conversational intro
         parts = res_str.split("\n\n", 1)
         if len(parts) == 2 and not parts[0].strip().startswith("#") and len(parts[0].strip()) < 500:
-            return parts[1].strip(), parts[0].strip()
+            updated = parts[1].strip()
+            logger.info(f"[Studio Refine] Parsed prose+markdown revision in {int(round((time.perf_counter() - t_refine) * 1000))}ms (updated_chars={len(updated)})")
+            return updated, parts[0].strip()
 
+        logger.info(f"[Studio Refine] Parsed raw markdown revision in {int(round((time.perf_counter() - t_refine) * 1000))}ms (updated_chars={len(res_str)})")
         return res_str, "I have updated your draft based on your latest instructions and conversation context."
 
     except Exception as e:
@@ -739,6 +816,11 @@ def studio_chat_turn(
     citations = record.get("citations") or []
     current_status = record.get("status") or "discussing"
     active_model = (model_name or "").strip() or record.get("selected_model") or None
+    logger.info(
+        f"[Studio Chat] Turn started session_id={session_id} course='{cname}' "
+        f"action={action or 'auto'} prev_status={current_status} "
+        f"existing_draft_chars={len(current_draft)} model={active_model or 'auto'}"
+    )
 
     # Refresh course knowledge if needed
     knowledge = gather_course_knowledge(cname, f"{problem_statement} {clean_msg}", user_email=user_email)
@@ -780,6 +862,8 @@ def studio_chat_turn(
         selected_model=active_model
     )
 
+    from backend.llm_audit import new_request_id
+    req_id = new_request_id()
     try:
         # Case A: User triggers First Draft Generation / Preview
         if is_draft_request:
@@ -834,7 +918,9 @@ def studio_chat_turn(
                 user_prompt=f"Recent Conversation:\n{recent_history}\n\nCourse Context:\n{course_context}\n\nRespond to the user's latest message:",
                 task_type=TaskType.ASSIGNMENT,
                 max_tokens=1000,
-                preferred_model=active_model
+                preferred_model=active_model,
+                request_id=req_id,
+                course_name=cname,
             )
             current_status = "discussing"
     except Exception as llm_err:
@@ -847,6 +933,7 @@ def studio_chat_turn(
         "role": "assistant",
         "content": ai_reply,
         "response_time_ms": response_time_ms,
+        "request_id": req_id,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
     })
 
@@ -857,6 +944,10 @@ def studio_chat_turn(
         citations=citations,
         status=current_status,
         selected_model=active_model
+    )
+    logger.info(
+        f"[Studio Chat] Turn completed session_id={session_id} req_id={req_id} new_status={current_status} "
+        f"draft_chars={len(current_draft)} citations={len(citations)} elapsed={response_time_ms}ms"
     )
 
     return {
@@ -869,6 +960,7 @@ def studio_chat_turn(
         "selected_model": active_model,
         "studio_status": current_status,
         "response_time_ms": response_time_ms,
+        "request_id": req_id,
         "record": updated_record
     }
 
@@ -899,87 +991,88 @@ def render_academic_document_to_html(
     citations: Optional[List[Dict[str, Any]]] = None
 ) -> str:
     """Render markdown + LaTeX math into a styled academic HTML document ready for PDF compilation."""
+    from backend.latex_utils import format_markdown_inline_with_math, render_latex_math_to_html
+
     author_display = (author or "Academic Researcher / Student").strip()
-    date_display = datetime.date.today().strftime("%B %d, %Y")
 
     # Replace placeholder name if actual author name is known
     if author_display and author_display != "Academic Researcher / Student":
         markdown_content = re.sub(r"\[Your Name\]", author_display, markdown_content, flags=re.IGNORECASE)
 
-    # Ensure document has an authentic peer-reviewed academic references section if missing
-    has_own_references = bool(re.search(r"##?\s*references", markdown_content, re.IGNORECASE))
-    if not has_own_references:
-        lowered = (markdown_content + " " + title).lower()
-        if any(k in lowered for k in ["sepsis", "mimic", "clinical", "attention", "temporal", "waveform"]):
-            markdown_content += (
-                "\n\n## References\n"
-                "1. Singer, M., Deutschman, C. S., Seymour, C. W., Shankar-Hari, M., Annane, D., Bauer, M., ... & Angus, D. C. (2016). The Third International Consensus Definitions for Sepsis and Septic Shock (Sepsis-3). *JAMA*, 315(8), 801–810.\n"
-                "2. Johnson, A. E. W., Bulgarelli, L., Pollard, T., Celi, L. A., Mark, R. G., & Horng, S. (2023). MIMIC-IV, a freely accessible electronic health record dataset. *Scientific Data*, 10(1), 1.\n"
-                "3. Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones, L., Gomez, A. N., ... & Polosukhin, I. (2017). Attention is all you need. *Advances in Neural Information Processing Systems (NeurIPS)*, 30, 5998–6008.\n"
-                "4. Reyna, M. A., Josef, C., Jeter, R., Shashikumar, S. P., Westover, M. B., Nemati, S., ... & Sharma, A. (2020). Early prediction of sepsis from clinical data: the PhysioNet/Computing in Cardiology Challenge 2019. *Critical Care Medicine*, 48(2), 210–217.\n"
-            )
-
     def format_inline(text: str) -> str:
-        t = html.escape(text.strip())
-        t = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", t)
-        t = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", t)
-        t = re.sub(r"`([^`]+)`", r"<code class='inline-code'>\1</code>", t)
+        return format_markdown_inline_with_math(text)
 
-        # LaTeX subscripts and superscripts:
-        # e.g. _{\text{lead}} -> <sub>lead</sub>, _{lead} -> <sub>lead</sub>, ^{2} -> <sup>2</sup>, \text{lead} -> lead
-        t = re.sub(r"_\{?\\?text\{([^}]+)\}\}?", r"<sub>\1</sub>", t)
-        t = re.sub(r"_\{([^}]+)\}", r"<sub>\1</sub>", t)
-        t = re.sub(r"\^\{?\\?text\{([^}]+)\}\}?", r"<sup>\1</sup>", t)
-        t = re.sub(r"\^\{([^}]+)\}", r"<sup>\1</sup>", t)
-        t = re.sub(r"\\text\{([^}]+)\}", r"\1", t)
+    def _norm_title(val: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "", (val or "").lower())
 
-        # Math symbols & Greek letters
-        t = t.replace(r"\Delta", "&Delta;").replace("Δ", "&Delta;")
-        t = t.replace(r"\alpha", "&alpha;").replace(r"\beta", "&beta;").replace(r"\gamma", "&gamma;").replace(r"\sigma", "&sigma;")
-        t = t.replace(r"\mu", "&mu;").replace(r"\theta", "&theta;").replace(r"\lambda", "&lambda;").replace(r"\omega", "&omega;")
-        t = t.replace(r"\ge", "&ge;").replace(r"\le", "&le;").replace(r"\ne", "&ne;").replace(r"\approx", "&asymp;")
-        t = t.replace(r"\times", "&times;").replace(r"\pm", "&plusmn;").replace(r"\cdot", "&sdot;")
-        t = t.replace(r"\mathcal{O}", "&#119978;")
+    norm_header_title = _norm_title(title)
 
-        # Display Math: $$ ... $$
-        t = re.sub(r"\$\$(.*?)\$\$", r"<div class='math-display'>\1</div>", t)
-        # Inline Math: $ ... $
-        t = re.sub(r"\$([^\$]+)\$", r"<span class='math-inline'>\1</span>", t)
-        return t
-
-    # Simple markdown-to-HTML parser for standard academic blocks
-    html_body = []
+    # Markdown-to-HTML parser for academic blocks (supports multi-line math, lists, tables, quotes, code)
+    html_body: List[str] = []
     lines = markdown_content.splitlines()
+    num_lines = len(lines)
     in_code_block = False
-    code_block_lines = []
-    in_list = False
+    code_block_lines: List[str] = []
+    in_math_block = False
+    math_block_end_delim = "$$"
+    math_block_lines: List[str] = []
+    list_type: Optional[str] = None  # "ul" | "ol"
     in_table = False
-    table_rows = []
+    table_rows: List[List[str]] = []
+    seen_first_content = False
 
     def close_open_tags():
-        nonlocal in_list, in_table, table_rows
-        out = []
-        if in_list:
-            out.append("</ul>")
-            in_list = False
+        nonlocal list_type, in_table, table_rows
+        out: List[str] = []
+        if list_type:
+            out.append(f"</{list_type}>")
+            list_type = None
         if in_table:
             out.append("<table class='academic-table'>")
             for idx, r in enumerate(table_rows):
-                out.append("<tr>")
-                for cell in r:
-                    tag = "th" if idx == 0 else "td"
-                    out.append(f"<{tag}>{format_inline(cell)}</{tag}>")
-                out.append("</tr>")
+                if idx == 0:
+                    out.append("<thead><tr>")
+                    for cell in r:
+                        out.append(f"<th>{format_inline(cell)}</th>")
+                    out.append("</tr></thead><tbody>")
+                else:
+                    out.append("<tr>")
+                    for cell in r:
+                        out.append(f"<td>{format_inline(cell)}</td>")
+                    out.append("</tr>")
+            if table_rows:
+                out.append("</tbody>")
             out.append("</table>")
             in_table = False
             table_rows = []
         return out
 
-    for line in lines:
+    def _next_nonempty_line(start_idx: int) -> str:
+        for j in range(start_idx, num_lines):
+            cand = lines[j].strip()
+            if cand:
+                return cand
+        return ""
+
+    for idx, line in enumerate(lines):
         sline = line.strip()
+
+        # Multi-line display math block ($$ ... $$ or \[ ... \])
+        if in_math_block:
+            if sline == math_block_end_delim or sline.endswith(math_block_end_delim):
+                if sline != math_block_end_delim:
+                    math_block_lines.append(sline[:-len(math_block_end_delim)])
+                rendered_math = render_latex_math_to_html("\n".join(math_block_lines))
+                html_body.append(f"<div class='math-display'>{rendered_math}</div>")
+                math_block_lines = []
+                in_math_block = False
+            else:
+                math_block_lines.append(line)
+            continue
 
         # Code block boundaries
         if sline.startswith("```"):
+            seen_first_content = True
             if in_code_block:
                 code_text = html.escape("\n".join(code_block_lines))
                 html_body.append(f"<pre class='academic-code'><code>{code_text}</code></pre>")
@@ -995,8 +1088,36 @@ def render_academic_document_to_html(
             code_block_lines.append(line)
             continue
 
+        # Display math blocks (single-line or opening delimiter)
+        if sline.startswith("$$"):
+            seen_first_content = True
+            html_body.extend(close_open_tags())
+            rest = sline[2:]
+            if rest.endswith("$$") and len(rest) >= 2:
+                rendered_math = render_latex_math_to_html(rest[:-2])
+                html_body.append(f"<div class='math-display'>{rendered_math}</div>")
+            else:
+                in_math_block = True
+                math_block_end_delim = "$$"
+                math_block_lines = [rest] if rest.strip() else []
+            continue
+
+        if sline.startswith(r"\["):
+            seen_first_content = True
+            html_body.extend(close_open_tags())
+            rest = sline[2:]
+            if rest.endswith(r"\]"):
+                rendered_math = render_latex_math_to_html(rest[:-2])
+                html_body.append(f"<div class='math-display'>{rendered_math}</div>")
+            else:
+                in_math_block = True
+                math_block_end_delim = r"\]"
+                math_block_lines = [rest] if rest.strip() else []
+            continue
+
         # Markdown tables
         if sline.startswith("|") and sline.endswith("|"):
+            seen_first_content = True
             if not in_table:
                 html_body.extend(close_open_tags())
                 in_table = True
@@ -1018,30 +1139,80 @@ def render_academic_document_to_html(
         # Headings
         if sline.startswith("# "):
             html_body.extend(close_open_tags())
-            html_body.append(f"<h1 class='doc-title'>{html.escape(sline[2:].strip())}</h1>")
-        elif sline.startswith("## "):
+            heading_text = sline[2:].strip()
+            # Suppress leading H1 if it duplicates the assignment title in header-meta
+            if not seen_first_content and norm_header_title and _norm_title(heading_text) == norm_header_title:
+                seen_first_content = True
+                continue
+            seen_first_content = True
+            html_body.append(f"<h1 class='doc-title'>{format_inline(heading_text)}</h1>")
+            continue
+
+        if sline.startswith("## "):
+            seen_first_content = True
             html_body.extend(close_open_tags())
-            html_body.append(f"<h2 class='section-h2'>{html.escape(sline[3:].strip())}</h2>")
-        elif sline.startswith("### "):
+            html_body.append(f"<h2 class='section-h2'>{format_inline(sline[3:].strip())}</h2>")
+            continue
+
+        if sline.startswith("### "):
+            seen_first_content = True
             html_body.extend(close_open_tags())
-            html_body.append(f"<h3 class='section-h3'>{html.escape(sline[4:].strip())}</h3>")
-        elif sline.startswith("- ") or sline.startswith("* "):
-            if not in_list:
+            html_body.append(f"<h3 class='section-h3'>{format_inline(sline[4:].strip())}</h3>")
+            continue
+
+        if sline.startswith("#### "):
+            seen_first_content = True
+            html_body.extend(close_open_tags())
+            html_body.append(f"<h4 class='section-h4'>{format_inline(sline[5:].strip())}</h4>")
+            continue
+
+        # Unordered lists (-, *, •)
+        if sline.startswith("- ") or sline.startswith("* ") or sline.startswith("• "):
+            seen_first_content = True
+            if list_type != "ul":
                 html_body.extend(close_open_tags())
                 html_body.append("<ul class='academic-list'>")
-                in_list = True
+                list_type = "ul"
             item_text = format_inline(sline[2:].strip())
             html_body.append(f"<li>{item_text}</li>")
-        elif sline.startswith("> "):
+            continue
+
+        # Ordered lists (1. , 2. , ...)
+        ol_match = re.match(r"^(\d+)\.\s+(.*)$", sline)
+        if ol_match:
+            seen_first_content = True
+            item_num = int(ol_match.group(1))
+            if list_type != "ol":
+                html_body.extend(close_open_tags())
+                start_attr = f" start='{item_num}'" if item_num != 1 else ""
+                html_body.append(f"<ol class='academic-list'{start_attr}>")
+                list_type = "ol"
+            item_text = format_inline(ol_match.group(2).strip())
+            html_body.append(f"<li>{item_text}</li>")
+            continue
+
+        if sline.startswith("> "):
+            seen_first_content = True
             html_body.extend(close_open_tags())
             callout = format_inline(sline[2:].strip())
             html_body.append(f"<blockquote class='academic-quote'>{callout}</blockquote>")
-        elif sline == "":
+            continue
+
+        if sline == "":
+            # Keep an open list intact across blank lines if the next block continues the same list type
+            if list_type:
+                nxt = _next_nonempty_line(idx + 1)
+                if list_type == "ul" and (nxt.startswith("- ") or nxt.startswith("* ") or nxt.startswith("• ")):
+                    continue
+                if list_type == "ol" and re.match(r"^\d+\.\s+", nxt):
+                    continue
             html_body.extend(close_open_tags())
-        else:
-            html_body.extend(close_open_tags())
-            para = format_inline(sline)
-            html_body.append(f"<p class='academic-para'>{para}</p>")
+            continue
+
+        seen_first_content = True
+        html_body.extend(close_open_tags())
+        para = format_inline(sline)
+        html_body.append(f"<p class='academic-para'>{para}</p>")
 
     html_body.extend(close_open_tags())
 
@@ -1053,13 +1224,7 @@ def render_academic_document_to_html(
     <style>
         @page {{
             size: A4;
-            margin: 22mm 20mm 24mm 20mm;
-            @top-right {{
-                content: "{html.escape(course_name)}";
-                font-family: 'Times New Roman', Georgia, serif;
-                font-size: 8.5pt;
-                color: #64748b;
-            }}
+            margin: 20mm 20mm 22mm 20mm;
             @bottom-right {{
                 content: "Page " counter(page) " of " counter(pages);
                 font-family: 'Times New Roman', Georgia, serif;
@@ -1070,7 +1235,7 @@ def render_academic_document_to_html(
         body {{
             font-family: 'Times New Roman', Times, 'Liberation Serif', Georgia, serif;
             font-size: 11pt;
-            line-height: 1.6;
+            line-height: 1.58;
             color: #1e293b;
             margin: 0;
             padding: 0;
@@ -1079,77 +1244,248 @@ def render_academic_document_to_html(
             text-align: center;
             border-bottom: 2px solid #0f172a;
             padding-bottom: 12px;
-            margin-bottom: 24px;
-        }}
-        .header-course {{
-            font-size: 12pt;
-            font-weight: bold;
-            color: #1e40af;
-            text-transform: uppercase;
-            letter-spacing: 1px;
-            margin-bottom: 6px;
+            margin-bottom: 22px;
         }}
         .header-title {{
             font-size: 20pt;
             font-weight: bold;
             color: #0f172a;
-            margin: 6px 0;
+            margin: 4px 0;
             line-height: 1.25;
         }}
-        .header-author {{
-            font-size: 10.5pt;
-            color: #475569;
-            margin-top: 8px;
+        .doc-title {{
+            font-size: 16pt;
+            font-weight: bold;
+            color: #0f172a;
+            margin: 18px 0 10px 0;
+            line-height: 1.25;
+            page-break-after: avoid;
         }}
         .section-h2 {{
-            font-size: 14pt;
+            font-size: 13.5pt;
             font-weight: bold;
             color: #0f172a;
             border-bottom: 1px solid #cbd5e1;
             padding-bottom: 4px;
-            margin-top: 22px;
+            margin-top: 20px;
             margin-bottom: 10px;
             page-break-after: avoid;
         }}
         .section-h3 {{
-            font-size: 12pt;
+            font-size: 11.5pt;
             font-weight: bold;
             color: #1e40af;
-            margin-top: 16px;
+            margin-top: 15px;
             margin-bottom: 6px;
             page-break-after: avoid;
         }}
+        .section-h4 {{
+            font-size: 11pt;
+            font-weight: bold;
+            color: #334155;
+            margin-top: 12px;
+            margin-bottom: 4px;
+            page-break-after: avoid;
+        }}
         .academic-para {{
-            margin-bottom: 12px;
+            margin-top: 0;
+            margin-bottom: 10px;
             text-align: justify;
         }}
-        sub {{
-            font-size: 75%;
+        .academic-list {{
+            margin: 6px 0 12px 0;
+            padding-left: 22px;
+            text-align: left;
+        }}
+        .academic-list li {{
+            margin-bottom: 6px;
+        }}
+        sub, sup {{
+            font-size: 72%;
             line-height: 0;
             position: relative;
             vertical-align: baseline;
+            font-style: normal;
+        }}
+        sub {{
             bottom: -0.25em;
         }}
         sup {{
-            font-size: 75%;
-            line-height: 0;
-            position: relative;
-            vertical-align: baseline;
             top: -0.5em;
         }}
         .math-display {{
             text-align: center;
             font-family: 'Cambria Math', 'Latin Modern Math', 'Times New Roman', serif;
-            font-size: 12.5pt;
+            font-size: 11.5pt;
+            line-height: 1.5;
             background: #f8fafc;
             border-left: 3px solid #3b82f6;
-            padding: 8px 14px;
-            margin: 14px 0;
-            overflow-x: auto;
+            padding: 10px 14px;
+            margin: 12px 0;
+            page-break-inside: avoid;
+            break-inside: avoid;
         }}
         .math-inline {{
             font-family: 'Cambria Math', 'Latin Modern Math', 'Times New Roman', serif;
             font-style: italic;
+        }}
+        .math-rm, .math-fn, .math-bb {{
+            font-style: normal;
+        }}
+        .math-bf {{
+            font-weight: bold;
+            font-style: normal;
+        }}
+        .math-it {{
+            font-style: italic;
+        }}
+        .math-tt {{
+            font-family: 'Courier New', Courier, monospace;
+            font-style: normal;
+            font-size: 92%;
+        }}
+        .math-frac, .math-binom {{
+            display: inline-table;
+            vertical-align: middle;
+            text-align: center;
+            margin: 0 0.16em;
+            border-collapse: collapse;
+            line-height: 1.15;
+        }}
+        .math-frac-row {{
+            display: table-row;
+        }}
+        .math-frac-num {{
+            display: table-cell;
+            border-bottom: 1px solid currentColor;
+            padding: 0 0.22em 0.12em 0.22em;
+            font-size: 90%;
+        }}
+        .math-frac-den {{
+            display: table-cell;
+            padding: 0.12em 0.22em 0 0.22em;
+            font-size: 90%;
+        }}
+        .math-binom-num, .math-binom-den {{
+            display: table-cell;
+            padding: 0.04em 0.18em;
+            font-size: 90%;
+        }}
+        .math-xarrow {{
+            display: inline-table;
+            vertical-align: middle;
+            text-align: center;
+            margin: 0 0.3em;
+            border-collapse: collapse;
+            line-height: 1.0;
+        }}
+        .math-xarrow-top {{
+            display: table-row;
+            font-size: 76%;
+            font-style: normal;
+            color: #1e40af;
+        }}
+        .math-xarrow-line {{
+            display: table-row;
+            font-size: 120%;
+            font-style: normal;
+        }}
+        .math-xarrow-bot {{
+            display: table-row;
+            font-size: 76%;
+            font-style: normal;
+        }}
+        .math-accent {{
+            position: relative;
+            display: inline-block;
+            padding-top: 0.25em;
+            margin: 0 0.06em;
+        }}
+        .math-accent-mark {{
+            position: absolute;
+            left: 0;
+            right: 0;
+            top: -0.08em;
+            text-align: center;
+            font-size: 62%;
+            line-height: 1;
+            font-style: normal;
+        }}
+        .math-accent-base {{
+            display: inline;
+        }}
+        .math-overline {{
+            border-top: 1px solid currentColor;
+            padding-top: 0.05em;
+        }}
+        .math-underline {{
+            border-bottom: 1px solid currentColor;
+            padding-bottom: 0.05em;
+        }}
+        .math-sqrt {{
+            border-top: 1px solid currentColor;
+            padding: 0 0.16em;
+            margin-left: 0.05em;
+        }}
+        .math-subsup {{
+            display: inline-table;
+            vertical-align: middle;
+            border-collapse: collapse;
+            font-size: 72%;
+            line-height: 1.0;
+            font-style: normal;
+            margin-left: 0.05em;
+        }}
+        .math-sup {{
+            display: table-row;
+            text-align: left;
+        }}
+        .math-sub {{
+            display: table-row;
+            text-align: left;
+        }}
+        .math-boxed {{
+            border: 1px solid currentColor;
+            padding: 0.15em 0.35em;
+        }}
+        .math-matrix, .math-aligned {{
+            display: inline-table;
+            vertical-align: middle;
+            border-collapse: collapse;
+            margin: 0 0.2em;
+        }}
+        .math-matrix td, .math-aligned td {{
+            padding: 0.12em 0.45em;
+            text-align: center;
+        }}
+        .math-aligned td:first-child {{
+            text-align: right;
+        }}
+        .math-aligned td:nth-child(2) {{
+            text-align: left;
+        }}
+        .math-matrix-bmatrix {{
+            border-left: 1.5px solid currentColor;
+            border-right: 1.5px solid currentColor;
+            padding: 0 0.2em;
+        }}
+        .math-matrix-vmatrix {{
+            border-left: 1px solid currentColor;
+            border-right: 1px solid currentColor;
+            padding: 0 0.2em;
+        }}
+        .math-cases {{
+            border-left: 2px solid currentColor;
+            padding-left: 0.35em;
+            display: inline-block;
+            vertical-align: middle;
+        }}
+        .inline-code {{
+            font-family: 'Courier New', Courier, monospace;
+            font-size: 9.5pt;
+            background: #f1f5f9;
+            padding: 1px 4px;
+            border-radius: 3px;
         }}
         .academic-code {{
             background: #f1f5f9;
@@ -1161,15 +1497,19 @@ def render_academic_document_to_html(
             line-height: 1.4;
             color: #0f172a;
             overflow-x: auto;
-            margin: 14px 0;
+            margin: 12px 0;
+            page-break-inside: avoid;
         }}
         .academic-table {{
             width: 100%;
             border-collapse: collapse;
-            margin: 16px 0;
-            font-size: 10pt;
-            page-break-inside: avoid;
-            break-inside: avoid;
+            margin: 14px 0;
+            font-size: 9.5pt;
+            line-height: 1.42;
+            table-layout: auto;
+        }}
+        .academic-table thead {{
+            display: table-header-group;
         }}
         .academic-table tr {{
             page-break-inside: avoid;
@@ -1177,8 +1517,10 @@ def render_academic_document_to_html(
         }}
         .academic-table th, .academic-table td {{
             border: 1px solid #cbd5e1;
-            padding: 6px 10px;
+            padding: 7px 9px;
             text-align: left;
+            vertical-align: top;
+            overflow-wrap: break-word;
         }}
         .academic-table th {{
             background-color: #f8fafc;
@@ -1191,12 +1533,12 @@ def render_academic_document_to_html(
             padding-left: 14px;
             font-style: italic;
             color: #334155;
+            text-align: left;
         }}
         .references-section {{
-            margin-top: 30px;
-            padding-top: 14px;
+            margin-top: 24px;
+            padding-top: 12px;
             border-top: 2px solid #e2e8f0;
-            page-break-inside: avoid;
         }}
         .references-list {{
             font-size: 9.5pt;
@@ -1210,9 +1552,7 @@ def render_academic_document_to_html(
 </head>
 <body>
     <div class="header-meta">
-        <div class="header-course">{html.escape(course_name)}</div>
         <div class="header-title">{html.escape(title)}</div>
-        <div class="header-author">Author: <strong>{html.escape(author_display)}</strong></div>
     </div>
 
     {"".join(html_body)}
@@ -1232,6 +1572,7 @@ def compile_studio_pdf(
     """
     Compile the current studio draft markdown into an academic PDF, persist to GCS, and update status.
     """
+    t_pdf = time.perf_counter()
     clean_course = db_manager.resolve_course_canonical_name((course_name or "").strip())
     slug = to_course_slug(clean_course)
     record = db_manager.get_assignment_by_id(session_id) or {}
@@ -1241,25 +1582,6 @@ def compile_studio_pdf(
     if not content_to_compile:
         content_to_compile = f"# {doc_title}\n\n*Draft in progress. No content recorded yet.*"
 
-    # Ensure document retains authentic peer-reviewed literature references
-    if not re.search(r"##?\s*references", content_to_compile, re.IGNORECASE):
-        lowered = (content_to_compile + " " + doc_title).lower()
-        if any(k in lowered for k in ["sepsis", "mimic", "clinical", "attention", "temporal", "waveform"]):
-            content_to_compile += (
-                "\n\n## References\n"
-                "1. Singer, M., Deutschman, C. S., Seymour, C. W., Shankar-Hari, M., Annane, D., Bauer, M., ... & Angus, D. C. (2016). The Third International Consensus Definitions for Sepsis and Septic Shock (Sepsis-3). *JAMA*, 315(8), 801–810.\n"
-                "2. Johnson, A. E. W., Bulgarelli, L., Pollard, T., Celi, L. A., Mark, R. G., & Horng, S. (2023). MIMIC-IV, a freely accessible electronic health record dataset. *Scientific Data*, 10(1), 1.\n"
-                "3. Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones, L., Gomez, A. N., ... & Polosukhin, I. (2017). Attention is all you need. *Advances in Neural Information Processing Systems (NeurIPS)*, 30, 5998–6008.\n"
-                "4. Reyna, M. A., Josef, C., Jeter, R., Shashikumar, S. P., Westover, M. B., Nemati, S., ... & Sharma, A. (2020). Early prediction of sepsis from clinical data: the PhysioNet/Computing in Cardiology Challenge 2019. *Critical Care Medicine*, 48(2), 210–217.\n"
-            )
-            try:
-                db_manager.update_studio_session(
-                    assignment_id=session_id,
-                    draft_markdown=content_to_compile
-                )
-            except Exception as e:
-                logger.warning(f"[Studio Sync Notice]: {e}")
-
     citations = record.get("citations") or []
     author_name = author or record.get("user_email") or "Student / Researcher"
 
@@ -1267,6 +1589,11 @@ def compile_studio_pdf(
     # render using the Colab-styled notebook HTML renderer so executed outputs & plots appear in PDF
     stored_nb = record.get("notebook_json")
     has_code_fences = bool(re.search(r"```(?:python|py)\s*\n", content_to_compile, re.IGNORECASE))
+    render_mode = "notebook" if ((isinstance(stored_nb, dict) and stored_nb.get("cells")) or has_code_fences) else "academic_html"
+    logger.info(
+        f"[Studio PDF] Compiling PDF session_id={session_id} course='{clean_course}' "
+        f"title='{doc_title}' mode={render_mode} chars={len(content_to_compile)}"
+    )
     if isinstance(stored_nb, dict) and stored_nb.get("cells"):
         from backend.assignment_service import render_notebook_to_html
         html_doc = render_notebook_to_html(stored_nb, clean_course, doc_title)
@@ -1287,7 +1614,12 @@ def compile_studio_pdf(
     pdf_bytes = None
     try:
         import weasyprint
+        t_wp = time.perf_counter()
         pdf_bytes = weasyprint.HTML(string=html_doc).write_pdf()
+        logger.info(
+            f"[Studio PDF] WeasyPrint compiled {len(pdf_bytes)} bytes in "
+            f"{int(round((time.perf_counter() - t_wp) * 1000))}ms (session_id={session_id})"
+        )
     except Exception as wp_err:
         logger.warning(f"[Studio WeasyPrint Notice] WeasyPrint error: {wp_err}. Using ReportLab fallback.")
 
@@ -1307,22 +1639,28 @@ def compile_studio_pdf(
             p = ParagraphStyle('P', parent=styles['BodyText'], fontSize=10, leading=14, textColor=colors.HexColor('#1e293b'))
 
             story = [
-                Paragraph(f"<b>{clean_course}</b>", h2),
-                Paragraph(f"<b>{doc_title}</b>", h1),
-                Paragraph(f"Author: {author_name}", p),
+                Paragraph(f"<b>{html.escape(doc_title)}</b>", h1),
                 Spacer(1, 14)
             ]
+            seen_first_rl = False
+            norm_doc_title = re.sub(r"[^a-z0-9]+", "", doc_title.lower())
             for line in content_to_compile.splitlines():
                 sline = line.strip()
                 if sline.startswith("# "):
-                    story.append(Paragraph(f"<b>{line[2:]}</b>", h1))
+                    htext = sline[2:].strip()
+                    if not seen_first_rl and norm_doc_title and re.sub(r"[^a-z0-9]+", "", htext.lower()) == norm_doc_title:
+                        seen_first_rl = True
+                        continue
+                    seen_first_rl = True
+                    story.append(Paragraph(f"<b>{html.escape(htext)}</b>", h1))
                 elif sline.startswith("## "):
-                    story.append(Paragraph(f"<b>{line[3:]}</b>", h2))
+                    seen_first_rl = True
+                    story.append(Paragraph(f"<b>{html.escape(sline[3:].strip())}</b>", h2))
                 elif re.match(r"^([-*_]\s*){3,}$", sline):
                     continue
                 elif sline:
-                    clean_l = format_inline(line)
-                    story.append(Paragraph(clean_l, p))
+                    seen_first_rl = True
+                    story.append(Paragraph(html.escape(sline), p))
                 story.append(Spacer(1, 4))
 
             doc.build(story)
@@ -1346,6 +1684,10 @@ def compile_studio_pdf(
         pdf_blob_name=pdf_blob,
         status="completed",
         title=doc_title
+    )
+    logger.info(
+        f"[Studio PDF] Completed session_id={session_id} blob='{pdf_blob}' "
+        f"bytes={len(pdf_bytes)} elapsed={int(round((time.perf_counter() - t_pdf) * 1000))}ms"
     )
 
     return {
@@ -1416,6 +1758,7 @@ def compile_studio_ipynb(
     """
     from backend.assignment_service import execute_code_cells, build_ipynb_structure
 
+    t_nb = time.perf_counter()
     clean_course = db_manager.resolve_course_canonical_name((course_name or "").strip())
     slug = to_course_slug(clean_course)
     record = db_manager.get_assignment_by_id(session_id) or {}
@@ -1428,63 +1771,47 @@ def compile_studio_ipynb(
     raw_cells = parse_markdown_to_notebook_cells(content_to_compile)
     if not raw_cells:
         raw_cells = [{"cell_type": "markdown", "source": content_to_compile}]
+    logger.info(
+        f"[Studio IPYNB] Compiling notebook session_id={session_id} course='{clean_course}' "
+        f"title='{doc_title}' raw_cells={len(raw_cells)} execute={execute}"
+    )
+
+    def _to_unexecuted_nb_cells(cells: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out_cells: List[Dict[str, Any]] = []
+        for c in cells:
+            src_lines = c["source"].splitlines()
+            source_arr = [ln + "\n" for ln in src_lines[:-1]] + ([src_lines[-1]] if src_lines else [])
+            if c["cell_type"] == "code":
+                out_cells.append({
+                    "cell_type": "code",
+                    "execution_count": None,
+                    "metadata": {},
+                    "outputs": [],
+                    "source": source_arr,
+                })
+            else:
+                out_cells.append({
+                    "cell_type": "markdown",
+                    "metadata": {},
+                    "source": source_arr,
+                })
+        return out_cells
 
     if execute:
         try:
             final_cells = execute_code_cells(raw_cells)
         except Exception as exec_err:
             logger.warning(f"[Studio IPYNB Exec Notice]: {exec_err}. Exporting unexecuted cells.")
-            final_cells = [
-                (
-                    {
-                        "cell_type": "code",
-                        "execution_count": None,
-                        "metadata": {},
-                        "outputs": [],
-                        "source": [ln + "\n" for ln in c["source"].splitlines()[:-1]] + (
-                            [c["source"].splitlines()[-1]] if c["source"].splitlines() else []
-                        ),
-                    }
-                    if c["cell_type"] == "code"
-                    else {
-                        "cell_type": "markdown",
-                        "metadata": {},
-                        "source": [ln + "\n" for ln in c["source"].splitlines()[:-1]] + (
-                            [c["source"].splitlines()[-1]] if c["source"].splitlines() else []
-                        ),
-                    }
-                )
-                for c in raw_cells
-            ]
+            final_cells = _to_unexecuted_nb_cells(raw_cells)
     else:
-        final_cells = [
-            (
-                {
-                    "cell_type": "code",
-                    "execution_count": None,
-                    "metadata": {},
-                    "outputs": [],
-                    "source": [ln + "\n" for ln in c["source"].splitlines()[:-1]] + (
-                        [c["source"].splitlines()[-1]] if c["source"].splitlines() else []
-                    ),
-                }
-                if c["cell_type"] == "code"
-                else {
-                    "cell_type": "markdown",
-                    "metadata": {},
-                    "source": [ln + "\n" for ln in c["source"].splitlines()[:-1]] + (
-                        [c["source"].splitlines()[-1]] if c["source"].splitlines() else []
-                    ),
-                }
-            )
-            for c in raw_cells
-        ]
+        final_cells = _to_unexecuted_nb_cells(raw_cells)
 
     notebook_obj = build_ipynb_structure(final_cells)
     notebook_json_str = json.dumps(notebook_obj, indent=2)
 
-    clean_base = re.sub(r"[^\w\-]+", "_", doc_title).strip("_") or "assignment_solution"
-    ipynb_filename = clean_base if clean_base.lower().endswith(".ipynb") else f"{clean_base}.ipynb"
+    stripped_title = re.sub(r"(?:\.ipynb)+$", "", doc_title.strip(), flags=re.IGNORECASE)
+    clean_base = re.sub(r"[^\w\-]+", "_", stripped_title).strip("_") or "assignment_solution"
+    ipynb_filename = f"{clean_base}.ipynb"
     ipynb_blob = gcs_storage_service.get_assignment_blob_path(slug, session_id, ipynb_filename)
     try:
         gcs_storage_service.upload_blob_bytes(
@@ -1504,6 +1831,10 @@ def compile_studio_ipynb(
     )
 
     code_cell_count = sum(1 for c in final_cells if c.get("cell_type") == "code")
+    logger.info(
+        f"[Studio IPYNB] Completed session_id={session_id} cells={len(final_cells)} "
+        f"code_cells={code_cell_count} blob='{ipynb_blob}' elapsed={int(round((time.perf_counter() - t_nb) * 1000))}ms"
+    )
     return {
         "status": "completed",
         "session_id": session_id,
@@ -1550,19 +1881,14 @@ def notebook_json_to_markdown(notebook_json: Dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
-def execute_studio_notebook_cell(
+def _resolve_and_persist_cell_output(
     session_id: str,
-    course_name: str,
     cell_index: int,
     code: str,
+    exec_res: Dict[str, Any],
     notebook_json: Optional[Dict[str, Any]] = None,
-    timeout_sec: int = 45,
-) -> Dict[str, Any]:
-    """Execute a single Python code cell in the persistent per-session kernel and persist outputs."""
-    from backend.colab_kernel_service import colab_kernel_manager, list_session_files
+) -> Optional[Dict[str, Any]]:
     from backend.assignment_service import build_ipynb_structure
-
-    exec_res = colab_kernel_manager.execute_cell(session_id, code or "", timeout_sec=timeout_sec)
 
     nb_obj = notebook_json
     if not isinstance(nb_obj, dict) or not isinstance(nb_obj.get("cells"), list):
@@ -1606,6 +1932,22 @@ def execute_studio_notebook_cell(
             )
         except Exception as e:
             logger.warning(f"[Colab Cell Persist Notice]: {e}")
+    return nb_obj
+
+
+def execute_studio_notebook_cell(
+    session_id: str,
+    course_name: str,
+    cell_index: int,
+    code: str,
+    notebook_json: Optional[Dict[str, Any]] = None,
+    timeout_sec: int = 45,
+) -> Dict[str, Any]:
+    """Execute a single Python code cell in the persistent per-session kernel and persist outputs."""
+    from backend.colab_kernel_service import colab_kernel_manager, list_session_files
+
+    exec_res = colab_kernel_manager.execute_cell(session_id, code or "", timeout_sec=timeout_sec)
+    nb_obj = _resolve_and_persist_cell_output(session_id, cell_index, code, exec_res, notebook_json)
 
     return {
         "status": exec_res.get("status", "ok"),
@@ -1616,6 +1958,103 @@ def execute_studio_notebook_cell(
         "notebook_json": nb_obj,
         "files": list_session_files(session_id, course_name),
         "kernel": colab_kernel_manager.get_status(session_id),
+    }
+
+
+def stream_studio_notebook_cell(
+    session_id: str,
+    course_name: str,
+    cell_index: int,
+    code: str,
+    notebook_json: Optional[Dict[str, Any]] = None,
+    timeout_sec: int = 45,
+):
+    """Yield SSE JSON payloads while executing a code cell in the persistent session kernel."""
+    from backend.colab_kernel_service import colab_kernel_manager, list_session_files
+
+    for event in colab_kernel_manager.execute_cell_stream(session_id, code or "", timeout_sec=timeout_sec):
+        if event.get("type") == "stream":
+            yield f"data: {json.dumps(event)}\n\n"
+        else:
+            nb_obj = _resolve_and_persist_cell_output(session_id, cell_index, code, event, notebook_json)
+            done_payload = {
+                "type": "done",
+                "status": event.get("status", "ok"),
+                "cell_index": cell_index,
+                "execution_count": event.get("execution_count"),
+                "elapsed_ms": event.get("elapsed_ms", 1),
+                "outputs": event.get("outputs", []),
+                "notebook_json": nb_obj,
+                "files": list_session_files(session_id, course_name),
+                "kernel": colab_kernel_manager.get_status(session_id),
+            }
+            yield f"data: {json.dumps(done_payload)}\n\n"
+
+
+def import_studio_notebook_ipynb(
+    session_id: str,
+    course_name: str,
+    filename: str,
+    content_bytes: bytes,
+) -> Dict[str, Any]:
+    """Parse an uploaded .ipynb file and load its cells, outputs, and title into the session."""
+    from backend.assignment_service import build_ipynb_structure
+
+    try:
+        parsed = json.loads(content_bytes.decode("utf-8-sig"))
+    except Exception as exc:
+        raise ValueError(f"Invalid .ipynb JSON file: {exc}") from exc
+
+    raw_cells = parsed.get("cells") if isinstance(parsed, dict) else None
+    if not isinstance(raw_cells, list):
+        raise ValueError("Uploaded .ipynb file must contain a 'cells' array.")
+
+    norm_cells: List[Dict[str, Any]] = []
+    for c in raw_cells:
+        if not isinstance(c, dict):
+            continue
+        ctype = "code" if c.get("cell_type") == "code" else "markdown"
+        src = _source_to_str(c.get("source"))
+        if ctype == "code":
+            norm_cells.append({
+                "cell_type": "code",
+                "execution_count": c.get("execution_count"),
+                "metadata": c.get("metadata") if isinstance(c.get("metadata"), dict) else {},
+                "outputs": c.get("outputs") if isinstance(c.get("outputs"), list) else [],
+                "source": _str_to_source_lines(src),
+            })
+        else:
+            norm_cells.append({
+                "cell_type": "markdown",
+                "metadata": c.get("metadata") if isinstance(c.get("metadata"), dict) else {},
+                "source": _str_to_source_lines(src),
+            })
+
+    if not norm_cells:
+        norm_cells = [{"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": [""]}]
+
+    nb_obj = build_ipynb_structure(norm_cells)
+    synced_md = notebook_json_to_markdown(nb_obj)
+    clean_title = os.path.basename((filename or "").strip()) or "Imported_Notebook.ipynb"
+    if not clean_title.lower().endswith(".ipynb"):
+        clean_title = f"{clean_title}.ipynb"
+
+    updated = db_manager.update_studio_session(
+        assignment_id=session_id,
+        notebook_json=nb_obj,
+        draft_markdown=synced_md,
+        title=clean_title,
+    )
+    logger.info(
+        f"[Colab Import IPYNB] Imported '{clean_title}' ({len(norm_cells)} cells) into session_id={session_id}"
+    )
+    return {
+        "status": "success",
+        "session_id": session_id,
+        "title": clean_title,
+        "notebook_json": nb_obj,
+        "draft_markdown": synced_md,
+        "record": updated,
     }
 
 
@@ -1687,6 +2126,35 @@ def execute_studio_notebook_all(
     }
 
 
+def _resolve_session_pinned_model(
+    session_id: str,
+    explicit_model: Optional[str] = None,
+) -> Tuple[str, bool]:
+    """Return (target_model, should_persist_pin) so all turns and cell assists in a notebook stay on one model."""
+    clean_explicit = (explicit_model or "").strip()
+    if clean_explicit:
+        return clean_explicit, True
+    try:
+        rec = db_manager.get_assignment_by_id(session_id)
+        if isinstance(rec, dict):
+            existing = str(rec.get("selected_model") or "").strip()
+            if existing:
+                return existing, False
+    except Exception:
+        pass
+    default_model = os.getenv("NOTEBOOK_CHAT_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+    return default_model, True
+
+
+def _persist_session_pinned_model(session_id: str, model_name: Optional[str]) -> None:
+    if not session_id or not model_name:
+        return
+    try:
+        db_manager.update_studio_session(assignment_id=session_id, selected_model=model_name)
+    except Exception:
+        pass
+
+
 def colab_cell_assist(
     session_id: str,
     course_name: str,
@@ -1697,10 +2165,11 @@ def colab_cell_assist(
     model_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Cell-aware Co-Pilot: fix tracebacks, explain code, add visualizations, or optimize a single cell."""
+    t_start = time.perf_counter()
     from backend.colab_kernel_service import get_dataset_schema_context
 
     clean_action = (action or "fix").strip().lower()
-    if clean_action not in ("fix", "explain", "visualize", "optimize"):
+    if clean_action not in ("fix", "explain", "visualize", "optimize", "generate"):
         clean_action = "fix"
 
     ds_ctx = get_dataset_schema_context(session_id)
@@ -1716,6 +2185,7 @@ def colab_cell_assist(
         "explain": "Explain clearly what this code cell does and how it connects to the underlying course concepts. Keep updated_source identical to the original code.",
         "visualize": "Enhance this Python cell to add clean, informative Matplotlib/Seaborn visualizations with labeled axes and titles.",
         "optimize": "Refactor and optimize this Python cell for clarity, vectorization, and clean idiomatic data-science style.",
+        "generate": "Write a complete, clean, executable Python code cell that fulfills the user's request, using any uploaded workspace dataset files and surrounding notebook variables where relevant.",
     }[clean_action]
 
     system_prompt = (
@@ -1733,14 +2203,26 @@ def colab_cell_assist(
         + "Return valid JSON with 'explanation' and 'updated_source'."
     )
 
+    from backend.llm_audit import new_request_id
+    req_id = new_request_id()
+    pinned_model, should_pin = _resolve_session_pinned_model(session_id, model_name)
+    used_models: List[str] = []
     raw = _call_studio_llm(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         task_type=TaskType.ASSIGNMENT,
         json_mode=True,
         max_tokens=2048,
-        preferred_model=model_name,
+        preferred_model=pinned_model,
+        model_out=used_models,
+        timeout=20,
+        groq_timeout=18,
+        request_id=req_id,
+        course_name=course_name,
     )
+    actual_model = used_models[-1] if used_models else pinned_model
+    if should_pin and pinned_model and actual_model == pinned_model:
+        _persist_session_pinned_model(session_id, actual_model)
 
     updated_source = cell_source
     explanation = f"Completed '{clean_action}' assist for this cell."
@@ -1759,11 +2241,347 @@ def colab_cell_assist(
     except Exception:
         explanation = raw.strip()[:600] if raw else explanation
 
+    response_time_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
     return {
         "status": "success",
         "action": clean_action,
         "explanation": explanation,
         "updated_source": updated_source,
+        "model_used": actual_model,
+        "pinned_model": pinned_model,
+        "fallback_used": bool(pinned_model and actual_model and actual_model != pinned_model),
+        "response_time_ms": response_time_ms,
+        "request_id": req_id,
+    }
+
+
+def _summarize_cell_outputs(outputs: Any, max_chars: int = 500) -> str:
+    """Compactly summarize Jupyter cell outputs (stdout, stderr, tracebacks, display data) for LLM context."""
+    if not isinstance(outputs, list) or not outputs:
+        return ""
+    parts: List[str] = []
+    for out in outputs[:6]:
+        if not isinstance(out, dict):
+            continue
+        otype = out.get("output_type")
+        if otype == "stream":
+            txt = out.get("text", "")
+            if isinstance(txt, list):
+                txt = "".join(str(x) for x in txt)
+            stream_name = out.get("name") or "stdout"
+            if str(txt).strip():
+                parts.append(f"[{stream_name}] {str(txt).strip()[:280]}")
+        elif otype == "error":
+            ename = out.get("ename") or "Error"
+            evalue = out.get("evalue") or ""
+            tb = out.get("traceback") or []
+            tb_tail = "\n".join(str(x) for x in tb[-3:]) if isinstance(tb, list) else str(tb)
+            parts.append(f"[ERROR {ename}: {evalue}] {tb_tail[:300]}")
+        elif otype in ("execute_result", "display_data"):
+            data = out.get("data") or {}
+            if isinstance(data, dict):
+                if data.get("text/plain"):
+                    tp = data["text/plain"]
+                    if isinstance(tp, list):
+                        tp = "".join(str(x) for x in tp)
+                    parts.append(f"[result] {str(tp).strip()[:220]}")
+                if data.get("image/png"):
+                    parts.append("[image/png chart rendered]")
+    joined = "\n".join(parts).strip()
+    return joined[:max_chars]
+
+
+_NOTEBOOK_COURSE_CTX_CACHE: Dict[str, tuple] = {}
+_NOTEBOOK_COURSE_CTX_INFLIGHT: set = set()
+_NOTEBOOK_COURSE_CTX_LOCK = threading.Lock()
+_NOTEBOOK_COURSE_CTX_TTL_SECONDS = 1800
+
+
+def _notebook_course_cache_key(course_name: str) -> str:
+    return to_course_slug(course_name or "") or (course_name or "").strip().lower()
+
+
+def _store_notebook_course_context(cache_key: str, context_text: str) -> None:
+    trimmed = (context_text or "")[:2200]
+    expires_at = time.monotonic() + _NOTEBOOK_COURSE_CTX_TTL_SECONDS
+    with _NOTEBOOK_COURSE_CTX_LOCK:
+        _NOTEBOOK_COURSE_CTX_CACHE[cache_key] = (expires_at, trimmed)
+    try:
+        from backend.redis_service import redis_cache
+        if redis_cache and getattr(redis_cache, "client", None) and trimmed:
+            redis_cache.client.set(
+                f"ls:nb_course_ctx:{cache_key}",
+                trimmed,
+                ex=_NOTEBOOK_COURSE_CTX_TTL_SECONDS,
+            )
+    except Exception:
+        pass
+
+
+def warm_notebook_course_context(course_name: str, query: str = "") -> Optional[threading.Thread]:
+    """Warm the per-course notebook context cache in a background daemon thread (deduplicated)."""
+    cache_key = _notebook_course_cache_key(course_name)
+    if not cache_key:
+        return None
+    now = time.monotonic()
+    with _NOTEBOOK_COURSE_CTX_LOCK:
+        cached = _NOTEBOOK_COURSE_CTX_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return None
+        if cache_key in _NOTEBOOK_COURSE_CTX_INFLIGHT:
+            return None
+        _NOTEBOOK_COURSE_CTX_INFLIGHT.add(cache_key)
+
+    def _worker():
+        try:
+            knowledge = gather_course_knowledge(course_name, (query or course_name).strip())
+            ctx = str(knowledge.get("context_text") or "") if isinstance(knowledge, dict) else ""
+            _store_notebook_course_context(cache_key, ctx)
+        except Exception as e:
+            logger.debug(f"[Notebook Chat] Background course context warm failed for '{course_name}': {e}")
+        finally:
+            with _NOTEBOOK_COURSE_CTX_LOCK:
+                _NOTEBOOK_COURSE_CTX_INFLIGHT.discard(cache_key)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    return t
+
+
+def _get_cached_notebook_course_context(course_name: str, query: str = "") -> str:
+    """
+    Return cached course context for notebook chat without blocking on slow RAG queries.
+    Tier 1: in-memory TTL cache (30m). Tier 2: Redis cache (30m).
+    On cold miss, warms in the background and waits at most 0.5s.
+    """
+    cache_key = _notebook_course_cache_key(course_name)
+    if not cache_key:
+        return ""
+    now = time.monotonic()
+    with _NOTEBOOK_COURSE_CTX_LOCK:
+        cached = _NOTEBOOK_COURSE_CTX_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return cached[1]
+
+    # Tier 2: Redis cache
+    try:
+        from backend.redis_service import redis_cache
+        if redis_cache and getattr(redis_cache, "client", None):
+            val = redis_cache.client.get(f"ls:nb_course_ctx:{cache_key}")
+            if val:
+                ctx = val.decode("utf-8") if isinstance(val, bytes) else str(val)
+                with _NOTEBOOK_COURSE_CTX_LOCK:
+                    _NOTEBOOK_COURSE_CTX_CACHE[cache_key] = (
+                        time.monotonic() + _NOTEBOOK_COURSE_CTX_TTL_SECONDS,
+                        ctx[:2200],
+                    )
+                return ctx[:2200]
+    except Exception:
+        pass
+
+    # Cold miss: warm in background; wait briefly (0.5s) in case it resolves fast
+    worker = warm_notebook_course_context(course_name, query)
+    if worker is not None:
+        worker.join(timeout=0.5)
+    with _NOTEBOOK_COURSE_CTX_LOCK:
+        cached = _NOTEBOOK_COURSE_CTX_CACHE.get(cache_key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+    return ""
+
+
+def colab_notebook_chat(
+    session_id: str,
+    course_name: str,
+    message: str,
+    chat_history: Optional[List[Dict[str, Any]]] = None,
+    cells: Optional[List[Dict[str, Any]]] = None,
+    model_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Google Colab-style multi-turn Notebook AI Co-Pilot.
+    Maintains full conversation memory, inspects all notebook cells + execution outputs/errors,
+    workspace dataset schemas, and course lecture context, and returns either a conversational
+    answer or structured notebook actions (insert_code, insert_markdown, replace_cell).
+    """
+    t_start = time.perf_counter()
+    from backend.colab_kernel_service import get_dataset_schema_context
+
+    clean_msg = (message or "").strip()
+    if not clean_msg:
+        raise ValueError("Chat message cannot be empty.")
+
+    ds_ctx = get_dataset_schema_context(session_id)
+
+    # Cached course lecture context (0ms in-memory / Redis hit; background-warmed on cold miss)
+    course_ctx = _get_cached_notebook_course_context(course_name, clean_msg)
+
+    # Full notebook cells with 0-based index, source, and execution outputs/errors
+    cell_blocks: List[str] = []
+    safe_cells = cells if isinstance(cells, list) else []
+    for idx, c in enumerate(safe_cells[:40]):
+        if not isinstance(c, dict):
+            continue
+        ctype = (c.get("cell_type") or "code").lower()
+        src = _source_to_str(c.get("source"))[:900]
+        out_summary = _summarize_cell_outputs(c.get("outputs")) if ctype == "code" else ""
+        block = f"--- Cell {idx} ({ctype}) ---\n{src}"
+        if out_summary:
+            block += f"\n[Execution Output]\n{out_summary}"
+        cell_blocks.append(block)
+    notebook_str = "\n\n".join(cell_blocks) if cell_blocks else "Notebook is currently empty."
+
+    # Prior conversation turns (last 12 messages)
+    history_lines: List[str] = []
+    for m in (chat_history or [])[-12:]:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "user").upper()
+        content = str(m.get("content") or "").strip()[:800]
+        if m.get("code"):
+            content += f"\n[Suggested Code]\n{str(m['code'])[:400]}"
+        elif isinstance(m.get("actions"), list) and m["actions"]:
+            act_desc = ", ".join(
+                f"{a.get('type')}({a.get('title') or a.get('cell_index', '')})"
+                for a in m["actions"][:4]
+                if isinstance(a, dict)
+            )
+            if act_desc:
+                content += f"\n[Proposed Actions: {act_desc}]"
+        if content:
+            history_lines.append(f"{role}: {content}")
+    history_str = "\n".join(history_lines) if history_lines else "No prior messages."
+
+    system_prompt = (
+        f"You are the LectureScribe Colab AI Assistant for the course '{course_name}', working inside an interactive Jupyter notebook.\n"
+        "Behave like Google Colab's Gemini notebook chat:\n"
+        "1. Answer conceptual questions, explain existing cells/outputs/errors, and debug tracebacks conversationally using the full notebook context and conversation history.\n"
+        "2. When the user ONLY asks a question or explanation, return an empty 'actions' list and give a clear Markdown answer in 'reply'.\n"
+        "3. When the user asks to write code, add analysis/plots, add notes, or fix/modify an existing cell, include one or more structured items in 'actions':\n"
+        "   - type='insert_code': append a new runnable Python code cell (plain Python, no ``` fences).\n"
+        "   - type='insert_markdown': append a new Markdown explanation/heading cell.\n"
+        "   - type='replace_cell': replace the source of an existing cell; MUST include integer 'cell_index' (0-based, matching 'Cell N' above).\n"
+        "4. Multi-step lab & ML presentation standards:\n"
+        "   - For multi-step assignments, alternate clean `insert_markdown` section headers with `insert_code` cells (one logical step per pair).\n"
+        "   - Plot generated/loaded data early (Step 1/2) and use `display(pd.DataFrame(...))` for clean model comparison tables alongside labeled Matplotlib charts.\n"
+        "   - Apply sound ML hygiene: use `train_test_split` (report both train and test metrics), put `StandardScaler()` BEFORE and AFTER `PolynomialFeatures` on high-degree polynomials (to center x before raising to high powers and prevent ill-conditioning), prefer `LassoLarsCV` (exact path solver, zero ConvergenceWarnings) or `LassoCV(max_iter=100000, tol=1e-3)` alongside `RidgeCV`, and report coefficient norms/sparsity for L1/L2 comparisons.\n"
+        "   - Use exact column names and filenames from the uploaded workspace datasets when writing code.\n\n"
+        "Respond strictly as valid JSON with keys:\n"
+        '- "reply": Markdown string explaining your answer or the proposed cell changes.\n'
+        '- "actions": array of objects (empty [] if no cell edits are needed), each with keys:\n'
+        '    {"type": "insert_code" | "insert_markdown" | "replace_cell", "cell_index": int or null, "title": "short action label", "content": "cell source"}'
+    )
+
+    user_prompt = (
+        f"WORKSPACE DATASETS:\n{ds_ctx}\n\n"
+        + (f"COURSE LECTURE CONTEXT:\n{course_ctx}\n\n" if course_ctx else "")
+        + f"CURRENT NOTEBOOK CELLS (0-based index):\n{notebook_str}\n\n"
+        + f"CONVERSATION HISTORY:\n{history_str}\n\n"
+        + f"USER MESSAGE:\n{clean_msg}\n\n"
+        + "Return valid JSON with 'reply' and 'actions'."
+    )
+
+    # Session-sticky model pinning: keep all turns in a notebook on one consistent model (with failover)
+    from backend.llm_audit import new_request_id
+    req_id = new_request_id()
+    pinned_model, should_pin = _resolve_session_pinned_model(session_id, model_name)
+    used_models: List[str] = []
+
+    raw = _call_studio_llm(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        task_type=TaskType.ASSIGNMENT,
+        json_mode=True,
+        max_tokens=16384,
+        preferred_model=pinned_model,
+        model_out=used_models,
+        timeout=25,
+        groq_timeout=20,
+        request_id=req_id,
+        course_name=course_name,
+    )
+    actual_model = used_models[-1] if used_models else pinned_model
+    # Only persist the pinned model when it matched the intended fast default (don't permanently trap
+    # a notebook on a slow failover model after a transient upstream timeout/429).
+    if should_pin and pinned_model and actual_model == pinned_model:
+        _persist_session_pinned_model(session_id, actual_model)
+
+    reply = ""
+    actions: List[Dict[str, Any]] = []
+    parsed: Any = None
+    cleaned = re.sub(r"^```(?:json)?\s*", "", (raw or "").strip(), flags=re.MULTILINE)
+    cleaned = re.sub(r"\s*```$", "", cleaned, flags=re.MULTILINE)
+    try:
+        from backend.latex_utils import safe_json_loads_with_latex, repair_latex_in_structure
+
+        parsed = repair_latex_in_structure(safe_json_loads_with_latex(cleaned))
+    except Exception:
+        # Best-effort recovery if an upstream model returned truncated JSON:
+        # extract the "reply" string and any complete action objects without leaking raw JSON syntax.
+        reply_match = re.search(r'"reply"\s*:\s*"((?:[^"\\]|\\.)*)"', cleaned, flags=re.DOTALL)
+        if reply_match:
+            try:
+                reply = json.loads(f'"{reply_match.group(1)}"').strip()
+            except Exception:
+                reply = reply_match.group(1).replace("\\n", "\n").strip()
+        if not reply:
+            if cleaned.lstrip().startswith("{"):
+                reply = "The model response was truncated before finishing. Please retry or ask for one step at a time."
+            else:
+                reply = cleaned[:2500] or "I reviewed your notebook. Let me know what you'd like to build or debug next."
+
+    if isinstance(parsed, dict):
+        reply = str(parsed.get("reply") or parsed.get("explanation") or "").strip()
+        raw_actions = parsed.get("actions")
+        if isinstance(raw_actions, list):
+            for act in raw_actions[:12]:
+                if not isinstance(act, dict):
+                    continue
+                atype = str(act.get("type") or "").strip().lower()
+                if atype not in ("insert_code", "insert_markdown", "replace_cell"):
+                    continue
+                content = str(act.get("content") or act.get("code") or "").strip()
+                if atype in ("insert_code", "replace_cell"):
+                    content = re.sub(r"^```(?:python|py)?\s*\n?", "", content)
+                    content = re.sub(r"\n?```$", "", content).strip()
+                if not content:
+                    continue
+                c_idx = act.get("cell_index")
+                if atype == "replace_cell":
+                    try:
+                        c_idx = int(c_idx)
+                    except (TypeError, ValueError):
+                        atype = "insert_code"
+                        c_idx = None
+                    else:
+                        if c_idx < 0 or c_idx >= len(safe_cells):
+                            atype = "insert_code"
+                            c_idx = None
+                else:
+                    c_idx = None
+                actions.append({
+                    "type": atype,
+                    "cell_index": c_idx,
+                    "title": str(act.get("title") or (
+                        f"Replace Cell #{c_idx + 1}" if atype == "replace_cell" and c_idx is not None
+                        else ("Add Markdown Cell" if atype == "insert_markdown" else "Insert Python Cell")
+                    ))[:100],
+                    "content": content,
+                })
+
+    if not reply:
+        reply = "Here are the suggested notebook updates:" if actions else "I reviewed your notebook — how would you like to proceed?"
+
+    response_time_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
+    return {
+        "status": "success",
+        "reply": reply,
+        "actions": actions,
+        "model_used": actual_model,
+        "pinned_model": pinned_model,
+        "fallback_used": bool(pinned_model and actual_model and actual_model != pinned_model),
+        "response_time_ms": response_time_ms,
+        "request_id": req_id,
     }
 
 
@@ -1811,3 +2629,61 @@ def submit_studio_notebook_to_lms(
         "download_ipynb_url": compiled["download_ipynb_url"],
         "submission": sub_record,
     }
+
+
+def verify_studio_session_draft(
+    session_id: str,
+    course_name: str,
+    draft_markdown: Optional[str] = None,
+    model_name: Optional[str] = None,
+    include_llm_critic: bool = True,
+) -> Dict[str, Any]:
+    """
+    Validate content authenticity and correctness for an Assignment Studio draft:
+    - Inline citation <-> ## References reconciliation
+    - External Crossref / OpenAlex verification of every listed reference
+    - Structural & placeholder hygiene checks
+    - Claim-level faithfulness audit against retrieved course knowledge and verified abstracts
+    """
+    from backend.studio_verification_service import verify_draft_content
+
+    t_ver = time.perf_counter()
+    clean_course = db_manager.resolve_course_canonical_name((course_name or "").strip())
+    record = db_manager.get_assignment_by_id(session_id) or {}
+    doc_title = (record.get("title") or "Assignment Studio Draft").strip()
+    problem_statement = (record.get("problem_statement") or "").strip()
+    md_text = (draft_markdown if draft_markdown is not None else record.get("draft_markdown") or "").strip()
+    active_model = (model_name or "").strip() or record.get("selected_model") or None
+    logger.info(
+        f"[Studio Verify] Auditing session_id={session_id} course='{clean_course}' "
+        f"chars={len(md_text)} include_llm_critic={include_llm_critic} model={active_model or 'auto'}"
+    )
+
+    course_context = ""
+    try:
+        knowledge = gather_course_knowledge(
+            clean_course,
+            f"{doc_title} {problem_statement[:180]}",
+            user_email=record.get("user_email"),
+        )
+        course_context = knowledge.get("formatted_context") or ""
+    except Exception as ctx_err:
+        logger.warning(f"[Studio Verification Context Notice]: {ctx_err}")
+
+    report = verify_draft_content(
+        course_name=clean_course,
+        title=doc_title,
+        draft_markdown=md_text,
+        course_context=course_context,
+        model_name=active_model,
+        include_llm_critic=include_llm_critic,
+    )
+    report["session_id"] = session_id
+    summary = report.get("summary") or {}
+    logger.info(
+        f"[Studio Verify] Completed session_id={session_id} status={report.get('overall_status')} "
+        f"score={report.get('authenticity_score')} refs={summary.get('verified_references_count')}/{summary.get('references_count')} "
+        f"orphans={summary.get('orphan_citations_count')} flagged_claims={summary.get('flagged_claims_count')} "
+        f"elapsed={int(round((time.perf_counter() - t_ver) * 1000))}ms"
+    )
+    return report

@@ -26,7 +26,6 @@ import {
   Download,
   Edit3,
   Undo2,
-  Send,
   Terminal,
   Eraser
 } from 'lucide-react';
@@ -34,6 +33,11 @@ import ReactMarkdown from 'react-markdown';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
+import DOMPurify from 'dompurify';
+import PythonCodeCellEditor from './PythonCodeCellEditor';
+import ResponseTimeBadge from '../common/ResponseTimeBadge';
+import ResponseIdBadge from '../common/ResponseIdBadge';
+import { sanitizeMarkdownMath } from '../common/MarkdownWithTimestamps';
 import { API_BASE } from '../../utils/constants';
 import {
   parseDraftToNotebookCells,
@@ -106,6 +110,8 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   userEmail = '',
   userName = '',
   compact = false,
+  colabDark = false,
+  hideToolbar = false,
   palette = {
     cardBg: '#ffffff',
     cardBorder: '#e2e8f0',
@@ -135,9 +141,6 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   const [uploadingFile, setUploadingFile] = useState(false);
   const fileInputRef = useRef(null);
 
-  // LMS Submission state
-  const [submittingLms, setSubmittingLms] = useState(false);
-  const [lmsSubmittedMsg, setLmsSubmittedMsg] = useState(null);
   const [colabError, setColabError] = useState(null);
 
   const lastSyncedMdRef = useRef(draftMarkdown);
@@ -154,6 +157,52 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     courseSlug && sessionId
       ? `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook`
       : null;
+
+  const baseStudioUrlRef = useRef(baseStudioUrl);
+  baseStudioUrlRef.current = baseStudioUrl;
+  const autoSaveTimerRef = useRef(null);
+  const pendingSavePayloadRef = useRef(null);
+
+  const flushPendingSave = (keepalive = false) => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    const payload = pendingSavePayloadRef.current;
+    const url = baseStudioUrlRef.current;
+    if (!payload || !url) return;
+    pendingSavePayloadRef.current = null;
+    try {
+      fetch(`${url}/state`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        ...(keepalive ? { keepalive: true } : {})
+      }).catch(() => {});
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const scheduleAutoSave = (nbObj, syncedMd) => {
+    if (!baseStudioUrlRef.current) return;
+    pendingSavePayloadRef.current = { notebook_json: nbObj, draft_markdown: syncedMd };
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = setTimeout(() => {
+      flushPendingSave(false);
+    }, 800);
+  };
+
+  useEffect(() => {
+    const handleBeforeUnload = () => flushPendingSave(true);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      flushPendingSave(true);
+    };
+  }, []);
 
   // Fetch workspace files when Files drawer opens or session changes
   const refreshFiles = async () => {
@@ -173,7 +222,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     if (filesOpen) refreshFiles();
   }, [filesOpen, baseStudioUrl]);
 
-  const commitCells = (nextCells, persistToBackend = false) => {
+  const commitCells = (nextCells, persistToBackend = false, debouncePersist = false) => {
     setCells(nextCells);
     const nbObj = buildNbPayload(nextCells);
     const syncedMd = notebookCellsToMarkdown(nextCells);
@@ -182,23 +231,32 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
       onNotebookChange(nbObj, syncedMd);
     }
     if (persistToBackend && baseStudioUrl) {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      pendingSavePayloadRef.current = null;
       fetch(`${baseStudioUrl}/state`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ notebook_json: nbObj, draft_markdown: syncedMd })
       }).catch(() => {});
+    } else if (debouncePersist && baseStudioUrl) {
+      scheduleAutoSave(nbObj, syncedMd);
     }
   };
 
   const handleCellSourceChange = (idx, newSource) => {
     const next = cells.map((c, i) => (i === idx ? { ...c, source: newSource } : c));
-    commitCells(next, false);
+    commitCells(next, false, true);
   };
 
-  const handleAddCell = (cellType, afterIdx = cells.length - 1) => {
+  const handleAddCell = (cellType, afterIdx = cells.length - 1, initialSource = null) => {
     const newCell = {
       cell_type: cellType,
-      source: cellType === 'code' ? '# New Python cell\n' : '### New Note\n',
+      source: initialSource !== null
+        ? initialSource
+        : (cellType === 'code' ? '# New Python cell\n' : '### New Note\n'),
       execution_count: null,
       outputs: [],
       metadata: {}
@@ -206,7 +264,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     const next = [...cells];
     next.splice(afterIdx + 1, 0, newCell);
     commitCells(next, true);
-    if (cellType === 'markdown') {
+    if (cellType === 'markdown' && initialSource === null) {
       setEditingMdIdx(afterIdx + 1);
     }
   };
@@ -232,26 +290,16 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     commitCells(next, true);
   };
 
-  const handleRunCell = async (idx) => {
-    const cell = cells[idx];
+  const handleRunCell = async (idx, overrideCells = null) => {
+    const activeCells = Array.isArray(overrideCells) ? overrideCells : cells;
+    const cell = activeCells[idx];
     if (!cell || cell.cell_type !== 'code' || !baseStudioUrl) return;
     setRunningCellIdx(idx);
     setKernelState('running');
     setColabError(null);
-    try {
-      const nbObj = buildNbPayload(cells);
-      const res = await fetch(`${baseStudioUrl}/execute-cell`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          cell_index: idx,
-          code: cell.source,
-          notebook_json: nbObj
-        })
-      });
-      if (!res.ok) throw new Error(`Cell execution failed (${res.status})`);
-      const data = await res.json();
-      const next = cells.map((c, i) =>
+
+    const applyFinalResult = (data) => {
+      const next = activeCells.map((c, i) =>
         i === idx
           ? {
               ...c,
@@ -264,6 +312,91 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
       if (Array.isArray(data.files)) setWorkspaceFiles(data.files);
       setKernelState(data.kernel?.state || 'idle');
       commitCells(next, false);
+    };
+
+    try {
+      const nbObj = buildNbPayload(activeCells);
+      const bodyPayload = JSON.stringify({
+        cell_index: idx,
+        code: cell.source,
+        notebook_json: nbObj
+      });
+
+      let res = await fetch(`${baseStudioUrl}/execute-cell-stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: bodyPayload
+      });
+
+      if (res.status === 404) {
+        res = await fetch(`${baseStudioUrl}/execute-cell`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: bodyPayload
+        });
+      }
+
+      if (!res.ok) throw new Error(`Cell execution failed (${res.status})`);
+
+      const contentType = res.headers?.get?.('content-type') || '';
+      if (contentType.includes('text/event-stream') && res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let liveStdout = '';
+        let liveStderr = '';
+        let doneData = null;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+          for (const frame of frames) {
+            const dataLine = frame
+              .split('\n')
+              .find((l) => l.startsWith('data:'));
+            if (!dataLine) continue;
+            try {
+              const evt = JSON.parse(dataLine.slice(5).trim());
+              if (evt.type === 'stream') {
+                if (evt.name === 'stderr') {
+                  liveStderr += evt.text || '';
+                } else {
+                  liveStdout += evt.text || '';
+                }
+                const liveOutputs = [];
+                if (liveStdout) {
+                  liveOutputs.push({ output_type: 'stream', name: 'stdout', text: [liveStdout] });
+                }
+                if (liveStderr) {
+                  liveOutputs.push({ output_type: 'stream', name: 'stderr', text: [liveStderr] });
+                }
+                setCells((prev) =>
+                  prev.map((c, i) =>
+                    i === idx
+                      ? { ...c, execution_count: evt.execution_count ?? c.execution_count, outputs: liveOutputs }
+                      : c
+                  )
+                );
+              } else if (evt.type === 'done') {
+                doneData = evt;
+              }
+            } catch {
+              // Ignore malformed partial frame
+            }
+          }
+        }
+
+        if (doneData) {
+          applyFinalResult(doneData);
+          return;
+        }
+      }
+
+      const data = await res.json();
+      applyFinalResult(data);
     } catch (err) {
       setColabError(err.message || 'Execution failed');
       setKernelState('idle');
@@ -329,6 +462,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     if (!cell || !baseStudioUrl) return;
     setAssistingIdx(idx);
     setColabError(null);
+    const t0 = performance.now();
     try {
       const surrounding = cells.slice(Math.max(0, idx - 2), Math.min(cells.length, idx + 3));
       const res = await fetch(`${baseStudioUrl}/cell-assist`, {
@@ -344,12 +478,16 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
       });
       if (!res.ok) throw new Error(`Co-Pilot assist failed (${res.status})`);
       const data = await res.json();
+      const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
       setCellSuggestions((prev) => ({
         ...prev,
         [idx]: {
           action,
           explanation: data.explanation || '',
-          updated_source: data.updated_source || cell.source
+          updated_source: data.updated_source || cell.source,
+          response_time_ms: elapsedMs,
+          request_id: data.request_id || undefined,
+          model_used: data.model_used || undefined
         }
       }));
     } catch (err) {
@@ -417,42 +555,73 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     }
   };
 
-  const handleSubmitToLms = async () => {
-    if (!baseStudioUrl || !userEmail) return;
-    setSubmittingLms(true);
-    setColabError(null);
-    setLmsSubmittedMsg(null);
-    try {
-      const res = await fetch(`${baseStudioUrl}/submit-lms`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          student_email: userEmail,
-          student_name: userName || '',
-          title,
-          draft_markdown: notebookCellsToMarkdown(cells),
-          notebook_json: buildNbPayload(cells)
-        })
-      });
-      if (!res.ok) throw new Error(`LMS submission failed (${res.status})`);
-      const data = await res.json();
-      setLmsSubmittedMsg(`Submitted ${data.ipynb_filename || 'notebook.ipynb'} to Course LMS!`);
-      if (onSubmittedToLms) onSubmittedToLms(data);
-    } catch (err) {
-      setColabError(err.message || 'Failed to submit to LMS');
-    } finally {
-      setSubmittingLms(false);
-    }
-  };
-
   useImperativeHandle(ref, () => ({
     runAll: () => handleRunAll(),
-    addCell: (type) => handleAddCell(type),
+    addCell: (type, initialSource = null) => handleAddCell(type, cells.length - 1, initialSource),
+    addAndRunCell: (type, initialSource = '') => {
+      const newCell = {
+        cell_type: type || 'code',
+        source: initialSource ?? '',
+        execution_count: null,
+        outputs: [],
+        metadata: {}
+      };
+      const next = [...cells, newCell];
+      commitCells(next, true);
+      if ((type || 'code') === 'code') {
+        void handleRunCell(next.length - 1, next);
+      }
+    },
+    replaceCell: (idx, newSource) => {
+      if (idx < 0 || idx >= cells.length) return;
+      const next = cells.map((c, i) => (i === idx ? { ...c, source: newSource } : c));
+      commitCells(next, true);
+    },
+    replaceAndRunCell: (idx, newSource) => {
+      if (idx < 0 || idx >= cells.length) return;
+      const next = cells.map((c, i) => (i === idx ? { ...c, source: newSource } : c));
+      commitCells(next, true);
+      if (next[idx]?.cell_type === 'code') {
+        void handleRunCell(idx, next);
+      }
+    },
+    applyActionsBatch: async (actionsList = [], runCodeCells = false) => {
+      if (!Array.isArray(actionsList) || actionsList.length === 0) return;
+      let next = [...cells];
+      const codeIndicesToRun = [];
+      for (const act of actionsList) {
+        if (!act || !act.content) continue;
+        if (act.type === 'replace_cell' && typeof act.cell_index === 'number' && act.cell_index >= 0 && act.cell_index < next.length) {
+          next = next.map((c, i) => (i === act.cell_index ? { ...c, source: act.content } : c));
+          if (next[act.cell_index]?.cell_type === 'code') {
+            codeIndicesToRun.push(act.cell_index);
+          }
+        } else {
+          const cType = act.type === 'insert_markdown' ? 'markdown' : 'code';
+          next.push({
+            cell_type: cType,
+            source: act.content,
+            execution_count: null,
+            outputs: [],
+            metadata: {}
+          });
+          if (cType === 'code') {
+            codeIndicesToRun.push(next.length - 1);
+          }
+        }
+      }
+      commitCells(next, true);
+      if (runCodeCells && codeIndicesToRun.length > 0) {
+        for (const cIdx of codeIndicesToRun) {
+          await handleRunCell(cIdx, next);
+        }
+      }
+    },
     clearOutputs: () => handleClearOutputs(),
     restartKernel: () => handleRestartKernel(),
     interruptKernel: () => handleInterruptKernel(),
     toggleFiles: () => setFilesOpen((v) => !v),
-    submitToLms: () => handleSubmitToLms(),
+    flushSave: () => flushPendingSave(false),
     getNotebookJson: () => buildNbPayload(cells),
     getMarkdown: () => notebookCellsToMarkdown(cells),
     getCells: () => cells
@@ -515,6 +684,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
             }
             if (data['text/html']) {
               const htmlStr = Array.isArray(data['text/html']) ? data['text/html'].join('') : String(data['text/html']);
+              const safeHtml = DOMPurify.sanitize(htmlStr);
               return (
                 <Box
                   key={oIdx}
@@ -529,7 +699,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                     '& th, & td': { border: '1px solid #cbd5e1', p: '4px 8px', textAlign: 'left' },
                     '& th': { bgcolor: '#f1f5f9', fontWeight: 700 }
                   }}
-                  dangerouslySetInnerHTML={{ __html: htmlStr }}
+                  dangerouslySetInnerHTML={{ __html: safeHtml }}
                 />
               );
             }
@@ -620,8 +790,9 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   let codeCellCounter = 0;
 
   return (
-    <Box data-testid="jupyter-notebook-preview" sx={{ maxWidth: compact ? '100%' : 920, mx: 'auto', display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+    <Box data-testid="jupyter-notebook-preview" sx={{ width: '100%', maxWidth: compact ? '100%' : 1240, mx: 'auto', display: 'flex', flexDirection: 'column', gap: 2 }}>
       {/* COLAB RUNTIME TOOLBAR */}
+      {!hideToolbar && (
       <Paper
         elevation={0}
         data-testid="colab-runtime-toolbar"
@@ -629,8 +800,8 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
           px: 1.5,
           py: 1,
           borderRadius: 2,
-          border: `1px solid ${palette.cardBorder}`,
-          bgcolor: palette.cardBg,
+          border: `1px solid ${colabDark ? '#3c4043' : palette.cardBorder}`,
+          bgcolor: colabDark ? '#282a2c' : palette.cardBg,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -710,30 +881,13 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
           >
             Files{workspaceFiles.length > 0 ? ` (${workspaceFiles.length})` : ''}
           </Button>
-          {userEmail && baseStudioUrl && (
-            <Button
-              size="small"
-              variant="outlined"
-              disabled={submittingLms}
-              startIcon={submittingLms ? <CircularProgress size={12} /> : <Send size={12} />}
-              onClick={handleSubmitToLms}
-              aria-label="Submit Notebook to LMS"
-              sx={{ textTransform: 'none', fontWeight: 700, fontSize: '0.73rem', py: 0.3, color: '#7c3aed', borderColor: '#8b5cf6' }}
-            >
-              {submittingLms ? 'Submitting...' : 'Submit to LMS'}
-            </Button>
-          )}
         </Box>
       </Paper>
+      )}
 
       {colabError && (
         <Alert severity="error" onClose={() => setColabError(null)} sx={{ py: 0.4, fontSize: '0.8rem' }}>
           {colabError}
-        </Alert>
-      )}
-      {lmsSubmittedMsg && (
-        <Alert severity="success" onClose={() => setLmsSubmittedMsg(null)} sx={{ py: 0.4, fontSize: '0.8rem' }}>
-          {lmsSubmittedMsg}
         </Alert>
       )}
 
@@ -834,210 +988,324 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
           codeCellCounter += 1;
           const displayNum = cell.execution_count ?? codeCellCounter;
           const isThisRunning = runningCellIdx === idx;
-          const lineCount = Math.max(2, (cell.source || '').split('\n').length);
+          const lineCount = Math.max(5, (cell.source || '').split('\n').length + 1);
           const suggestion = cellSuggestions[idx];
 
           return (
-            <Paper
+            <Box
               key={`code-${idx}`}
-              elevation={0}
               data-testid="notebook-code-cell"
               sx={{
-                borderRadius: 2,
-                border: '1px solid #cbd5e1',
-                overflow: 'hidden',
-                bgcolor: '#0f172a'
+                position: 'relative',
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: colabDark ? 1 : 0,
+                flexDirection: colabDark ? 'row' : 'column'
               }}
             >
-              {/* Code Cell Header */}
-              <Box
-                sx={{
-                  px: 1.5,
-                  py: 0.6,
-                  bgcolor: '#1e293b',
-                  borderBottom: '1px solid #334155',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: 0.5
-                }}
-              >
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                  <Tooltip title="Run cell (Shift+Enter)">
-                    <IconButton
-                      size="small"
-                      disabled={isThisRunning || runningAll || !baseStudioUrl}
-                      onClick={() => handleRunCell(idx)}
-                      aria-label={`Run code cell ${codeCellCounter}`}
-                      sx={{
-                        bgcolor: 'rgba(16,185,129,0.2)',
-                        color: '#34d399',
-                        p: 0.45,
-                        '&:hover': { bgcolor: 'rgba(16,185,129,0.35)' }
-                      }}
-                    >
-                      {isThisRunning ? <CircularProgress size={12} color="inherit" /> : <Play size={12} />}
-                    </IconButton>
-                  </Tooltip>
+              {colabDark && (
+                <Box sx={{ width: 32, pt: 1.4, textAlign: 'right', flexShrink: 0 }}>
                   <Typography
                     variant="caption"
                     sx={{
                       fontFamily: 'Consolas, Monaco, "Courier New", monospace',
-                      color: '#38bdf8',
-                      fontWeight: 700,
-                      fontSize: '0.74rem'
+                      color: '#9aa0a6',
+                      fontSize: '0.72rem'
                     }}
                   >
-                    In [{displayNum}]: &nbsp;Python
-                  </Typography>
-                  {cellElapsedMs[idx] && (
-                    <Typography variant="caption" sx={{ color: '#94a3b8', fontSize: '0.68rem' }}>
-                      {cellElapsedMs[idx]} ms
-                    </Typography>
-                  )}
-                </Box>
-
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.3 }}>
-                  <Button
-                    size="small"
-                    disabled={assistingIdx === idx || !baseStudioUrl}
-                    onClick={() => handleCellAssist(idx, 'explain')}
-                    sx={{ minWidth: 0, px: 0.8, py: 0.1, color: '#cbd5e1', fontSize: '0.68rem', textTransform: 'none' }}
-                  >
-                    Explain
-                  </Button>
-                  <Button
-                    size="small"
-                    disabled={assistingIdx === idx || !baseStudioUrl}
-                    onClick={() => handleCellAssist(idx, 'visualize')}
-                    sx={{ minWidth: 0, px: 0.8, py: 0.1, color: '#cbd5e1', fontSize: '0.68rem', textTransform: 'none' }}
-                  >
-                    Plot
-                  </Button>
-                  {undoHistory[idx] !== undefined && (
-                    <Tooltip title="Undo Co-Pilot edit">
-                      <IconButton size="small" onClick={() => handleUndoCell(idx)} sx={{ color: '#fbbf24', p: 0.35 }}>
-                        <Undo2 size={12} />
-                      </IconButton>
-                    </Tooltip>
-                  )}
-                  <Tooltip title="Move up">
-                    <IconButton size="small" onClick={() => handleMoveCell(idx, -1)} disabled={idx === 0} sx={{ color: '#94a3b8', p: 0.35 }}>
-                      <ArrowUp size={12} />
-                    </IconButton>
-                  </Tooltip>
-                  <Tooltip title="Move down">
-                    <IconButton size="small" onClick={() => handleMoveCell(idx, 1)} disabled={idx === cells.length - 1} sx={{ color: '#94a3b8', p: 0.35 }}>
-                      <ArrowDown size={12} />
-                    </IconButton>
-                  </Tooltip>
-                  <Tooltip title="Copy code cell">
-                    <IconButton
-                      size="small"
-                      aria-label={`Copy code cell ${codeCellCounter}`}
-                      onClick={() => {
-                        navigator.clipboard.writeText(cell.source || '');
-                        setCopiedIdx(idx);
-                        setTimeout(() => setCopiedIdx(null), 1600);
-                      }}
-                      sx={{ color: copiedIdx === idx ? '#34d399' : '#94a3b8', p: 0.35 }}
-                    >
-                      {copiedIdx === idx ? <Check size={12} /> : <Copy size={12} />}
-                    </IconButton>
-                  </Tooltip>
-                  <Tooltip title="Delete cell">
-                    <IconButton size="small" onClick={() => handleDeleteCell(idx)} sx={{ color: '#f87171', p: 0.35 }}>
-                      <Trash2 size={12} />
-                    </IconButton>
-                  </Tooltip>
-                </Box>
-              </Box>
-
-              {/* Editable Code Input */}
-              <Box sx={{ p: compact ? 1 : 1.25 }}>
-                <textarea
-                  value={cell.source}
-                  onChange={(e) => handleCellSourceChange(idx, e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && e.shiftKey) {
-                      e.preventDefault();
-                      handleRunCell(idx);
-                    } else if (e.key === 'Tab') {
-                      e.preventDefault();
-                      const el = e.target;
-                      const start = el.selectionStart;
-                      const end = el.selectionEnd;
-                      const updated = cell.source.slice(0, start) + '    ' + cell.source.slice(end);
-                      handleCellSourceChange(idx, updated);
-                    }
-                  }}
-                  rows={Math.min(28, lineCount + 1)}
-                  spellCheck={false}
-                  style={{
-                    width: '100%',
-                    background: 'transparent',
-                    color: '#e2e8f0',
-                    border: 'none',
-                    outline: 'none',
-                    resize: 'vertical',
-                    fontFamily: 'Consolas, Monaco, "Courier New", monospace',
-                    fontSize: compact ? '0.78rem' : '0.84rem',
-                    lineHeight: 1.55
-                  }}
-                />
-              </Box>
-
-              {/* Cell Co-Pilot Suggestion Banner */}
-              {suggestion && (
-                <Box
-                  sx={{
-                    px: 1.5,
-                    py: 1,
-                    bgcolor: '#1e1b4b',
-                    borderTop: '1px solid #4338ca',
-                    color: '#e0e7ff'
-                  }}
-                >
-                  <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 0.5 }}>
-                    <Typography variant="caption" sx={{ fontWeight: 700, color: '#a5b4fc' }}>
-                      Co-Pilot ({suggestion.action})
-                    </Typography>
-                    <Box sx={{ display: 'flex', gap: 0.75 }}>
-                      {suggestion.action !== 'explain' && (
-                        <Button
-                          size="small"
-                          variant="contained"
-                          onClick={() => handleApplySuggestion(idx)}
-                          sx={{ textTransform: 'none', fontSize: '0.7rem', py: 0.2, bgcolor: '#4f46e5' }}
-                        >
-                          Apply Code
-                        </Button>
-                      )}
-                      <Button
-                        size="small"
-                        onClick={() =>
-                          setCellSuggestions((prev) => {
-                            const copy = { ...prev };
-                            delete copy[idx];
-                            return copy;
-                          })
-                        }
-                        sx={{ textTransform: 'none', fontSize: '0.7rem', py: 0.2, color: '#c7d2fe' }}
-                      >
-                        Dismiss
-                      </Button>
-                    </Box>
-                  </Box>
-                  <Typography variant="caption" sx={{ display: 'block', color: '#e0e7ff', fontSize: '0.76rem' }}>
-                    {suggestion.explanation}
+                    [{cell.execution_count ?? ' '}]
                   </Typography>
                 </Box>
               )}
 
-              {/* Inline Cell Outputs */}
-              {renderCellOutputs(cell, idx)}
-            </Paper>
+              <Paper
+                elevation={0}
+                sx={{
+                  flex: 1,
+                  width: '100%',
+                  position: 'relative',
+                  borderRadius: colabDark ? '10px' : 2,
+                  border: colabDark ? '1px solid #5f6368' : '1px solid #cbd5e1',
+                  '&:focus-within': colabDark ? { borderColor: '#8ab4f8', boxShadow: '0 0 0 1px rgba(138,180,248,0.4)' } : {},
+                  overflow: 'visible',
+                  bgcolor: colabDark ? '#282a2c' : '#0f172a'
+                }}
+              >
+                {/* Floating Colab Top-Right Cell Action Pill (in colabDark) OR Full Header Bar */}
+                {colabDark ? (
+                  <Box
+                    sx={{
+                      position: 'absolute',
+                      top: -14,
+                      right: 12,
+                      zIndex: 2,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 0.25,
+                      px: 0.75,
+                      py: 0.2,
+                      borderRadius: '8px',
+                      bgcolor: '#202124',
+                      border: '1px solid #3c4043',
+                      boxShadow: '0 2px 8px rgba(0,0,0,0.4)'
+                    }}
+                  >
+                    <Tooltip title="Move cell up">
+                      <IconButton size="small" onClick={() => handleMoveCell(idx, -1)} disabled={idx === 0} sx={{ color: '#e8eaed', p: 0.35 }}>
+                        <ArrowUp size={13} />
+                      </IconButton>
+                    </Tooltip>
+                    <Tooltip title="Move cell down">
+                      <IconButton size="small" onClick={() => handleMoveCell(idx, 1)} disabled={idx === cells.length - 1} sx={{ color: '#e8eaed', p: 0.35 }}>
+                        <ArrowDown size={13} />
+                      </IconButton>
+                    </Tooltip>
+                    <Tooltip title="Explain cell with AI">
+                      <IconButton size="small" disabled={assistingIdx === idx || !baseStudioUrl} onClick={() => handleCellAssist(idx, 'explain')} sx={{ color: '#8ab4f8', p: 0.35 }}>
+                        <Sparkles size={13} />
+                      </IconButton>
+                    </Tooltip>
+                    {undoHistory[idx] !== undefined && (
+                      <Tooltip title="Undo Co-Pilot edit">
+                        <IconButton size="small" onClick={() => handleUndoCell(idx)} sx={{ color: '#fbbf24', p: 0.35 }}>
+                          <Undo2 size={13} />
+                        </IconButton>
+                      </Tooltip>
+                    )}
+                    <Tooltip title="Copy code cell">
+                      <IconButton
+                        size="small"
+                        aria-label={`Copy code cell ${codeCellCounter}`}
+                        onClick={() => {
+                          navigator.clipboard.writeText(cell.source || '');
+                          setCopiedIdx(idx);
+                          setTimeout(() => setCopiedIdx(null), 1600);
+                        }}
+                        sx={{ color: copiedIdx === idx ? '#34d399' : '#e8eaed', p: 0.35 }}
+                      >
+                        {copiedIdx === idx ? <Check size={13} /> : <Copy size={13} />}
+                      </IconButton>
+                    </Tooltip>
+                    <Tooltip title="Delete cell">
+                      <IconButton size="small" onClick={() => handleDeleteCell(idx)} sx={{ color: '#e8eaed', p: 0.35, '&:hover': { color: '#f28b82' } }}>
+                        <Trash2 size={13} />
+                      </IconButton>
+                    </Tooltip>
+                  </Box>
+                ) : (
+                  <Box
+                    sx={{
+                      px: 1.5,
+                      py: 0.6,
+                      bgcolor: '#1e293b',
+                      borderBottom: '1px solid #334155',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 0.5
+                    }}
+                  >
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                      <Tooltip title="Run cell (Shift+Enter or Ctrl+Enter)">
+                        <IconButton
+                          size="small"
+                          disabled={isThisRunning || runningAll || !baseStudioUrl}
+                          onClick={() => handleRunCell(idx)}
+                          aria-label={`Run code cell ${codeCellCounter}`}
+                          sx={{
+                            bgcolor: 'rgba(16,185,129,0.2)',
+                            color: '#34d399',
+                            p: 0.45,
+                            '&:hover': { bgcolor: 'rgba(16,185,129,0.35)' },
+                            '&.Mui-disabled': { bgcolor: 'rgba(16,185,129,0.18)', color: '#34d399' }
+                          }}
+                        >
+                          {isThisRunning ? <CircularProgress size={13} sx={{ color: '#34d399' }} /> : <Play size={12} />}
+                        </IconButton>
+                      </Tooltip>
+                      <Typography
+                        variant="caption"
+                        sx={{
+                          fontFamily: 'Consolas, Monaco, "Courier New", monospace',
+                          color: '#38bdf8',
+                          fontWeight: 700,
+                          fontSize: '0.74rem'
+                        }}
+                      >
+                        In [{displayNum}]: &nbsp;Python
+                      </Typography>
+                      {cellElapsedMs[idx] && (
+                        <Typography variant="caption" sx={{ color: '#94a3b8', fontSize: '0.68rem' }}>
+                          {cellElapsedMs[idx]} ms
+                        </Typography>
+                      )}
+                    </Box>
+
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.3 }}>
+                      <Button
+                        size="small"
+                        disabled={assistingIdx === idx || !baseStudioUrl}
+                        onClick={() => handleCellAssist(idx, 'explain')}
+                        sx={{ minWidth: 0, px: 0.8, py: 0.1, color: '#cbd5e1', fontSize: '0.68rem', textTransform: 'none' }}
+                      >
+                        Explain
+                      </Button>
+                      <Button
+                        size="small"
+                        disabled={assistingIdx === idx || !baseStudioUrl}
+                        onClick={() => handleCellAssist(idx, 'visualize')}
+                        sx={{ minWidth: 0, px: 0.8, py: 0.1, color: '#cbd5e1', fontSize: '0.68rem', textTransform: 'none' }}
+                      >
+                        Plot
+                      </Button>
+                      {undoHistory[idx] !== undefined && (
+                        <Tooltip title="Undo Co-Pilot edit">
+                          <IconButton size="small" onClick={() => handleUndoCell(idx)} sx={{ color: '#fbbf24', p: 0.35 }}>
+                            <Undo2 size={12} />
+                          </IconButton>
+                        </Tooltip>
+                      )}
+                      <Tooltip title="Move up">
+                        <IconButton size="small" onClick={() => handleMoveCell(idx, -1)} disabled={idx === 0} sx={{ color: '#94a3b8', p: 0.35 }}>
+                          <ArrowUp size={12} />
+                        </IconButton>
+                      </Tooltip>
+                      <Tooltip title="Move down">
+                        <IconButton size="small" onClick={() => handleMoveCell(idx, 1)} disabled={idx === cells.length - 1} sx={{ color: '#94a3b8', p: 0.35 }}>
+                          <ArrowDown size={12} />
+                        </IconButton>
+                      </Tooltip>
+                      <Tooltip title="Copy code cell">
+                        <IconButton
+                          size="small"
+                          aria-label={`Copy code cell ${codeCellCounter}`}
+                          onClick={() => {
+                            navigator.clipboard.writeText(cell.source || '');
+                            setCopiedIdx(idx);
+                            setTimeout(() => setCopiedIdx(null), 1600);
+                          }}
+                          sx={{ color: copiedIdx === idx ? '#34d399' : '#94a3b8', p: 0.35 }}
+                        >
+                          {copiedIdx === idx ? <Check size={12} /> : <Copy size={12} />}
+                        </IconButton>
+                      </Tooltip>
+                      <Tooltip title="Delete cell">
+                        <IconButton size="small" onClick={() => handleDeleteCell(idx)} sx={{ color: '#f87171', p: 0.35 }}>
+                          <Trash2 size={12} />
+                        </IconButton>
+                      </Tooltip>
+                    </Box>
+                  </Box>
+                )}
+
+                {/* Editable Code Input (with Colab left circular Play button when colabDark) */}
+                <Box sx={{ p: colabDark ? '12px 14px' : (compact ? 1.5 : 2), display: 'flex', alignItems: 'flex-start', gap: 1.5 }}>
+                  {colabDark && (
+                    <Tooltip title="Run cell (Shift+Enter or Ctrl+Enter)">
+                      <IconButton
+                        size="small"
+                        disabled={isThisRunning || runningAll || !baseStudioUrl}
+                        onClick={() => handleRunCell(idx)}
+                        aria-label={`Run code cell ${codeCellCounter}`}
+                        sx={{
+                          mt: 0.25,
+                          width: 28,
+                          height: 28,
+                          bgcolor: '#e8eaed',
+                          color: '#202124',
+                          flexShrink: 0,
+                          '&:hover': { bgcolor: '#ffffff' },
+                          '&.Mui-disabled': {
+                            bgcolor: isThisRunning ? 'rgba(138, 180, 248, 0.22)' : 'rgba(232, 234, 237, 0.2)',
+                            color: '#8ab4f8'
+                          }
+                        }}
+                      >
+                        {isThisRunning ? <CircularProgress size={15} sx={{ color: '#8ab4f8' }} /> : <Play size={13} fill="#202124" />}
+                      </IconButton>
+                    </Tooltip>
+                  )}
+                  <PythonCodeCellEditor
+                    value={cell.source}
+                    onChange={(nextVal) => handleCellSourceChange(idx, nextVal)}
+                    onRunCell={() => handleRunCell(idx)}
+                    workspaceFiles={workspaceFiles}
+                    allNotebookCode={cells.filter((c) => c.cell_type === 'code').map((c) => c.source).join('\n')}
+                    colabDark={colabDark}
+                    compact={compact}
+                  />
+                </Box>
+
+                {/* Cell Co-Pilot Suggestion Banner */}
+                {suggestion && (
+                  <Box
+                    sx={{
+                      px: 1.5,
+                      py: 1,
+                      bgcolor: '#1e1b4b',
+                      borderTop: '1px solid #4338ca',
+                      color: '#e0e7ff'
+                    }}
+                  >
+                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 0.5, flexWrap: 'wrap' }}>
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+                        <Typography variant="caption" sx={{ fontWeight: 700, color: '#a5b4fc' }}>
+                          Co-Pilot ({suggestion.action}){suggestion.model_used ? ` · ${suggestion.model_used}` : ''}
+                        </Typography>
+                        <ResponseIdBadge
+                          id={suggestion.request_id}
+                          style={{
+                            color: '#c7d2fe',
+                            background: 'rgba(165, 180, 252, 0.14)',
+                            borderColor: 'rgba(165, 180, 252, 0.3)'
+                          }}
+                        />
+                        <ResponseTimeBadge
+                          ms={suggestion.response_time_ms}
+                          style={{
+                            color: '#c7d2fe',
+                            background: 'rgba(165, 180, 252, 0.14)',
+                            borderColor: 'rgba(165, 180, 252, 0.3)'
+                          }}
+                        />
+                      </Box>
+                      <Box sx={{ display: 'flex', gap: 0.75 }}>
+                        {suggestion.action !== 'explain' && (
+                          <Button
+                            size="small"
+                            variant="contained"
+                            onClick={() => handleApplySuggestion(idx)}
+                            sx={{ textTransform: 'none', fontSize: '0.7rem', py: 0.2, bgcolor: '#4f46e5' }}
+                          >
+                            Apply Code
+                          </Button>
+                        )}
+                        <Button
+                          size="small"
+                          onClick={() =>
+                            setCellSuggestions((prev) => {
+                              const copy = { ...prev };
+                              delete copy[idx];
+                              return copy;
+                            })
+                          }
+                          sx={{ textTransform: 'none', fontSize: '0.7rem', py: 0.2, color: '#c7d2fe' }}
+                        >
+                          Dismiss
+                        </Button>
+                      </Box>
+                    </Box>
+                    <Typography variant="caption" sx={{ display: 'block', color: '#e0e7ff', fontSize: '0.76rem' }}>
+                      {suggestion.explanation}
+                    </Typography>
+                  </Box>
+                )}
+
+                {/* Inline Cell Outputs */}
+                {renderCellOutputs(cell, idx)}
+              </Paper>
+            </Box>
           );
         }
 
@@ -1050,14 +1318,16 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
             data-testid="notebook-markdown-cell"
             onDoubleClick={() => setEditingMdIdx(idx)}
             sx={{
-              p: compact ? 1.5 : 2,
-              borderRadius: 2,
-              border: `1px solid ${palette.cardBorder}`,
-              borderLeft: '3px solid #3b82f6',
-              bgcolor: palette.cardBg,
+              p: compact ? 2 : 2.5,
+              minHeight: compact ? 72 : 84,
+              ml: colabDark ? '40px' : 0,
+              borderRadius: colabDark ? '10px' : 2,
+              border: `1px solid ${colabDark ? '#3c4043' : palette.cardBorder}`,
+              borderLeft: colabDark ? '1px solid #3c4043' : '3px solid #3b82f6',
+              bgcolor: colabDark ? '#282a2c' : palette.cardBg,
               fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-              color: '#0f172a',
-              lineHeight: 1.65
+              color: colabDark ? '#e8eaed' : '#0f172a',
+              lineHeight: 1.7
             }}
           >
             <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 0.3, mb: 0.5 }}>
@@ -1087,45 +1357,114 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                   commitCells(cells, true);
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && e.shiftKey) {
+                  if (e.key === 'Enter' && (e.shiftKey || e.ctrlKey || e.metaKey)) {
                     e.preventDefault();
                     setEditingMdIdx(null);
                     commitCells(cells, true);
                   }
                 }}
-                rows={Math.max(3, (cell.source || '').split('\n').length + 1)}
+                rows={Math.max(5, (cell.source || '').split('\n').length + 2)}
                 style={{
                   width: '100%',
+                  minHeight: '110px',
                   fontFamily: 'Consolas, Monaco, "Courier New", monospace',
-                  fontSize: '0.84rem',
+                  fontSize: '0.92rem',
+                  lineHeight: 1.6,
                   border: '1px solid #cbd5e1',
                   borderRadius: 6,
-                  padding: 8,
+                  padding: 12,
                   outline: 'none'
                 }}
               />
             ) : (
               <Box
                 sx={{
-                  '& h1': { fontSize: compact ? '1.3rem' : '1.5rem', fontWeight: 800, mt: 0.5, mb: 1.2, color: '#0f172a' },
-                  '& h2': { fontSize: compact ? '1.08rem' : '1.2rem', fontWeight: 700, mt: 1.5, mb: 0.8, color: '#1e40af' },
-                  '& h3': { fontSize: '0.98rem', fontWeight: 700, mt: 1.2, mb: 0.6, color: '#0f172a' },
-                  '& p': { fontSize: compact ? '0.88rem' : '0.94rem', mb: 1.2 },
+                  color: colabDark ? '#e8eaed' : '#1e293b',
+                  '& h1': { fontSize: compact ? '1.3rem' : '1.5rem', fontWeight: 800, mt: 0.5, mb: 1.2, color: colabDark ? '#f8fafc' : '#0f172a' },
+                  '& h2': { fontSize: compact ? '1.08rem' : '1.2rem', fontWeight: 700, mt: 1.5, mb: 0.8, color: colabDark ? '#8ab4f8' : '#1e40af' },
+                  '& h3': { fontSize: '0.98rem', fontWeight: 700, mt: 1.2, mb: 0.6, color: colabDark ? '#f1f5f9' : '#0f172a' },
+                  '& h4, & strong': { color: colabDark ? '#f8fafc' : '#0f172a' },
+                  '& p': { fontSize: compact ? '0.88rem' : '0.94rem', mb: 1.2, color: colabDark ? '#e8eaed' : '#1e293b' },
+                  '& li': { color: colabDark ? '#e8eaed' : '#1e293b' },
                   '& ul, & ol': { pl: 2.5, mb: 1.2 },
+                  '& a': { color: colabDark ? '#8ab4f8' : '#2563eb' },
                   '& table': { width: '100%', borderCollapse: 'collapse', my: 1.5, fontSize: '0.82rem' },
-                  '& th, & td': { border: '1px solid #cbd5e1', p: '6px 10px', textAlign: 'left' },
-                  '& th': { bgcolor: '#f8fafc', fontWeight: 700 },
-                  '& code': { bgcolor: '#f1f5f9', px: 0.6, py: 0.2, borderRadius: 0.8, fontSize: '0.84em' }
+                  '& th, & td': { border: `1px solid ${colabDark ? '#3c4043' : '#cbd5e1'}`, p: '6px 10px', textAlign: 'left', color: colabDark ? '#e8eaed' : '#1e293b' },
+                  '& th': { bgcolor: colabDark ? '#282a2c' : '#f8fafc', fontWeight: 700 },
+                  '& code': { bgcolor: colabDark ? '#282a2c' : '#f1f5f9', color: colabDark ? '#f8fafc' : '#0f172a', px: 0.6, py: 0.2, borderRadius: 0.8, fontSize: '0.84em' }
                 }}
               >
                 <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
-                  {cell.source}
+                  {sanitizeMarkdownMath(cell.source)}
                 </ReactMarkdown>
               </Box>
             )}
           </Paper>
         );
       })}
+
+      {/* Google Colab-style Bottom Add Cell Bar */}
+      <Box
+        data-testid="notebook-bottom-add-cell-bar"
+        sx={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 1.5,
+          pt: 1.5,
+          pb: 2,
+          mt: 0.5
+        }}
+      >
+        <Button
+          size="small"
+          variant="outlined"
+          startIcon={<Plus size={14} />}
+          aria-label="Add Code Cell Below"
+          onClick={() => handleAddCell('code', cells.length - 1)}
+          sx={{
+            textTransform: 'none',
+            fontWeight: 700,
+            fontSize: '0.8rem',
+            borderRadius: '8px',
+            px: 2,
+            py: 0.6,
+            color: colabDark ? '#e8eaed' : '#1e293b',
+            borderColor: colabDark ? '#3c4043' : '#cbd5e1',
+            bgcolor: colabDark ? '#282a2c' : '#ffffff',
+            '&:hover': {
+              bgcolor: colabDark ? '#303134' : '#f1f5f9',
+              borderColor: colabDark ? '#8ab4f8' : '#3b82f6'
+            }
+          }}
+        >
+          + Code
+        </Button>
+        <Button
+          size="small"
+          variant="outlined"
+          startIcon={<Plus size={14} />}
+          aria-label="Add Text Cell Below"
+          onClick={() => handleAddCell('markdown', cells.length - 1)}
+          sx={{
+            textTransform: 'none',
+            fontWeight: 700,
+            fontSize: '0.8rem',
+            borderRadius: '8px',
+            px: 2,
+            py: 0.6,
+            color: colabDark ? '#e8eaed' : '#1e293b',
+            borderColor: colabDark ? '#3c4043' : '#cbd5e1',
+            bgcolor: colabDark ? '#282a2c' : '#ffffff',
+            '&:hover': {
+              bgcolor: colabDark ? '#303134' : '#f1f5f9',
+              borderColor: colabDark ? '#8ab4f8' : '#3b82f6'
+            }
+          }}
+        >
+          + Text
+        </Button>
+      </Box>
     </Box>
   );
 });

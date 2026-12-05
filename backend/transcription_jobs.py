@@ -214,6 +214,31 @@ def process_transcription_job(job_id: str) -> None:
         db_manager.update_transcription_job(job_id, "processing", "indexing")
         algolia_service.ingest_cues(job["video_id"], title, cues)
         pinecone_rag_engine.ingest_transcript(job["video_id"], title, cues)
+
+        db_manager.update_transcription_job(job_id, "processing", "summarizing")
+        try:
+            from backend.summary_generator import generate_summary_sections
+
+            if not (video.get("summarySections") or []):
+                sections = generate_summary_sections(cues, title)
+                if sections:
+                    db_manager.update_summary_sections(job["video_id"], sections)
+        except Exception as sec_exc:
+            print(f"[Transcription Summary Sections Notice] {job['video_id']}: {sec_exc}")
+
+        try:
+            existing_summary = db_manager.get_lecture_summary(
+                job["video_id"], "comprehensive", user_email=job.get("requested_by")
+            )
+            if not existing_summary or not existing_summary.get("markdownText"):
+                from backend.main import generate_and_store_comprehensive_summary
+
+                generate_and_store_comprehensive_summary(
+                    job["video_id"], title, cues, user_email=job.get("requested_by")
+                )
+        except Exception as sum_exc:
+            print(f"[Transcription Comprehensive Summary Notice] {job['video_id']}: {sum_exc}")
+
         if redis_cache:
             redis_cache.invalidate_video(job["video_id"])
         db_manager.update_transcription_job(job_id, "completed", "completed")

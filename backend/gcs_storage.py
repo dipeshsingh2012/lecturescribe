@@ -663,7 +663,30 @@ class GCSStorageService:
                 upload_options["retry"] = GCS_DEFAULT_RETRY.with_deadline(
                     GCS_VIDEO_UPLOAD_RETRY_DEADLINE_SECONDS
                 )
-            blob.upload_from_filename(actual_mp4, **upload_options)
+            streamed = False
+            if callable(getattr(blob, "open", None)):
+                try:
+                    stream_chunk_bytes = 4 * 1024 * 1024
+                    bytes_sent = 0
+                    with blob.open("wb", **upload_options) as blob_writer:
+                        with open(actual_mp4, "rb") as src_file:
+                            while True:
+                                chunk = src_file.read(stream_chunk_bytes)
+                                if not chunk:
+                                    break
+                                blob_writer.write(chunk)
+                                bytes_sent += len(chunk)
+                                if progress_callback and file_size_bytes > 0:
+                                    pct = min(99, int((bytes_sent / file_size_bytes) * 100))
+                                    sent_mb = bytes_sent / (1024 * 1024)
+                                    progress_callback(
+                                        f"Uploading video to Cloud Storage ({sent_mb:.1f} / {total_mb:.1f} MB - {pct}%)..."
+                                    )
+                    streamed = True
+                except Exception as stream_err:
+                    print(f"⚠️ [GCS Video Stream Notice] Falling back to upload_from_filename: {stream_err}")
+            if not streamed:
+                blob.upload_from_filename(actual_mp4, **upload_options)
             up_duration = time.time() - up_start
             total_duration = time.time() - start_time
 

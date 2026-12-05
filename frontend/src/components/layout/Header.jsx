@@ -45,6 +45,8 @@ export default function Header({
   handleNavigateHome,
   onNavigateCalendar,
   isCalendarPage = false,
+  onNavigateLlmAudit,
+  isLlmAuditPage = false,
   userLibrary = [],
   userMenuAnchor,
   setUserMenuAnchor,
@@ -280,6 +282,33 @@ export default function Header({
               }}
             >
               Calendar
+            </Button>
+          </Tooltip>
+        )}
+
+        {/* Global LLM Audit Dashboard Navigation Button */}
+        {googleUser && !activeData && typeof onNavigateLlmAudit === 'function' && (
+          <Tooltip title="Open LLM Performance Audit & Rolling Analytics" arrow>
+            <Button
+              size="small"
+              onClick={onNavigateLlmAudit}
+              sx={{
+                display: { xs: 'none', md: 'inline-flex' },
+                textTransform: 'none',
+                fontWeight: 700,
+                fontSize: '0.82rem',
+                borderRadius: '8px',
+                px: 1,
+                py: 0.4,
+                color: isLlmAuditPage ? currentTheme.palette.headerBg : '#ffffff',
+                bgcolor: isLlmAuditPage ? '#ffffff' : 'rgba(255, 255, 255, 0.14)',
+                border: '1px solid rgba(255, 255, 255, 0.28)',
+                '&:hover': {
+                  bgcolor: isLlmAuditPage ? '#f8fafc' : 'rgba(255, 255, 255, 0.24)'
+                }
+              }}
+            >
+              LLM Audit
             </Button>
           </Tooltip>
         )}

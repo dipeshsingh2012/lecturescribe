@@ -11,6 +11,7 @@ import {
   Plus
 } from 'lucide-react';
 import { formatBytes } from '../../utils/formatters';
+import ModalShell from '../common/ModalShell';
 
 export default function UploadResourceModal({
   open,
@@ -98,69 +99,25 @@ export default function UploadResourceModal({
   };
 
   return (
-    <div style={{
-      position: 'fixed',
-      top: 0,
-      left: 0,
-      right: 0,
-      bottom: 0,
-      background: 'rgba(0, 0, 0, 0.75)',
-      backdropFilter: 'blur(6px)',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      zIndex: 9999,
-      padding: '20px'
-    }}>
-      <div style={{
-        background: 'var(--panel-bg)',
-        border: '1px solid var(--border-color)',
-        borderRadius: '16px',
-        width: '100%',
-        maxWidth: '560px',
-        maxHeight: '90vh',
-        display: 'flex',
-        flexDirection: 'column',
-        boxShadow: '0 24px 60px rgba(0, 0, 0, 0.5)',
-        overflow: 'hidden'
-      }}>
-        {/* Modal Header */}
-        <div style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '18px 24px',
-          borderBottom: '1px solid var(--border-color)',
-          background: 'var(--card-bg)'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <Upload size={20} color="var(--theme-primary)" />
-            <div>
-              <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                {uploadTarget.videoId ? 'Add Lecture Resource' : 'Add Course Material'}
-              </h3>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
-                {uploadTarget.videoId
-                  ? `Attaching to lecture in ${uploadTarget.courseName || 'Course'}`
-                  : `Attaching to course: ${uploadTarget.courseName || 'Course'}`}
-              </div>
+    <ModalShell
+      onClose={onClose}
+      maxWidth="560px"
+      headerContent={
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <Upload size={20} color="var(--theme-primary)" />
+          <div>
+            <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+              {uploadTarget.videoId ? 'Add Lecture Resource' : 'Add Course Material'}
+            </h3>
+            <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+              {uploadTarget.videoId
+                ? `Attaching to lecture in ${uploadTarget.courseName || 'Course'}`
+                : `Attaching to course: ${uploadTarget.courseName || 'Course'}`}
             </div>
           </div>
-          <button
-            onClick={onClose}
-            style={{
-              background: 'transparent',
-              border: 'none',
-              color: 'var(--text-secondary)',
-              cursor: 'pointer',
-              padding: '4px',
-              borderRadius: '6px',
-              display: 'flex'
-            }}
-          >
-            <X size={20} />
-          </button>
         </div>
+      }
+    >
 
         {/* Modal Scrollable Body */}
         <div style={{ padding: '24px', overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: '18px' }}>
@@ -536,7 +493,6 @@ export default function UploadResourceModal({
             )}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

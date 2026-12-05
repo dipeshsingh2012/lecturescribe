@@ -764,26 +764,15 @@ export default function TranscriptSearch({
     setEditingText('');
   };
 
-  const saveEditingCue = async (idx, cue, e) => {
-    if (e) e.stopPropagation();
-    const newText = editingText.trim();
-    if (!newText || newText === cue.text) {
-      setEditingCueIdx(null);
-      return;
-    }
-
-    const cueId = cue.id ?? idx;
-    setIsSavingCue(true);
-
-    // Update in activeData optimistically
+  const applyCueTextUpdate = (cueId, fallbackIdx, nextText, { markOutdated = false, setOutdatedFlag = false } = {}) => {
     if (typeof setActiveData === 'function') {
       setActiveData(prev => {
         if (!prev) return prev;
         const updateCues = (list) => {
           if (!Array.isArray(list)) return list;
           return list.map((c, i) => {
-            if ((c.id !== undefined && c.id === cueId) || i === idx) {
-              return { ...c, text: newText };
+            if ((c.id !== undefined && c.id === cueId) || i === fallbackIdx) {
+              return { ...c, text: nextText };
             }
             return c;
           });
@@ -796,13 +785,27 @@ export default function TranscriptSearch({
       });
     }
 
-    // Mark summary outdated immediately
-    if (summaryHook?.markOutdated) {
+    if (markOutdated && summaryHook?.markOutdated) {
       summaryHook.markOutdated();
     }
-    if (summaryHook?.setIsOutdated) {
+    if (setOutdatedFlag && summaryHook?.setIsOutdated) {
       summaryHook.setIsOutdated(true);
     }
+  };
+
+  const saveEditingCue = async (idx, cue, e) => {
+    if (e) e.stopPropagation();
+    const newText = editingText.trim();
+    if (!newText || newText === cue.text) {
+      setEditingCueIdx(null);
+      return;
+    }
+
+    const cueId = cue.id ?? idx;
+    setIsSavingCue(true);
+
+    // Update in activeData optimistically
+    applyCueTextUpdate(cueId, idx, newText, { markOutdated: true, setOutdatedFlag: true });
 
     try {
       if (videoId) {
@@ -827,32 +830,7 @@ export default function TranscriptSearch({
   // AI Review Suggestion Handlers
   const handleAcceptSuggestion = (suggestion) => {
     setSuggestions(prev => prev.map(s => s.id === suggestion.id ? { ...s, status: 'accepted' } : s));
-    const newText = suggestion.suggestedText;
-    const cueId = suggestion.cueId;
-
-    if (typeof setActiveData === 'function') {
-      setActiveData(prev => {
-        if (!prev) return prev;
-        const updateCues = (list) => {
-          if (!Array.isArray(list)) return list;
-          return list.map((c, i) => {
-            if ((c.id !== undefined && c.id === cueId) || i === cueId) {
-              return { ...c, text: newText };
-            }
-            return c;
-          });
-        };
-        return {
-          ...prev,
-          cues: updateCues(prev.cues),
-          processed_cues: updateCues(prev.processed_cues)
-        };
-      });
-    }
-
-    if (summaryHook?.markOutdated) {
-      summaryHook.markOutdated();
-    }
+    applyCueTextUpdate(suggestion.cueId, suggestion.cueId, suggestion.suggestedText, { markOutdated: true });
   };
 
   const handleRejectSuggestion = (suggestion) => {
@@ -861,28 +839,7 @@ export default function TranscriptSearch({
 
   const handleUndoSuggestion = (suggestion) => {
     setSuggestions(prev => prev.map(s => s.id === suggestion.id ? { ...s, status: 'pending' } : s));
-    const originalText = suggestion.originalText;
-    const cueId = suggestion.cueId;
-
-    if (typeof setActiveData === 'function') {
-      setActiveData(prev => {
-        if (!prev) return prev;
-        const updateCues = (list) => {
-          if (!Array.isArray(list)) return list;
-          return list.map((c, i) => {
-            if ((c.id !== undefined && c.id === cueId) || i === cueId) {
-              return { ...c, text: originalText };
-            }
-            return c;
-          });
-        };
-        return {
-          ...prev,
-          cues: updateCues(prev.cues),
-          processed_cues: updateCues(prev.processed_cues)
-        };
-      });
-    }
+    applyCueTextUpdate(suggestion.cueId, suggestion.cueId, suggestion.originalText);
   };
 
   // Text Selection Toolbar Handling

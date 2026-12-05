@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import GoogleIcon from '../common/GoogleIcon';
 import GoogleDriveIcon from '../common/GoogleDriveIcon';
+import ModalShell from '../common/ModalShell';
 import { API_BASE } from '../../utils/constants';
 
 export default function DownloadModal({
@@ -103,96 +104,76 @@ export default function DownloadModal({
           : (gdriveJob?.status === 'FAILED' ? 'Retry Upload to Google Drive' : 'Upload Full Bundle to Google Drive'));
 
   return (
-    <div style={{
-      position: 'fixed',
-      top: 0,
-      left: 0,
-      right: 0,
-      bottom: 0,
-      background: 'rgba(0, 0, 0, 0.75)',
-      backdropFilter: 'blur(6px)',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      zIndex: 9999,
-      padding: '20px'
-    }}>
-      <div style={{
-        background: 'var(--panel-bg)',
-        border: '1px solid var(--border-color)',
-        borderRadius: '16px',
-        width: '100%',
-        maxWidth: '680px',
-        maxHeight: '90vh',
-        display: 'flex',
-        flexDirection: 'column',
-        boxShadow: '0 24px 60px rgba(0, 0, 0, 0.5)',
-        overflow: 'hidden'
-      }}>
-        {/* Modal Header */}
-        <div style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '18px 24px',
-          borderBottom: '1px solid var(--border-color)',
-          background: 'var(--card-bg)'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <div style={{
-              width: '36px',
-              height: '36px',
-              borderRadius: '8px',
-              background: isAlreadySynced ? 'rgba(16, 185, 129, 0.15)' : 'var(--highlight-bg)',
-              border: isAlreadySynced ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid var(--badge-border)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              flexShrink: 0
-            }}>
-              {isAlreadySynced ? (
-                <GoogleDriveIcon size={20} />
-              ) : (
-                <Cloud size={20} color="var(--theme-primary)" />
-              )}
-            </div>
-            <div>
-              <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                {isAlreadySynced ? 'Lecture Bundle Synced to Google Drive' : 'Save Lecture Bundle to Google Drive'}
-              </h3>
-              <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
-                {isAlreadySynced
-                  ? 'This lecture is already synced in your Google Drive. You can view or re-upload below.'
-                  : (activeData?.title ? activeData.title : 'Export video recording, notes, transcripts, & captions')}
-              </div>
+    <ModalShell
+      onClose={onClose}
+      maxWidth="680px"
+      headerContent={
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <div style={{
+            width: '36px',
+            height: '36px',
+            borderRadius: '8px',
+            background: isAlreadySynced ? 'rgba(16, 185, 129, 0.15)' : 'var(--highlight-bg)',
+            border: isAlreadySynced ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid var(--badge-border)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0
+          }}>
+            {isAlreadySynced ? (
+              <GoogleDriveIcon size={20} />
+            ) : (
+              <Cloud size={20} color="var(--theme-primary)" />
+            )}
+          </div>
+          <div>
+            <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+              {isAlreadySynced ? 'Lecture Bundle Synced to Google Drive' : 'Save Lecture Bundle to Google Drive'}
+            </h3>
+            <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+              {isAlreadySynced
+                ? 'This lecture is already synced in your Google Drive. You can view or re-upload below.'
+                : (activeData?.title ? activeData.title : 'Export video recording, notes, transcripts, & captions')}
             </div>
           </div>
+        </div>
+      }
+      footerContent={
+        <div style={{
+          padding: '14px 24px',
+          borderTop: '1px solid var(--border-color)',
+          background: 'var(--card-bg)',
+          display: 'flex',
+          justifyContent: 'flex-end'
+        }}>
           <button
             onClick={onClose}
             style={{
-              background: 'transparent',
-              border: 'none',
+              padding: '8px 20px',
+              background: 'var(--panel-bg)',
+              border: '1px solid var(--border-color)',
+              borderRadius: '8px',
               color: 'var(--text-secondary)',
               cursor: 'pointer',
-              padding: '6px',
-              borderRadius: '8px',
-              display: 'flex',
-              transition: 'background 0.2s, color 0.2s'
+              fontSize: '0.84rem',
+              fontWeight: 600,
+              transition: 'all 0.2s ease'
             }}
             onMouseEnter={(e) => {
-              e.currentTarget.style.background = 'var(--highlight-bg)';
               e.currentTarget.style.color = 'var(--text-primary)';
+              e.currentTarget.style.borderColor = 'var(--text-secondary)';
             }}
             onMouseLeave={(e) => {
-              e.currentTarget.style.background = 'transparent';
               e.currentTarget.style.color = 'var(--text-secondary)';
+              e.currentTarget.style.borderColor = 'var(--border-color)';
             }}
           >
-            <X size={20} />
+            Close
           </button>
         </div>
-
-        {/* Modal Scrollable Body */}
+      }
+    >
+      {/* Modal Scrollable Body */}
         <div style={{ padding: '24px', overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: '20px' }}>
           {/* Synced Status Banner when already saved */}
           {isAlreadySynced && (
@@ -797,41 +778,6 @@ export default function DownloadModal({
             </div>
           )}
         </div>
-
-        {/* Modal Footer */}
-        <div style={{
-          padding: '14px 24px',
-          borderTop: '1px solid var(--border-color)',
-          background: 'var(--card-bg)',
-          display: 'flex',
-          justifyContent: 'flex-end'
-        }}>
-          <button
-            onClick={onClose}
-            style={{
-              padding: '8px 20px',
-              background: 'var(--panel-bg)',
-              border: '1px solid var(--border-color)',
-              borderRadius: '8px',
-              color: 'var(--text-secondary)',
-              cursor: 'pointer',
-              fontSize: '0.84rem',
-              fontWeight: 600,
-              transition: 'all 0.2s ease'
-            }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.color = 'var(--text-primary)';
-              e.currentTarget.style.borderColor = 'var(--text-secondary)';
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.color = 'var(--text-secondary)';
-              e.currentTarget.style.borderColor = 'var(--border-color)';
-            }}
-          >
-            Close
-          </button>
-        </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

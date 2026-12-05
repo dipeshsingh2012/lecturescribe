@@ -26,24 +26,44 @@ import {
   CheckCircle2,
   Code2,
   FilePlus2,
-  Send
+  Upload,
+  Sparkles,
+  Send,
+  X,
+  ChevronDown,
+  ChevronUp
 } from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
 import { API_BASE } from '../../utils/constants';
 import { normalizeCourseSlug } from '../../utils/routing';
 import { downloadDraftAsIpynb, downloadIpynbObject } from '../../utils/notebookUtils';
 import ColabNotebookEditor from './ColabNotebookEditor';
+import ResponseTimeBadge from '../common/ResponseTimeBadge';
+import ResponseIdBadge from '../common/ResponseIdBadge';
+import { sanitizeMarkdownMath } from '../common/MarkdownWithTimestamps';
 
 export default function LectureScribeNotebook({
   courseName = 'Active Course',
   initialSessionId = null,
   onClose,
+  onSessionChange,
   onAssignmentUpdated,
   currentTheme,
   userEmail = '',
   userName = ''
 }) {
   const courseSlug = normalizeCourseSlug(courseName);
+  const workspaceRef = useRef(null);
   const editorRef = useRef(null);
+  const ipynbUploadRef = useRef(null);
+  const canvasRef = useRef(null);
+  const aiChatListRef = useRef(null);
+  const aiChatBottomRef = useRef(null);
+  const [isChromeCollapsed, setIsChromeCollapsed] = useState(true);
+  const [expandedHeight, setExpandedHeight] = useState('calc(100vh - 210px)');
 
   const [sessionId, setSessionId] = useState(initialSessionId);
   const [title, setTitle] = useState('Untitled_Notebook.ipynb');
@@ -52,8 +72,25 @@ export default function LectureScribeNotebook({
   const [loading, setLoading] = useState(true);
   const [savingTitle, setSavingTitle] = useState(false);
   const [downloadingIpynb, setDownloadingIpynb] = useState(false);
+  const [importingIpynb, setImportingIpynb] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
+  const [aiOpen, setAiOpen] = useState(true);
+  const [aiPanelWidth, setAiPanelWidth] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem('lecturescribe_nb_ai_width'));
+      if (Number.isFinite(saved) && saved >= 360 && saved <= 780) return saved;
+    } catch {}
+    return 480;
+  });
+  const [aiMessages, setAiMessages] = useState([]);
+  const aiMessagesRef = useRef(aiMessages);
+  aiMessagesRef.current = aiMessages;
+  const [aiInput, setAiInput] = useState('');
+  const [aiSending, setAiSending] = useState(false);
+  const [selectedModel, setSelectedModel] = useState('');
+  const [lastFallbackUsed, setLastFallbackUsed] = useState(false);
+  const [appliedActions, setAppliedActions] = useState({});
   const [errorMsg, setErrorMsg] = useState(null);
   const [statusNotice, setStatusNotice] = useState(null);
 
@@ -71,66 +108,115 @@ export default function LectureScribeNotebook({
     textSecondary: '#5f6368'
   };
 
-  const initBlankNotebook = async () => {
+  const initBlankNotebook = async (forceNew = false) => {
+    const t0 = performance.now();
+    const url = `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/notebook/new`;
+    console.info('[Notebook Load] POST notebook/new start', { courseSlug, forceNew, userEmail: userEmail || null });
     setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await fetch(
-        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/notebook/new`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            user_email: userEmail || undefined,
-            title: 'Untitled_Notebook.ipynb'
-          })
-        }
-      );
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          user_email: userEmail || undefined,
+          title: 'Untitled_Notebook.ipynb',
+          force_new: Boolean(forceNew)
+        })
+      });
+      const tHeaders = Math.round(performance.now() - t0);
+      console.info('[Notebook Load] POST notebook/new response', { status: res.status, elapsedMs: tHeaders });
       if (!res.ok) throw new Error(`Could not initialize notebook (${res.status})`);
       const data = await res.json();
+      console.info('[Notebook Load] POST notebook/new ready', {
+        sessionId: data.session_id,
+        reused: Boolean(data.reused),
+        cells: data.notebook_json?.cells?.length ?? 0,
+        totalMs: Math.round(performance.now() - t0)
+      });
+      if (data.session_id) {
+        bootstrappedKeyRef.current = `${courseSlug}:${data.session_id}`;
+      }
       setSessionId(data.session_id);
       setTitle(data.title || 'Untitled_Notebook.ipynb');
       setDraftMarkdown(data.draft_markdown || '```python\n\n```');
       setNotebookJson(data.notebook_json || null);
+      setAiMessages(Array.isArray(data.chat_history) ? data.chat_history : []);
+      if (onSessionChange && data.session_id) onSessionChange(data.session_id);
       if (onAssignmentUpdated) onAssignmentUpdated();
     } catch (err) {
-      console.error('Notebook init error:', err);
+      console.error('[Notebook Load] POST notebook/new error', { elapsedMs: Math.round(performance.now() - t0), error: err });
       setErrorMsg(err.message || 'Failed to create a new notebook session.');
     } finally {
       setLoading(false);
     }
   };
 
+  const bootstrappedKeyRef = useRef(null);
+
   useEffect(() => {
+    const key = `${courseSlug}:${initialSessionId || 'new'}`;
+    if (bootstrappedKeyRef.current === key) {
+      console.info('[Notebook Load] Skipping duplicate bootstrap for key', key);
+      return undefined;
+    }
+    bootstrappedKeyRef.current = key;
+
     let cancelled = false;
     const bootstrap = async () => {
       if (initialSessionId && initialSessionId !== 'new') {
+        const t0 = performance.now();
+        const url = `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(initialSessionId)}`;
+        console.info('[Notebook Load] GET studio session start', { courseSlug, sessionId: initialSessionId });
         setLoading(true);
         try {
-          const res = await fetch(
-            `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(initialSessionId)}`
-          );
+          const res = await fetch(url);
+          const tHeaders = Math.round(performance.now() - t0);
+          console.info('[Notebook Load] GET studio session response', {
+            sessionId: initialSessionId,
+            status: res.status,
+            elapsedMs: tHeaders
+          });
           if (!res.ok) throw new Error(`Could not load notebook (${res.status})`);
           const data = await res.json();
+          console.info('[Notebook Load] GET studio session parsed', {
+            sessionId: data.session_id,
+            cells: data.notebook_json?.cells?.length ?? 0,
+            hasNotebookJson: Boolean(data.notebook_json),
+            hasNotebookBlob: Boolean(data.notebook_blob_name),
+            chatMessages: Array.isArray(data.chat_history) ? data.chat_history.length : 0,
+            totalMs: Math.round(performance.now() - t0)
+          });
           if (!cancelled) {
             setSessionId(data.session_id);
             setTitle(data.title || 'Untitled_Notebook.ipynb');
             setDraftMarkdown(data.draft_markdown || '```python\n\n```');
             setNotebookJson(data.notebook_json || null);
+            setAiMessages(Array.isArray(data.chat_history) ? data.chat_history : []);
+            if (data.selected_model) setSelectedModel(data.selected_model);
+            if (onSessionChange && data.session_id) onSessionChange(data.session_id);
             setLoading(false);
           }
           return;
         } catch (err) {
+          console.error('[Notebook Load] GET studio session error', {
+            sessionId: initialSessionId,
+            elapsedMs: Math.round(performance.now() - t0),
+            error: err
+          });
           if (!cancelled) setErrorMsg(err.message || 'Failed to load notebook.');
         }
       }
       if (!cancelled) {
-        await initBlankNotebook();
+        await initBlankNotebook(false);
       }
     };
     bootstrap();
     return () => {
       cancelled = true;
+      if (bootstrappedKeyRef.current === key) {
+        bootstrappedKeyRef.current = null;
+      }
     };
   }, [courseSlug, initialSessionId]);
 
@@ -151,24 +237,46 @@ export default function LectureScribeNotebook({
     return headings;
   }, [notebookJson, draftMarkdown]);
 
+  const persistNotebookState = async (overrides = {}) => {
+    const targetSessionId = overrides.sessionId || sessionId;
+    if (!targetSessionId) return;
+    const nbObj =
+      overrides.notebook_json !== undefined
+        ? overrides.notebook_json
+        : (editorRef.current?.getNotebookJson() || notebookJson || { cells: [], nbformat: 4, nbformat_minor: 5 });
+    const md =
+      overrides.draft_markdown !== undefined
+        ? overrides.draft_markdown
+        : (editorRef.current?.getMarkdown() || draftMarkdown);
+    const body = {
+      notebook_json: nbObj,
+      draft_markdown: md
+    };
+    if (overrides.title !== undefined) body.title = overrides.title;
+    if (overrides.chat_history !== undefined) body.chat_history = overrides.chat_history;
+
+    try {
+      await fetch(
+        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(targetSessionId)}/notebook/state`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        }
+      );
+    } catch {
+      // Non-fatal
+    }
+  };
+
   const handleTitleBlur = async () => {
     const cleanTitle = title.trim() || 'Untitled_Notebook.ipynb';
     setTitle(cleanTitle);
     if (!sessionId) return;
     setSavingTitle(true);
     try {
-      const nbObj = editorRef.current?.getNotebookJson() || notebookJson;
-      const md = editorRef.current?.getMarkdown() || draftMarkdown;
-      await fetch(
-        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook/state`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ notebook_json: nbObj || { cells: [], nbformat: 4, nbformat_minor: 5 }, draft_markdown: md })
-        }
-      );
-    } catch {
-      // Non-fatal
+      await persistNotebookState({ title: cleanTitle });
+      if (onAssignmentUpdated) onAssignmentUpdated();
     } finally {
       setSavingTitle(false);
     }
@@ -212,6 +320,37 @@ export default function LectureScribeNotebook({
     }
   };
 
+  const handleImportIpynb = async (e) => {
+    const file = e.target.files?.[0];
+    setFileMenuAnchor(null);
+    if (!file || !sessionId) return;
+    setImportingIpynb(true);
+    setErrorMsg(null);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const res = await fetch(
+        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook/import-ipynb`,
+        { method: 'POST', body: formData }
+      );
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Import failed (${res.status})`);
+      }
+      const data = await res.json();
+      if (data.title) setTitle(data.title);
+      if (data.notebook_json) setNotebookJson(data.notebook_json);
+      if (data.draft_markdown !== undefined) setDraftMarkdown(data.draft_markdown);
+      setStatusNotice(`Imported ${data.title || file.name}`);
+      if (onAssignmentUpdated) onAssignmentUpdated();
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to import .ipynb file.');
+    } finally {
+      setImportingIpynb(false);
+      if (ipynbUploadRef.current) ipynbUploadRef.current.value = '';
+    }
+  };
+
   const handleExportPdf = async () => {
     setFileMenuAnchor(null);
     if (!sessionId) return;
@@ -233,8 +372,16 @@ export default function LectureScribeNotebook({
       );
       if (!res.ok) throw new Error(`PDF export failed (${res.status})`);
       const pdfUrl = `${API_BASE}/api/course/assignment/${encodeURIComponent(sessionId)}/download/pdf`;
-      window.open(pdfUrl, '_blank', 'noopener,noreferrer');
-      setStatusNotice('Exported notebook PDF.');
+      const a = document.createElement('a');
+      a.href = pdfUrl;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.download = `${(title || 'Untitled_Notebook').replace(/\.ipynb$/i, '')}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setStatusNotice('Downloaded notebook PDF.');
+      if (onAssignmentUpdated) onAssignmentUpdated();
     } catch (err) {
       setErrorMsg(err.message || 'PDF export failed.');
     } finally {
@@ -242,61 +389,287 @@ export default function LectureScribeNotebook({
     }
   };
 
+  const extractPythonBlocks = (text = '') => {
+    const blocks = [];
+    const regex = /```(?:python|py)\s*\n([\s\S]*?)```/gi;
+    let m;
+    while ((m = regex.exec(String(text || ''))) !== null) {
+      const code = (m[1] || '').trim();
+      if (code) blocks.push(code);
+    }
+    return blocks;
+  };
+
+  const handleSendAiPrompt = async (overridePrompt = null) => {
+    const promptText = (overridePrompt !== null ? overridePrompt : aiInput).trim();
+    if (!promptText || !sessionId || aiSending) return;
+
+    const priorHistory = aiMessagesRef.current;
+    setAiInput('');
+    setAiSending(true);
+    setErrorMsg(null);
+    const nextWithUser = [...priorHistory, { role: 'user', content: promptText }];
+    aiMessagesRef.current = nextWithUser;
+    setAiMessages(nextWithUser);
+
+    const t0 = performance.now();
+    try {
+      const allCells = editorRef.current?.getCells() || [];
+      const res = await fetch(
+        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook/chat`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: promptText,
+            chat_history: priorHistory.slice(-12),
+            cells: allCells,
+            model_name: selectedModel || undefined
+          })
+        }
+      );
+
+      if (!res.ok) throw new Error(`AI Assistant request failed (${res.status})`);
+      const data = await res.json();
+      const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+      if (data.pinned_model || data.model_used) {
+        setSelectedModel((prev) => prev || data.pinned_model || data.model_used);
+      }
+      setLastFallbackUsed(Boolean(data.fallback_used));
+      const replyText = data.reply || data.explanation || 'Here are my suggestions for your notebook:';
+      const actions = Array.isArray(data.actions) ? data.actions : [];
+      const assistantMsg = {
+        role: 'assistant',
+        content: replyText,
+        response_time_ms: elapsedMs,
+        ...(data.request_id ? { request_id: data.request_id } : {}),
+        ...(data.model_used ? { model_used: data.model_used } : {}),
+        ...(actions.length > 0 ? { actions } : {})
+      };
+      const nextWithReply = [...nextWithUser, assistantMsg];
+      aiMessagesRef.current = nextWithReply;
+      setAiMessages(nextWithReply);
+      await persistNotebookState({ chat_history: nextWithReply });
+    } catch (err) {
+      const errMsg = {
+        role: 'assistant',
+        content: `Could not reach AI Assistant (${err.message || 'error'}). Please try again.`
+      };
+      const nextWithErr = [...nextWithUser, errMsg];
+      aiMessagesRef.current = nextWithErr;
+      setAiMessages(nextWithErr);
+      await persistNotebookState({ chat_history: nextWithErr });
+    } finally {
+      setAiSending(false);
+    }
+  };
+
+  const handleApplyChatAction = (action, actionKey, runAfter = false) => {
+    if (!action || !editorRef.current) return;
+    if (action.type === 'replace_cell' && typeof action.cell_index === 'number') {
+      if (runAfter && typeof editorRef.current.replaceAndRunCell === 'function') {
+        editorRef.current.replaceAndRunCell(action.cell_index, action.content);
+      } else if (typeof editorRef.current.replaceCell === 'function') {
+        editorRef.current.replaceCell(action.cell_index, action.content);
+      } else {
+        editorRef.current.addCell('code', action.content);
+      }
+    } else if (action.type === 'insert_markdown') {
+      editorRef.current.addCell('markdown', action.content);
+    } else {
+      if (runAfter && typeof editorRef.current.addAndRunCell === 'function') {
+        editorRef.current.addAndRunCell('code', action.content);
+      } else {
+        editorRef.current.addCell('code', action.content);
+      }
+    }
+    setAppliedActions((prev) => ({ ...prev, [actionKey]: true }));
+  };
+
+  const handleApplyAllChatActions = async (actionsList, msgIdx, runAfter = false) => {
+    if (!Array.isArray(actionsList) || actionsList.length === 0 || !editorRef.current) return;
+    if (typeof editorRef.current.applyActionsBatch === 'function') {
+      await editorRef.current.applyActionsBatch(actionsList, runAfter);
+    } else {
+      actionsList.forEach((act, aIdx) => handleApplyChatAction(act, `${msgIdx}-${aIdx}`, false));
+    }
+    setAppliedActions((prev) => {
+      const updated = { ...prev, [`${msgIdx}-all`]: true };
+      actionsList.forEach((_, aIdx) => {
+        updated[`${msgIdx}-${aIdx}`] = true;
+      });
+      return updated;
+    });
+  };
+
+  const handleStartResizeAiPanel = (e) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = aiPanelWidth;
+    const onMove = (moveEvt) => {
+      const delta = startX - moveEvt.clientX;
+      const clamped = Math.max(360, Math.min(780, startW + delta));
+      setAiPanelWidth(clamped);
+    };
+    const onUp = (upEvt) => {
+      const delta = startX - upEvt.clientX;
+      const clamped = Math.max(360, Math.min(780, startW + delta));
+      try {
+        localStorage.setItem('lecturescribe_nb_ai_width', String(Math.round(clamped)));
+      } catch {}
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const handleClearAiChat = async () => {
+    aiMessagesRef.current = [];
+    setAiMessages([]);
+    setAppliedActions({});
+    await persistNotebookState({ chat_history: [] });
+  };
+
+  const toggleOuterHeader = () => {
+    setIsChromeCollapsed((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('lecturescribe:notebook-scroll-collapse', { detail: { collapsed: next } })
+        );
+      }
+      return next;
+    });
+  };
+
+  // Start in calm full-screen notebook mode (outer headers hidden, no scroll-triggered jumping)
+  // and restore outer headers on unmount. Re-measure expandedHeight whenever toggled open.
+  useEffect(() => {
+    let settleTimer = null;
+    const measureExpandedHeight = () => {
+      if (!workspaceRef.current || typeof window === 'undefined') return;
+      const top = workspaceRef.current.getBoundingClientRect().top;
+      if (Number.isFinite(top) && top >= 0 && window.innerHeight > 0) {
+        const available = Math.max(460, Math.floor(window.innerHeight - top));
+        setExpandedHeight(`${available}px`);
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('lecturescribe:notebook-active', { detail: { active: true } }));
+      window.dispatchEvent(new CustomEvent('lecturescribe:notebook-scroll-collapse', { detail: { collapsed: true } }));
+    }
+    const handleChromeToggle = (ev) => {
+      const collapsed = Boolean(ev?.detail?.collapsed);
+      if (!collapsed) {
+        if (settleTimer) clearTimeout(settleTimer);
+        settleTimer = setTimeout(measureExpandedHeight, 260);
+      }
+    };
+    window.addEventListener('resize', measureExpandedHeight);
+    window.addEventListener('lecturescribe:notebook-scroll-collapse', handleChromeToggle);
+    return () => {
+      if (settleTimer) clearTimeout(settleTimer);
+      window.removeEventListener('resize', measureExpandedHeight);
+      window.removeEventListener('lecturescribe:notebook-scroll-collapse', handleChromeToggle);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('lecturescribe:notebook-active', { detail: { active: false } }));
+        window.dispatchEvent(
+          new CustomEvent('lecturescribe:notebook-scroll-collapse', { detail: { collapsed: false } })
+        );
+      }
+    };
+  }, []);
+
+  const firstName = (userName || userEmail?.split('@')[0] || 'there').split(/\s+/)[0];
+
+  // Auto-scroll Notebook Co-Pilot chat to the newest message (same pattern as AITutor / AssignmentStudio)
+  useEffect(() => {
+    if (!aiOpen) return;
+    const rafId = requestAnimationFrame(() => {
+      const listEl = aiChatListRef.current;
+      if (listEl) {
+        if (typeof listEl.scrollTo === 'function') {
+          listEl.scrollTo({ top: listEl.scrollHeight, behavior: 'smooth' });
+        } else {
+          listEl.scrollTop = listEl.scrollHeight;
+        }
+      }
+      if (typeof aiChatBottomRef.current?.scrollIntoView === 'function') {
+        try {
+          aiChatBottomRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
+        } catch {
+          aiChatBottomRef.current.scrollIntoView();
+        }
+      }
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [aiMessages, aiSending, aiOpen]);
+
   return (
     <Box
+      ref={workspaceRef}
       data-testid="lecturescribe-notebook-workspace"
       sx={{
         width: '100%',
-        height: 'calc(100vh - 110px)',
-        minHeight: 660,
+        height: isChromeCollapsed ? '100vh' : expandedHeight,
+        minHeight: 460,
         display: 'flex',
         flexDirection: 'column',
-        bgcolor: '#f8f9fa',
-        border: '1px solid #dadce0',
-        borderRadius: 2,
-        overflow: 'hidden'
+        bgcolor: '#131314',
+        color: '#e8eaed',
+        borderTop: isChromeCollapsed ? 'none' : '1px solid #3c4043',
+        borderRadius: 0,
+        overflow: 'hidden',
+        transition: 'height 0.22s ease'
       }}
     >
-      {/* GOOGLE COLAB-STYLE TOP HEADER & MENU BAR */}
+      {/* GOOGLE COLAB DARK TOP BAR (ROW 1: Logo + Filename + Menu Bar + Downloads) */}
       <Box
         sx={{
-          bgcolor: '#ffffff',
-          borderBottom: '1px solid #dadce0',
+          bgcolor: '#181a1b',
+          borderBottom: '1px solid #2d2f31',
           px: 2,
-          py: 1,
+          py: 0.85,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
           flexWrap: 'wrap',
-          gap: 1.5
+          gap: 1.25
         }}
       >
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25 }}>
           <Tooltip title="Back to Assignments">
-            <IconButton size="small" onClick={onClose} aria-label="Back to Assignments" sx={{ color: '#5f6368' }}>
-              <ArrowLeft size={18} />
+            <IconButton
+              size="small"
+              onClick={() => {
+                editorRef.current?.flushSave?.();
+                if (onClose) onClose();
+              }}
+              aria-label="Back to Assignments"
+              sx={{ color: '#9aa0a6', '&:hover': { color: '#e8eaed' } }}
+            >
+              <ArrowLeft size={17} />
             </IconButton>
           </Tooltip>
 
-          {/* Iconic Colab-style Amber/Orange Logo Badge */}
+          {/* LectureScribe Notebook Brand Badge */}
           <Box
             sx={{
               width: 34,
               height: 34,
-              borderRadius: '8px',
-              background: 'linear-gradient(135deg, #f9ab00 0%, #e37400 100%)',
+              borderRadius: '9px',
+              background: `linear-gradient(135deg, ${palette.primary || '#3b82f6'} 0%, #6366f1 100%)`,
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
               color: '#ffffff',
-              fontWeight: 900,
-              fontSize: '0.85rem',
-              letterSpacing: '-0.5px',
-              boxShadow: '0 2px 6px rgba(227, 116, 0, 0.3)',
-              flexShrink: 0
+              flexShrink: 0,
+              mr: 0.5,
+              boxShadow: '0 2px 8px rgba(59, 130, 246, 0.35)'
             }}
           >
-            LN
+            <Code2 size={18} />
           </Box>
 
           <Box>
@@ -310,31 +683,29 @@ export default function LectureScribeNotebook({
                 style={{
                   border: '1px solid transparent',
                   borderRadius: 4,
-                  padding: '2px 6px',
-                  fontSize: '0.96rem',
-                  fontWeight: 700,
-                  color: '#202124',
+                  padding: '1px 6px',
+                  fontSize: '0.95rem',
+                  fontWeight: 600,
+                  color: '#e8eaed',
                   background: 'transparent',
-                  minWidth: 220,
+                  minWidth: 210,
                   outline: 'none'
                 }}
               />
-              {savingTitle && <Typography variant="caption" sx={{ color: '#5f6368' }}>Saving…</Typography>}
-              <Chip
-                size="small"
-                label={courseName}
-                sx={{ height: 20, fontSize: '0.68rem', fontWeight: 600, bgcolor: '#f1f3f4', color: '#3c4043' }}
-              />
+              {savingTitle && <Typography variant="caption" sx={{ color: '#9aa0a6' }}>Saving…</Typography>}
             </Box>
 
             {/* Classic Colab Menu Bar: File | Edit | Insert | Runtime */}
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, mt: 0.2 }}>
-              <Button size="small" onClick={(e) => setFileMenuAnchor(e.currentTarget)} sx={{ minWidth: 0, px: 1, py: 0.15, textTransform: 'none', fontSize: '0.76rem', color: '#3c4043' }}>
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.25, mt: 0.1 }}>
+              <Button size="small" onClick={(e) => setFileMenuAnchor(e.currentTarget)} sx={{ minWidth: 0, px: 0.9, py: 0.1, textTransform: 'none', fontSize: '0.76rem', color: '#e8eaed', '&:hover': { bgcolor: '#2d2f31' } }}>
                 File
               </Button>
               <Menu anchorEl={fileMenuAnchor} open={Boolean(fileMenuAnchor)} onClose={() => setFileMenuAnchor(null)}>
-                <MenuItem onClick={() => { setFileMenuAnchor(null); initBlankNotebook(); }}>
+                <MenuItem onClick={() => { setFileMenuAnchor(null); initBlankNotebook(true); }}>
                   <FilePlus2 size={14} style={{ marginRight: 8 }} /> New notebook
+                </MenuItem>
+                <MenuItem onClick={() => ipynbUploadRef.current?.click()} disabled={importingIpynb || !sessionId}>
+                  <Upload size={14} style={{ marginRight: 8 }} /> {importingIpynb ? 'Uploading…' : 'Upload notebook (.ipynb)'}
                 </MenuItem>
                 <MenuItem onClick={handleDownloadIpynb}>
                   <Download size={14} style={{ marginRight: 8 }} /> Download .ipynb
@@ -342,14 +713,17 @@ export default function LectureScribeNotebook({
                 <MenuItem onClick={handleExportPdf} disabled={exportingPdf}>
                   <FileText size={14} style={{ marginRight: 8 }} /> Export PDF
                 </MenuItem>
-                {userEmail && (
-                  <MenuItem onClick={() => { setFileMenuAnchor(null); editorRef.current?.submitToLms(); }}>
-                    <Send size={14} style={{ marginRight: 8 }} /> Submit to Course LMS
-                  </MenuItem>
-                )}
               </Menu>
+              <input
+                ref={ipynbUploadRef}
+                type="file"
+                accept=".ipynb,application/x-ipynb+json,application/json"
+                aria-label="Upload .ipynb file"
+                style={{ display: 'none' }}
+                onChange={handleImportIpynb}
+              />
 
-              <Button size="small" onClick={(e) => setEditMenuAnchor(e.currentTarget)} sx={{ minWidth: 0, px: 1, py: 0.15, textTransform: 'none', fontSize: '0.76rem', color: '#3c4043' }}>
+              <Button size="small" onClick={(e) => setEditMenuAnchor(e.currentTarget)} sx={{ minWidth: 0, px: 0.9, py: 0.1, textTransform: 'none', fontSize: '0.76rem', color: '#e8eaed', '&:hover': { bgcolor: '#2d2f31' } }}>
                 Edit
               </Button>
               <Menu anchorEl={editMenuAnchor} open={Boolean(editMenuAnchor)} onClose={() => setEditMenuAnchor(null)}>
@@ -358,7 +732,7 @@ export default function LectureScribeNotebook({
                 </MenuItem>
               </Menu>
 
-              <Button size="small" onClick={(e) => setInsertMenuAnchor(e.currentTarget)} sx={{ minWidth: 0, px: 1, py: 0.15, textTransform: 'none', fontSize: '0.76rem', color: '#3c4043' }}>
+              <Button size="small" onClick={(e) => setInsertMenuAnchor(e.currentTarget)} sx={{ minWidth: 0, px: 0.9, py: 0.1, textTransform: 'none', fontSize: '0.76rem', color: '#e8eaed', '&:hover': { bgcolor: '#2d2f31' } }}>
                 Insert
               </Button>
               <Menu anchorEl={insertMenuAnchor} open={Boolean(insertMenuAnchor)} onClose={() => setInsertMenuAnchor(null)}>
@@ -370,7 +744,7 @@ export default function LectureScribeNotebook({
                 </MenuItem>
               </Menu>
 
-              <Button size="small" onClick={(e) => setRuntimeMenuAnchor(e.currentTarget)} sx={{ minWidth: 0, px: 1, py: 0.15, textTransform: 'none', fontSize: '0.76rem', color: '#3c4043' }}>
+              <Button size="small" onClick={(e) => setRuntimeMenuAnchor(e.currentTarget)} sx={{ minWidth: 0, px: 0.9, py: 0.1, textTransform: 'none', fontSize: '0.76rem', color: '#e8eaed', '&:hover': { bgcolor: '#2d2f31' } }}>
                 Runtime
               </Button>
               <Menu anchorEl={runtimeMenuAnchor} open={Boolean(runtimeMenuAnchor)} onClose={() => setRuntimeMenuAnchor(null)}>
@@ -389,21 +763,28 @@ export default function LectureScribeNotebook({
           </Box>
         </Box>
 
-        {/* Right Header Controls: Connected Status + Download .ipynb */}
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25 }}>
-          <Chip
+        {/* Right Header Controls: Download PDF + Download .ipynb + AI Toggle */}
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+          <Button
+            variant="outlined"
             size="small"
-            icon={<CheckCircle2 size={13} color="#188038" />}
-            label="Python 3 • Connected"
+            disabled={exportingPdf || loading || !sessionId}
+            onClick={handleExportPdf}
+            startIcon={exportingPdf ? <CircularProgress size={13} color="inherit" /> : <FileText size={14} />}
+            aria-label="Download PDF"
             sx={{
-              height: 28,
-              bgcolor: '#e6f4ea',
-              color: '#137333',
-              fontWeight: 700,
-              fontSize: '0.73rem',
-              border: '1px solid #ceead6'
+              textTransform: 'none',
+              fontWeight: 600,
+              fontSize: '0.75rem',
+              color: '#e8eaed',
+              borderColor: '#5f6368',
+              borderRadius: '18px',
+              px: 1.6,
+              '&:hover': { bgcolor: '#2d2f31', borderColor: '#9aa0a6' }
             }}
-          />
+          >
+            {exportingPdf ? 'Building PDF…' : 'Download PDF'}
+          </Button>
           <Button
             variant="contained"
             size="small"
@@ -414,31 +795,123 @@ export default function LectureScribeNotebook({
             sx={{
               textTransform: 'none',
               fontWeight: 700,
-              fontSize: '0.76rem',
+              fontSize: '0.75rem',
               bgcolor: '#1a73e8',
-              '&:hover': { bgcolor: '#1557b0' },
-              borderRadius: 1.5,
+              '&:hover': { bgcolor: '#1b66c9' },
+              borderRadius: '18px',
               px: 1.8
             }}
           >
             {downloadingIpynb ? 'Building .ipynb…' : 'Download .ipynb'}
           </Button>
+          <Button
+            variant={aiOpen ? 'contained' : 'outlined'}
+            size="small"
+            onClick={() => setAiOpen((v) => !v)}
+            startIcon={<Sparkles size={14} />}
+            aria-label="Toggle AI Assistant"
+            sx={{
+              textTransform: 'none',
+              fontWeight: 700,
+              fontSize: '0.75rem',
+              borderRadius: '18px',
+              px: 1.5,
+              ...(aiOpen
+                ? { bgcolor: '#303134', color: '#8ab4f8', border: '1px solid #5f6368', '&:hover': { bgcolor: '#3c4043' } }
+                : { color: '#8ab4f8', borderColor: '#5f6368', '&:hover': { bgcolor: '#2d2f31' } })
+            }}
+          >
+            AI Assistant
+          </Button>
+          <Tooltip title={isChromeCollapsed ? 'Show navigation header' : 'Hide navigation header'}>
+            <IconButton
+              size="small"
+              onClick={toggleOuterHeader}
+              aria-label={isChromeCollapsed ? 'Show navigation header' : 'Hide navigation header'}
+              sx={{
+                color: '#9aa0a6',
+                border: '1px solid #3c4043',
+                borderRadius: '8px',
+                p: 0.55,
+                '&:hover': { color: '#e8eaed', bgcolor: '#2d2f31', borderColor: '#5f6368' }
+              }}
+            >
+              {isChromeCollapsed ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
+            </IconButton>
+          </Tooltip>
         </Box>
       </Box>
 
-      {/* BODY: COLAB LEFT ICON RAIL + OPTIONAL TOC SIDEBAR + CENTERED NOTEBOOK CANVAS */}
-      <Box sx={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
-        {/* Left Vertical Icon Rail (44px, Google Colab signature) */}
+      {/* GOOGLE COLAB SUB-TOOLBAR (ROW 2: + Code | + Text | Run all ... Python 3 Connected) */}
+      <Box
+        sx={{
+          bgcolor: '#181a1b',
+          px: 2,
+          py: 0.6,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 1
+        }}
+      >
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+          <Button
+            size="small"
+            startIcon={<Plus size={14} />}
+            onClick={() => editorRef.current?.addCell('code')}
+            sx={{ textTransform: 'none', fontSize: '0.78rem', fontWeight: 600, color: '#e8eaed', px: 1.2, '&:hover': { bgcolor: '#2d2f31' } }}
+          >
+            Code
+          </Button>
+          <Button
+            size="small"
+            startIcon={<Plus size={14} />}
+            onClick={() => editorRef.current?.addCell('markdown')}
+            sx={{ textTransform: 'none', fontSize: '0.78rem', fontWeight: 600, color: '#e8eaed', px: 1.2, '&:hover': { bgcolor: '#2d2f31' } }}
+          >
+            Text
+          </Button>
+          <Divider orientation="vertical" flexItem sx={{ borderColor: '#3c4043', height: 18, my: 'auto', mx: 0.5 }} />
+          <Button
+            size="small"
+            startIcon={<Play size={13} />}
+            onClick={() => editorRef.current?.runAll()}
+            sx={{ textTransform: 'none', fontSize: '0.78rem', fontWeight: 600, color: '#e8eaed', px: 1.2, '&:hover': { bgcolor: '#2d2f31' } }}
+          >
+            Run all
+          </Button>
+        </Box>
+
+        <Chip
+          size="small"
+          icon={<CheckCircle2 size={13} color="#81c995" />}
+          label="Python 3 • Connected"
+          sx={{
+            height: 24,
+            bgcolor: '#282a2c',
+            color: '#e8eaed',
+            fontWeight: 600,
+            fontSize: '0.72rem',
+            border: '1px solid #3c4043'
+          }}
+        />
+      </Box>
+
+      {/* MAIN WORKSPACE: LEFT DARK ICON RAIL + ROUNDED NOTEBOOK CARD + ROUNDED GEMINI/AI CARD */}
+      <Box sx={{ flex: 1, display: 'flex', overflow: 'hidden', p: 1, gap: 1, bgcolor: '#131314' }}>
+        {/* Left Vertical Icon Rail (Google Colab Dark Pill Rail) */}
         <Box
           sx={{
             width: 44,
-            bgcolor: '#ffffff',
-            borderRight: '1px solid #dadce0',
+            bgcolor: '#202124',
+            border: '1px solid #2d2f31',
+            borderRadius: '12px',
             display: 'flex',
             flexDirection: 'column',
             alignItems: 'center',
             py: 1.5,
-            gap: 1,
+            gap: 1.25,
             flexShrink: 0
           }}
         >
@@ -447,7 +920,7 @@ export default function LectureScribeNotebook({
               size="small"
               onClick={() => setTocOpen((v) => !v)}
               aria-label="Toggle Table of Contents"
-              sx={{ color: tocOpen ? '#1a73e8' : '#5f6368', bgcolor: tocOpen ? 'rgba(26,115,232,0.1)' : 'transparent' }}
+              sx={{ color: tocOpen ? '#8ab4f8' : '#e8eaed', bgcolor: tocOpen ? 'rgba(138,180,248,0.14)' : 'transparent' }}
             >
               <List size={18} />
             </IconButton>
@@ -457,7 +930,7 @@ export default function LectureScribeNotebook({
               size="small"
               onClick={() => editorRef.current?.toggleFiles()}
               aria-label="Open Workspace Files"
-              sx={{ color: '#5f6368' }}
+              sx={{ color: '#e8eaed' }}
             >
               <FolderOpen size={18} />
             </IconButton>
@@ -467,9 +940,19 @@ export default function LectureScribeNotebook({
               size="small"
               onClick={() => editorRef.current?.runAll()}
               aria-label="Rail Run All"
-              sx={{ color: '#188038' }}
+              sx={{ color: '#81c995' }}
             >
               <Play size={18} />
+            </IconButton>
+          </Tooltip>
+          <Tooltip title="Restart runtime" placement="right">
+            <IconButton
+              size="small"
+              onClick={() => editorRef.current?.restartKernel()}
+              aria-label="Rail Restart Runtime"
+              sx={{ color: '#9aa0a6' }}
+            >
+              <RotateCcw size={17} />
             </IconButton>
           </Tooltip>
         </Box>
@@ -480,18 +963,19 @@ export default function LectureScribeNotebook({
             data-testid="colab-toc-sidebar"
             sx={{
               width: 220,
-              bgcolor: '#ffffff',
-              borderRight: '1px solid #dadce0',
+              bgcolor: '#202124',
+              border: '1px solid #2d2f31',
+              borderRadius: '12px',
               p: 1.5,
               overflowY: 'auto',
               flexShrink: 0
             }}
           >
-            <Typography variant="caption" sx={{ fontWeight: 800, color: '#3c4043', display: 'block', mb: 1 }}>
+            <Typography variant="caption" sx={{ fontWeight: 800, color: '#9aa0a6', display: 'block', mb: 1 }}>
               TABLE OF CONTENTS
             </Typography>
             {tocHeadings.length === 0 ? (
-              <Typography variant="caption" sx={{ color: '#5f6368' }}>
+              <Typography variant="caption" sx={{ color: '#9aa0a6' }}>
                 Add Markdown headings (# Section) to populate the outline.
               </Typography>
             ) : (
@@ -503,7 +987,7 @@ export default function LectureScribeNotebook({
                     display: 'block',
                     pl: (h.level - 1) * 1.2,
                     py: 0.4,
-                    color: '#202124',
+                    color: '#e8eaed',
                     fontWeight: h.level === 1 ? 700 : 500,
                     fontSize: '0.76rem'
                   }}
@@ -515,87 +999,436 @@ export default function LectureScribeNotebook({
           </Box>
         )}
 
-        {/* Centered Colab Notebook Canvas */}
-        <Box sx={{ flex: 1, overflowY: 'auto', p: { xs: 2, md: 3 } }}>
+        {/* Rounded Dark Colab Notebook Canvas */}
+        <Box
+          ref={canvasRef}
+          data-testid="lecturescribe-notebook-canvas"
+          sx={{
+            flex: 1,
+            bgcolor: '#202124',
+            border: '1px solid #2d2f31',
+            borderRadius: '12px',
+            overflowY: 'auto',
+            overflowAnchor: 'none',
+            overscrollBehavior: 'auto',
+            p: { xs: 2, md: 3 }
+          }}
+        >
           {errorMsg && (
-            <Alert severity="error" onClose={() => setErrorMsg(null)} sx={{ maxWidth: 920, mx: 'auto', mb: 2 }}>
+            <Alert severity="error" onClose={() => setErrorMsg(null)} sx={{ maxWidth: 1240, mx: 'auto', mb: 2 }}>
               {errorMsg}
             </Alert>
           )}
           {statusNotice && (
-            <Alert severity="success" onClose={() => setStatusNotice(null)} sx={{ maxWidth: 920, mx: 'auto', mb: 2 }}>
+            <Alert severity="success" onClose={() => setStatusNotice(null)} sx={{ maxWidth: 1240, mx: 'auto', mb: 2 }}>
               {statusNotice}
             </Alert>
           )}
 
           {loading ? (
             <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', py: 12, gap: 1.5 }}>
-              <CircularProgress size={28} sx={{ color: '#e37400' }} />
-              <Typography variant="body2" sx={{ color: '#5f6368', fontWeight: 600 }}>
-                Connecting to Python 3 Runtime…
+              <CircularProgress size={28} sx={{ color: '#f9ab00' }} />
+              <Typography variant="body2" sx={{ color: '#9aa0a6', fontWeight: 600 }}>
+                Loading notebook workspace…
               </Typography>
             </Box>
           ) : (
-            <>
-              <ColabNotebookEditor
-                ref={editorRef}
-                courseSlug={courseSlug}
-                sessionId={sessionId}
-                title={title}
-                draftMarkdown={draftMarkdown}
-                notebookJson={notebookJson}
-                userEmail={userEmail}
-                userName={userName}
-                palette={palette}
-                onNotebookChange={(nbObj, syncedMd) => {
-                  setNotebookJson(nbObj);
-                  setDraftMarkdown(syncedMd);
-                }}
-                onSubmittedToLms={() => {
-                  if (onAssignmentUpdated) onAssignmentUpdated();
-                }}
-              />
-
-              {/* Colab-style Bottom + Code / + Text Quick Insert Bar */}
-              <Box sx={{ maxWidth: 920, mx: 'auto', mt: 2, display: 'flex', justifyContent: 'center', gap: 1.5 }}>
-                <Button
-                  size="small"
-                  variant="outlined"
-                  startIcon={<Plus size={14} />}
-                  onClick={() => editorRef.current?.addCell('code')}
-                  sx={{
-                    textTransform: 'none',
-                    fontWeight: 700,
-                    fontSize: '0.76rem',
-                    bgcolor: '#ffffff',
-                    color: '#3c4043',
-                    borderColor: '#dadce0',
-                    '&:hover': { bgcolor: '#f1f3f4', borderColor: '#bdc1c6' }
-                  }}
-                >
-                  + Code
-                </Button>
-                <Button
-                  size="small"
-                  variant="outlined"
-                  startIcon={<Plus size={14} />}
-                  onClick={() => editorRef.current?.addCell('markdown')}
-                  sx={{
-                    textTransform: 'none',
-                    fontWeight: 700,
-                    fontSize: '0.76rem',
-                    bgcolor: '#ffffff',
-                    color: '#3c4043',
-                    borderColor: '#dadce0',
-                    '&:hover': { bgcolor: '#f1f3f4', borderColor: '#bdc1c6' }
-                  }}
-                >
-                  + Text
-                </Button>
-              </Box>
-            </>
+            <ColabNotebookEditor
+              ref={editorRef}
+              courseSlug={courseSlug}
+              sessionId={sessionId}
+              title={title}
+              draftMarkdown={draftMarkdown}
+              notebookJson={notebookJson}
+              userEmail={userEmail}
+              userName={userName}
+              colabDark={true}
+              hideToolbar={true}
+              palette={palette}
+              selectedModel={selectedModel}
+              onNotebookChange={(nbObj, syncedMd) => {
+                setNotebookJson(nbObj);
+                setDraftMarkdown(syncedMd);
+              }}
+              onSubmittedToLms={() => {
+                if (onAssignmentUpdated) onAssignmentUpdated();
+              }}
+            />
           )}
         </Box>
+
+        {/* GOOGLE COLAB-STYLE RIGHT DARK AI ASSISTANT PANEL */}
+        {aiOpen && (
+          <>
+            <Box
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize AI Assistant panel"
+              onMouseDown={handleStartResizeAiPanel}
+              sx={{
+                display: { xs: 'none', md: 'flex' },
+                width: '8px',
+                cursor: 'col-resize',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+                '&:hover > div': { bgcolor: '#8ab4f8' }
+              }}
+            >
+              <Box sx={{ width: '3px', height: '42px', borderRadius: '99px', bgcolor: '#3c4043', transition: 'background-color 0.15s' }} />
+            </Box>
+            <Box
+              data-testid="colab-ai-assistant-panel"
+              sx={{
+                width: { xs: '100%', md: `${aiPanelWidth}px` },
+                maxWidth: { xs: '100%', md: '55vw' },
+                bgcolor: '#202124',
+                border: '1px solid #2d2f31',
+                borderRadius: '12px',
+                display: 'flex',
+                flexDirection: 'column',
+                flexShrink: 0,
+                overflow: 'hidden'
+              }}
+            >
+            <Box
+              sx={{
+                px: 2,
+                py: 1.25,
+                borderBottom: '1px solid #2d2f31',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between'
+              }}
+            >
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.85 }}>
+                <Sparkles size={15} color="#818cf8" />
+                <Typography variant="subtitle2" sx={{ fontWeight: 700, color: '#e8eaed', fontSize: '0.88rem' }}>
+                  LectureScribe Co-Pilot
+                </Typography>
+              </Box>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                {aiMessages.length > 0 && (
+                  <Tooltip title="Clear chat history">
+                    <IconButton size="small" onClick={handleClearAiChat} aria-label="Clear AI Chat" sx={{ color: '#9aa0a6', '&:hover': { color: '#e8eaed' } }}>
+                      <Eraser size={14} />
+                    </IconButton>
+                  </Tooltip>
+                )}
+                <IconButton size="small" onClick={() => setAiOpen(false)} aria-label="Close AI Assistant" sx={{ color: '#9aa0a6', '&:hover': { color: '#e8eaed' } }}>
+                  <X size={16} />
+                </IconButton>
+              </Box>
+            </Box>
+
+            {/* Chat Messages / Course-Grounded Welcome */}
+            <Box
+              ref={aiChatListRef}
+              sx={{ flex: 1, overflowY: 'auto', px: 2, py: 1.5, display: 'flex', flexDirection: 'column', gap: 1.5 }}
+            >
+              {aiMessages.length === 0 && (
+                <Box sx={{ my: 'auto', display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: 1.25, py: 4 }}>
+                  <Typography
+                    sx={{
+                      fontSize: '1.35rem',
+                      fontWeight: 700,
+                      color: '#f1f5f9'
+                    }}
+                  >
+                    Hi {firstName}, ready to code?
+                  </Typography>
+                  <Typography variant="caption" sx={{ color: '#94a3b8', mb: 1, maxWidth: 260, lineHeight: 1.5 }}>
+                    Grounded in <strong>{courseName}</strong> lectures and your uploaded workspace datasets.
+                  </Typography>
+                  {[
+                    'Explore uploaded lab CSV & summary statistics',
+                    'Create an 80/20 train-test split & baseline model',
+                    'Plot evaluation metrics & bias-variance curve'
+                  ].map((chipPrompt) => (
+                    <Button
+                      key={chipPrompt}
+                      size="small"
+                      variant="outlined"
+                      onClick={() => handleSendAiPrompt(chipPrompt)}
+                      sx={{
+                        textTransform: 'none',
+                        fontSize: '0.75rem',
+                        color: '#e2e8f0',
+                        borderColor: '#475569',
+                        borderRadius: '10px',
+                        px: 1.75,
+                        py: 0.6,
+                        width: '100%',
+                        justifyContent: 'flex-start',
+                        textAlign: 'left',
+                        '&:hover': { bgcolor: '#2d2f31', borderColor: '#818cf8' }
+                      }}
+                    >
+                      {chipPrompt}
+                    </Button>
+                  ))}
+                </Box>
+              )}
+
+              {aiMessages.map((msg, idx) => {
+                const structuredActions = Array.isArray(msg.actions) && msg.actions.length > 0
+                  ? msg.actions
+                  : (msg.code
+                      ? [{ type: 'insert_code', title: 'Insert Python Cell', content: msg.code }]
+                      : extractPythonBlocks(msg.content).map((c) => ({ type: 'insert_code', title: 'Insert Python Cell', content: c })));
+                return (
+                  <Box
+                    key={idx}
+                    sx={{
+                      alignSelf: msg.role === 'user' ? 'flex-end' : 'stretch',
+                      maxWidth: msg.role === 'user' ? '88%' : '100%',
+                      bgcolor: msg.role === 'user' ? '#303134' : '#282a2c',
+                      color: '#e8eaed',
+                      border: '1px solid #3c4043',
+                      borderRadius: '12px',
+                      p: 1.25,
+                      fontSize: '0.8rem',
+                      '& .katex': { color: '#e8eaed', fontSize: '0.94em' },
+                      '& .katex-display': { overflowX: 'auto', overflowY: 'hidden', my: 0.75 }
+                    }}
+                  >
+                    {msg.role !== 'user' && (msg.response_time_ms || msg.responseTimeMs || msg.model_used || msg.request_id) && (
+                      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 0.75, flexWrap: 'wrap' }}>
+                        <Typography variant="caption" sx={{ color: '#9aa0a6', fontWeight: 700, fontSize: '0.7rem' }}>
+                          {msg.model_used ? `Co-Pilot · ${msg.model_used}` : 'Co-Pilot'}
+                        </Typography>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexWrap: 'wrap' }}>
+                          <ResponseIdBadge
+                            id={msg.request_id}
+                            style={{
+                              color: '#cbd5e1',
+                              background: 'rgba(148, 163, 184, 0.12)',
+                              borderColor: 'rgba(148, 163, 184, 0.28)'
+                            }}
+                          />
+                          <ResponseTimeBadge
+                            ms={msg.response_time_ms || msg.responseTimeMs}
+                            style={{
+                              color: '#cbd5e1',
+                              background: 'rgba(148, 163, 184, 0.14)',
+                              borderColor: 'rgba(148, 163, 184, 0.28)'
+                            }}
+                          />
+                        </Box>
+                      </Box>
+                    )}
+                    <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
+                      {sanitizeMarkdownMath(msg.content)}
+                    </ReactMarkdown>
+                    {structuredActions.length > 1 && (
+                      <Box sx={{ display: 'flex', gap: 0.75, flexWrap: 'wrap', mt: 1, mb: 0.5, pb: 0.75, borderBottom: '1px solid #3c4043' }}>
+                        <Button
+                          size="small"
+                          variant="contained"
+                          startIcon={appliedActions[`${idx}-all`] ? <CheckCircle2 size={12} /> : <Plus size={12} />}
+                          onClick={() => handleApplyAllChatActions(structuredActions, idx, false)}
+                          aria-label="Insert All AI Cells"
+                          sx={{
+                            textTransform: 'none',
+                            fontSize: '0.73rem',
+                            fontWeight: 700,
+                            py: 0.3,
+                            bgcolor: appliedActions[`${idx}-all`] ? '#059669' : '#1a73e8',
+                            '&:hover': { bgcolor: appliedActions[`${idx}-all`] ? '#047857' : '#1b66c9' }
+                          }}
+                        >
+                          {appliedActions[`${idx}-all`] ? `Inserted All (${structuredActions.length})` : `Insert All (${structuredActions.length} cells)`}
+                        </Button>
+                        {structuredActions.some((a) => a.type !== 'insert_markdown') && (
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            startIcon={<Play size={11} />}
+                            onClick={() => handleApplyAllChatActions(structuredActions, idx, true)}
+                            aria-label="Insert All and Run"
+                            sx={{
+                              textTransform: 'none',
+                              fontSize: '0.73rem',
+                              fontWeight: 700,
+                              py: 0.3,
+                              color: '#8ab4f8',
+                              borderColor: '#3c4043',
+                              '&:hover': { bgcolor: '#303134', borderColor: '#8ab4f8' }
+                            }}
+                          >
+                            Insert All & Run
+                          </Button>
+                        )}
+                      </Box>
+                    )}
+                    {structuredActions.map((act, aIdx) => {
+                      const actionKey = `${idx}-${aIdx}`;
+                      const isApplied = !!appliedActions[actionKey];
+                      const isReplace = act.type === 'replace_cell' && typeof act.cell_index === 'number';
+                      const isMd = act.type === 'insert_markdown';
+                      const primaryLabel = isApplied
+                        ? 'Applied'
+                        : isReplace
+                          ? `Apply to Cell #${act.cell_index + 1}`
+                          : isMd
+                            ? 'Insert Markdown Cell'
+                            : 'Insert into Notebook';
+                      return (
+                        <Box key={aIdx} sx={{ mt: 1 }}>
+                          {act.title && (
+                            <Typography variant="caption" sx={{ display: 'block', color: '#9aa0a6', fontWeight: 700, mb: 0.4, fontSize: '0.72rem' }}>
+                              {act.title}
+                            </Typography>
+                          )}
+                          <Box
+                            component="pre"
+                            sx={{
+                              m: 0,
+                              p: 1,
+                              borderRadius: 1,
+                              bgcolor: '#131314',
+                              color: '#e8eaed',
+                              border: '1px solid #3c4043',
+                              fontFamily: 'Consolas, Monaco, "Courier New", monospace',
+                              fontSize: '0.74rem',
+                              overflowX: 'auto'
+                            }}
+                          >
+                            <code>{act.content}</code>
+                          </Box>
+                          <Box sx={{ display: 'flex', gap: 0.75, flexWrap: 'wrap', mt: 0.75 }}>
+                            <Button
+                              size="small"
+                              variant="contained"
+                              startIcon={isApplied ? <CheckCircle2 size={12} /> : <Plus size={12} />}
+                              onClick={() => handleApplyChatAction(act, actionKey, false)}
+                              aria-label="Insert AI Code Cell"
+                              sx={{
+                                textTransform: 'none',
+                                fontSize: '0.72rem',
+                                fontWeight: 700,
+                                py: 0.25,
+                                bgcolor: isApplied ? '#059669' : '#1a73e8',
+                                '&:hover': { bgcolor: isApplied ? '#047857' : '#1b66c9' }
+                              }}
+                            >
+                              {primaryLabel}
+                            </Button>
+                            {!isMd && (
+                              <Button
+                                size="small"
+                                variant="outlined"
+                                startIcon={<Play size={11} />}
+                                onClick={() => handleApplyChatAction(act, actionKey, true)}
+                                aria-label={isReplace ? 'Apply and Run Cell' : 'Insert and Run Cell'}
+                                sx={{
+                                  textTransform: 'none',
+                                  fontSize: '0.72rem',
+                                  fontWeight: 700,
+                                  py: 0.25,
+                                  color: '#8ab4f8',
+                                  borderColor: '#3c4043',
+                                  '&:hover': { bgcolor: '#303134', borderColor: '#8ab4f8' }
+                                }}
+                              >
+                                {isReplace ? 'Apply & Run' : 'Insert & Run'}
+                              </Button>
+                            )}
+                          </Box>
+                        </Box>
+                      );
+                    })}
+                  </Box>
+                );
+              })}
+
+              {aiSending && (
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, color: '#9aa0a6', fontSize: '0.76rem' }}>
+                  <CircularProgress size={14} sx={{ color: '#8ab4f8' }} />
+                  <span>Thinking with notebook context…</span>
+                </Box>
+              )}
+              <div ref={aiChatBottomRef} />
+            </Box>
+
+            {/* Bottom Colab Dark Rounded Prompt Box */}
+            <Box
+              component="form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSendAiPrompt();
+              }}
+              sx={{
+                m: 1.5,
+                p: 1.25,
+                bgcolor: '#282a2c',
+                border: '1px solid #3c4043',
+                borderRadius: '12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 1
+              }}
+            >
+              <textarea
+                aria-label="Ask Colab AI Assistant"
+                placeholder="Paste an assignment or ask what to build, explain, or debug… (Enter to send, Shift+Enter for newline)"
+                rows={3}
+                value={aiInput}
+                onChange={(e) => setAiInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    handleSendAiPrompt();
+                  }
+                }}
+                disabled={aiSending}
+                style={{
+                  width: '100%',
+                  minHeight: '64px',
+                  maxHeight: '220px',
+                  resize: 'vertical',
+                  background: 'transparent',
+                  color: '#e8eaed',
+                  border: 'none',
+                  fontSize: '0.84rem',
+                  lineHeight: 1.45,
+                  fontFamily: 'inherit',
+                  outline: 'none'
+                }}
+              />
+              <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+                  <Typography variant="caption" sx={{ color: '#9aa0a6', fontSize: '0.7rem' }}>
+                    {courseName}
+                  </Typography>
+                  {selectedModel && (
+                    <Chip
+                      size="small"
+                      label={lastFallbackUsed ? `${selectedModel} (failover)` : selectedModel}
+                      sx={{
+                        height: 18,
+                        fontSize: '0.66rem',
+                        fontWeight: 700,
+                        bgcolor: lastFallbackUsed ? 'rgba(245, 158, 11, 0.16)' : 'rgba(138, 180, 248, 0.14)',
+                        color: lastFallbackUsed ? '#fbbf24' : '#8ab4f8'
+                      }}
+                    />
+                  )}
+                </Box>
+                <IconButton
+                  type="submit"
+                  size="small"
+                  disabled={aiSending || !aiInput.trim()}
+                  aria-label="Send AI prompt"
+                  sx={{ color: aiInput.trim() ? '#8ab4f8' : '#5f6368', p: 0.4 }}
+                >
+                  <Send size={16} />
+                </IconButton>
+              </Box>
+            </Box>
+          </Box>
+          </>
+        )}
       </Box>
     </Box>
   );

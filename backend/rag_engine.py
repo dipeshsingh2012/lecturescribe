@@ -468,6 +468,65 @@ class Llama3PineconeRAGStore:
         }
     ]
 
+    @staticmethod
+    def _build_openai_compat_candidates(gemini_key: str, groq_key: str) -> List[Dict[str, str]]:
+        """Build ordered Gemini/Groq OpenAI-compatible chat completion candidate specs."""
+        candidates: List[Dict[str, str]] = []
+        if gemini_key:
+            for gem_m, gem_disp in [
+                ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+                ("gemini-flash-lite-latest", "Gemini Flash Lite Latest"),
+                ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"),
+            ]:
+                candidates.append({
+                    "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                    "auth_header": f"Bearer {gemini_key}",
+                    "model_name": gem_m,
+                    "display": f"{gem_disp} (OpenAI API)",
+                })
+        if groq_key:
+            for groq_m, groq_disp in [
+                ("openai/gpt-oss-120b", "Groq GPT-OSS 120B"),
+                ("qwen/qwen3.8-27b", "Groq Qwen 3.8 27B"),
+                ("openai/gpt-oss-20b", "Groq GPT-OSS 20B"),
+            ]:
+                candidates.append({
+                    "endpoint": "https://api.groq.com/openai/v1/chat/completions",
+                    "auth_header": f"Bearer {groq_key}",
+                    "model_name": groq_m,
+                    "display": groq_disp,
+                })
+        return candidates
+
+    @staticmethod
+    def _format_cross_lecture_matches(
+        matches: List[Dict[str, Any]],
+        top_k: int,
+        citations: List[Dict[str, Any]],
+    ) -> str:
+        """Append standardized cross-lecture citations and serialize tool result JSON."""
+        out: List[Dict[str, Any]] = []
+        for item in matches[:top_k]:
+            st = item.get("timestamp", "00:00")
+            txt = item.get("text", "")
+            vid_item = item.get("video_id", "")
+            title_item = item.get("video_title", "Lecture")
+            citations.append({
+                "video_id": vid_item,
+                "video_title": title_item,
+                "timestamp": st,
+                "end_time": st,
+                "text": f"[{title_item}] {txt[:120]}...",
+                "cross_lecture": True,
+            })
+            out.append({
+                "video_id": vid_item,
+                "lecture_title": title_item,
+                "timestamp": f"[{st}]",
+                "text": txt,
+            })
+        return json.dumps(out)
+
     def execute_tool(
         self,
         tool_name: str,
@@ -754,27 +813,7 @@ class Llama3PineconeRAGStore:
                 except Exception as e:
                     print(f"⚠️ [Cross-Lecture PostgreSQL Notice]: {e}")
 
-            out = []
-            for item in course_matches[:top_k]:
-                st = item.get("timestamp", "00:00")
-                txt = item.get("text", "")
-                vid_item = item.get("video_id", "")
-                title_item = item.get("video_title", "Lecture")
-                citations.append({
-                    "video_id": vid_item,
-                    "video_title": title_item,
-                    "timestamp": st,
-                    "end_time": st,
-                    "text": f"[{title_item}] {txt[:120]}...",
-                    "cross_lecture": True
-                })
-                out.append({
-                    "video_id": vid_item,
-                    "lecture_title": title_item,
-                    "timestamp": f"[{st}]",
-                    "text": txt
-                })
-            return json.dumps(out), citations, web_sources
+            return self._format_cross_lecture_matches(course_matches, top_k, citations), citations, web_sources
 
         elif tool_name == "search_web_context":
             sq = str(arguments.get("search_query", "")).strip()
@@ -904,27 +943,7 @@ class Llama3PineconeRAGStore:
                                             break
 
             # Format results and generate citations
-            out = []
-            for item in course_matches[:top_k]:
-                vid_item = item["video_id"]
-                title_item = item["video_title"]
-                st = item["timestamp"]
-                txt = item["text"]
-                citations.append({
-                    "video_id": vid_item,
-                    "video_title": title_item,
-                    "timestamp": st,
-                    "end_time": st,
-                    "text": f"[{title_item}] {txt[:120]}...",
-                    "cross_lecture": True
-                })
-                out.append({
-                    "video_id": vid_item,
-                    "lecture_title": title_item,
-                    "timestamp": f"[{st}]",
-                    "text": txt
-                })
-            return json.dumps(out), citations
+            return self._format_cross_lecture_matches(course_matches, top_k, citations), citations
 
         elif tool_name == "search_course_summaries":
             query = str(arguments.get("query", "")).strip().lower()
@@ -1180,38 +1199,7 @@ class Llama3PineconeRAGStore:
         gemini_key = os.getenv("GEMINI_API_KEY", "")
         groq_key = os.getenv("GROQ_API_KEY", "")
 
-        candidates = []
-        if gemini_key:
-            for gem_m, gem_disp in [
-                ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-                ("gemini-flash-lite-latest", "Gemini Flash Lite Latest"),
-                ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"),
-            ]:
-                candidates.append({
-                    "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                    "auth_header": f"Bearer {gemini_key}",
-                    "model_name": gem_m,
-                    "display": f"{gem_disp} (OpenAI API)"
-                })
-        if groq_key:
-            candidates.append({
-                "endpoint": "https://api.groq.com/openai/v1/chat/completions",
-                "auth_header": f"Bearer {groq_key}",
-                "model_name": "openai/gpt-oss-120b",
-                "display": "Groq GPT-OSS 120B"
-            })
-            candidates.append({
-                "endpoint": "https://api.groq.com/openai/v1/chat/completions",
-                "auth_header": f"Bearer {groq_key}",
-                "model_name": "qwen/qwen3.8-27b",
-                "display": "Groq Qwen 3.8 27B"
-            })
-            candidates.append({
-                "endpoint": "https://api.groq.com/openai/v1/chat/completions",
-                "auth_header": f"Bearer {groq_key}",
-                "model_name": "openai/gpt-oss-20b",
-                "display": "Groq GPT-OSS 20B"
-            })
+        candidates = self._build_openai_compat_candidates(gemini_key, groq_key)
 
         if not candidates:
             raise RuntimeError("No active LLM keys (GROQ_API_KEY or GEMINI_API_KEY) found.")
@@ -1635,38 +1623,7 @@ class Llama3PineconeRAGStore:
         gemini_key = os.getenv("GEMINI_API_KEY", "")
         groq_key = os.getenv("GROQ_API_KEY", "")
 
-        candidates = []
-        if gemini_key:
-            for gem_m, gem_disp in [
-                ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-                ("gemini-flash-lite-latest", "Gemini Flash Lite Latest"),
-                ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"),
-            ]:
-                candidates.append({
-                    "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                    "auth_header": f"Bearer {gemini_key}",
-                    "model_name": gem_m,
-                    "display": f"{gem_disp} (OpenAI API)"
-                })
-        if groq_key:
-            candidates.append({
-                "endpoint": "https://api.groq.com/openai/v1/chat/completions",
-                "auth_header": f"Bearer {groq_key}",
-                "model_name": "openai/gpt-oss-120b",
-                "display": "Groq GPT-OSS 120B"
-            })
-            candidates.append({
-                "endpoint": "https://api.groq.com/openai/v1/chat/completions",
-                "auth_header": f"Bearer {groq_key}",
-                "model_name": "qwen/qwen3.8-27b",
-                "display": "Groq Qwen 3.8 27B"
-            })
-            candidates.append({
-                "endpoint": "https://api.groq.com/openai/v1/chat/completions",
-                "auth_header": f"Bearer {groq_key}",
-                "model_name": "openai/gpt-oss-20b",
-                "display": "Groq GPT-OSS 20B"
-            })
+        candidates = self._build_openai_compat_candidates(gemini_key, groq_key)
 
         stream_succeeded = False
         last_error = None
@@ -1790,38 +1747,7 @@ class Llama3PineconeRAGStore:
         gemini_key = os.getenv("GEMINI_API_KEY", "")
         groq_key = os.getenv("GROQ_API_KEY", "")
 
-        candidates = []
-        if gemini_key:
-            for gem_m, gem_disp in [
-                ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-                ("gemini-flash-lite-latest", "Gemini Flash Lite Latest"),
-                ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"),
-            ]:
-                candidates.append({
-                    "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                    "auth_header": f"Bearer {gemini_key}",
-                    "model_name": gem_m,
-                    "display": f"{gem_disp} (OpenAI API)"
-                })
-        if groq_key:
-            candidates.append({
-                "endpoint": "https://api.groq.com/openai/v1/chat/completions",
-                "auth_header": f"Bearer {groq_key}",
-                "model_name": "openai/gpt-oss-120b",
-                "display": "Groq GPT-OSS 120B"
-            })
-            candidates.append({
-                "endpoint": "https://api.groq.com/openai/v1/chat/completions",
-                "auth_header": f"Bearer {groq_key}",
-                "model_name": "qwen/qwen3.8-27b",
-                "display": "Groq Qwen 3.8 27B"
-            })
-            candidates.append({
-                "endpoint": "https://api.groq.com/openai/v1/chat/completions",
-                "auth_header": f"Bearer {groq_key}",
-                "model_name": "openai/gpt-oss-20b",
-                "display": "Groq GPT-OSS 20B"
-            })
+        candidates = self._build_openai_compat_candidates(gemini_key, groq_key)
 
         if not candidates:
             raise RuntimeError("No active LLM keys (GROQ_API_KEY or GEMINI_API_KEY) found.")
@@ -2162,38 +2088,7 @@ class Llama3PineconeRAGStore:
         gemini_key = os.getenv("GEMINI_API_KEY", "")
         groq_key = os.getenv("GROQ_API_KEY", "")
 
-        candidates = []
-        if gemini_key:
-            for gem_m, gem_disp in [
-                ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-                ("gemini-flash-lite-latest", "Gemini Flash Lite Latest"),
-                ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"),
-            ]:
-                candidates.append({
-                    "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                    "auth_header": f"Bearer {gemini_key}",
-                    "model_name": gem_m,
-                    "display": f"{gem_disp} (OpenAI API)"
-                })
-        if groq_key:
-            candidates.append({
-                "endpoint": "https://api.groq.com/openai/v1/chat/completions",
-                "auth_header": f"Bearer {groq_key}",
-                "model_name": "openai/gpt-oss-120b",
-                "display": "Groq GPT-OSS 120B"
-            })
-            candidates.append({
-                "endpoint": "https://api.groq.com/openai/v1/chat/completions",
-                "auth_header": f"Bearer {groq_key}",
-                "model_name": "qwen/qwen3.8-27b",
-                "display": "Groq Qwen 3.8 27B"
-            })
-            candidates.append({
-                "endpoint": "https://api.groq.com/openai/v1/chat/completions",
-                "auth_header": f"Bearer {groq_key}",
-                "model_name": "openai/gpt-oss-20b",
-                "display": "Groq GPT-OSS 20B"
-            })
+        candidates = self._build_openai_compat_candidates(gemini_key, groq_key)
 
         stream_succeeded = False
         last_error = None
@@ -2732,12 +2627,23 @@ class Llama3PineconeRAGStore:
         # limits count both. Models whose per-minute limit is below this are skipped up front instead
         # of burning a round trip on a guaranteed HTTP 413.
         est_prompt_tokens = (len(system_prompt) + len(user_prompt)) // 4
+        prompt_chars = len(system_prompt) + len(user_prompt)
         from backend.llm_router import llm_router, TaskType
+        from backend.llm_audit import (
+            classify_exception,
+            classify_http_status,
+            extract_gemini_metadata,
+            extract_groq_metadata,
+            extract_response_headers,
+            new_request_id,
+        )
 
         candidates = llm_router.get_candidate_models(
             task_type=TaskType.COMPREHENSIVE_SUMMARY,
             est_tokens=est_prompt_tokens
         )
+        req_id = new_request_id()
+        attempt_idx = 0
 
         for model_spec in candidates:
             m_name = model_spec.name
@@ -2759,26 +2665,114 @@ class Llama3PineconeRAGStore:
                     try:
                         resp = requests.post(api_url, headers=headers, json=payload, timeout=120)
                     except Exception as e:
+                        latency_ms = max(1, int(round((time.time() - t_gem_start) * 1000)))
+                        err_status, http_code, err_type = classify_exception(e)
                         print(f"⚠️ [Gemini Summary Notice] {m_name} request error ({e})")
-                        llm_router.record_error(m_name, 500, str(e))
+                        llm_router.record_error(
+                            m_name,
+                            http_code or 500,
+                            str(e),
+                            audit_meta={
+                                "request_id": req_id,
+                                "attempt_index": attempt_idx,
+                                "task_type": TaskType.COMPREHENSIVE_SUMMARY.value,
+                                "caller": "rag_engine.generate_full_transcript_summary",
+                                "status": err_status,
+                                "error_type": err_type,
+                                "latency_ms": latency_ms,
+                                "timeout_sec": 120,
+                                "estimated_input_tokens": est_prompt_tokens,
+                                "prompt_chars": prompt_chars,
+                                "temperature": 0.2,
+                                "max_tokens": 16384,
+                                "video_id": target_video_id,
+                                "user_email": user_email,
+                            },
+                        )
+                        attempt_idx += 1
                         break
 
+                    latency_ms = max(1, int(round((time.time() - t_gem_start) * 1000)))
                     if resp.status_code == 200:
-                        candidate = (resp.json().get("candidates") or [{}])[0]
+                        resp_json = resp.json()
+                        gmeta = extract_gemini_metadata(resp_json, getattr(resp, "headers", None))
+                        candidate = (resp_json.get("candidates") or [{}])[0]
                         parts = (candidate.get("content") or {}).get("parts") or []
                         final_answer = "".join(p.get("text", "") for p in parts).strip()
                         if final_answer:
                             if candidate.get("finishReason") == "MAX_TOKENS":
                                 print(f"⚠️ [Gemini Summary Notice] {m_name} hit the output token limit; summary may be cut off.")
                             gem_dur = time.time() - t_gem_start
-                            llm_router.record_success(m_name)
+                            llm_router.record_success(
+                                m_name,
+                                audit_meta={
+                                    "request_id": req_id,
+                                    "attempt_index": attempt_idx,
+                                    "task_type": TaskType.COMPREHENSIVE_SUMMARY.value,
+                                    "caller": "rag_engine.generate_full_transcript_summary",
+                                    "latency_ms": latency_ms,
+                                    "timeout_sec": 120,
+                                    "estimated_input_tokens": est_prompt_tokens,
+                                    "prompt_chars": prompt_chars,
+                                    "response_chars": len(final_answer),
+                                    "temperature": 0.2,
+                                    "max_tokens": 16384,
+                                    "video_id": target_video_id,
+                                    "user_email": user_email,
+                                    **gmeta,
+                                },
+                            )
                             print(f"✅ [Summary Engine] Google {m_name} completed in {gem_dur:.2f}s")
                             return self._build_summary_response(final_answer, f"{m_name} (Native REST API)", title, target_video_id)
                         print(f"⚠️ [Gemini Summary Notice] {m_name} returned an empty answer (finishReason={candidate.get('finishReason')}).")
+                        llm_router.record_error(
+                            m_name,
+                            200,
+                            f"Empty answer (finishReason={candidate.get('finishReason')})",
+                            audit_meta={
+                                "request_id": req_id,
+                                "attempt_index": attempt_idx,
+                                "task_type": TaskType.COMPREHENSIVE_SUMMARY.value,
+                                "caller": "rag_engine.generate_full_transcript_summary",
+                                "status": "empty_response",
+                                "latency_ms": latency_ms,
+                                "timeout_sec": 120,
+                                "estimated_input_tokens": est_prompt_tokens,
+                                "prompt_chars": prompt_chars,
+                                "response_chars": 0,
+                                "temperature": 0.2,
+                                "max_tokens": 16384,
+                                "video_id": target_video_id,
+                                "user_email": user_email,
+                                **gmeta,
+                            },
+                        )
+                        attempt_idx += 1
                         break
 
                     print(f"⚠️ [Gemini Summary Notice] Google {m_name} returned HTTP {resp.status_code}: {resp.text[:180]}")
-                    llm_router.record_error(m_name, resp.status_code, resp.text[:150])
+                    llm_router.record_error(
+                        m_name,
+                        resp.status_code,
+                        resp.text[:150],
+                        audit_meta={
+                            "request_id": req_id,
+                            "attempt_index": attempt_idx,
+                            "task_type": TaskType.COMPREHENSIVE_SUMMARY.value,
+                            "caller": "rag_engine.generate_full_transcript_summary",
+                            "status": classify_http_status(resp.status_code),
+                            "latency_ms": latency_ms,
+                            "timeout_sec": 120,
+                            "estimated_input_tokens": est_prompt_tokens,
+                            "prompt_chars": prompt_chars,
+                            "temperature": 0.2,
+                            "max_tokens": 16384,
+                            "video_id": target_video_id,
+                            "user_email": user_email,
+                            "extra_metadata": {"headers": extract_response_headers(getattr(resp, "headers", None))},
+                        },
+                    )
+                    attempt_idx += 1
                     if resp.status_code in (429, 500, 502, 503, 504) and attempt < len(retry_delays):
                         time.sleep(retry_delays[attempt])
                         continue
@@ -2814,18 +2808,82 @@ class Llama3PineconeRAGStore:
                         json=groq_payload,
                         timeout=90
                     )
+                    latency_ms = max(1, int(round((time.time() - t_groq_start) * 1000)))
                     if r.status_code == 200:
-                        ans = r.json()["choices"][0]["message"]["content"].strip()
+                        r_json = r.json()
+                        qmeta = extract_groq_metadata(r_json, getattr(r, "headers", None))
+                        ans = r_json["choices"][0]["message"]["content"].strip()
                         groq_dur = time.time() - t_groq_start
-                        llm_router.record_success(m_name)
+                        llm_router.record_success(
+                            m_name,
+                            audit_meta={
+                                "request_id": req_id,
+                                "attempt_index": attempt_idx,
+                                "task_type": TaskType.COMPREHENSIVE_SUMMARY.value,
+                                "caller": "rag_engine.generate_full_transcript_summary",
+                                "latency_ms": latency_ms,
+                                "timeout_sec": 90,
+                                "estimated_input_tokens": est_prompt_tokens,
+                                "prompt_chars": prompt_chars,
+                                "response_chars": len(ans),
+                                "temperature": 0.2,
+                                "max_tokens": completion_budget,
+                                "video_id": target_video_id,
+                                "user_email": user_email,
+                                **qmeta,
+                            },
+                        )
                         print(f"✅ [Summary Engine] Groq {m_name} completed in {groq_dur:.2f}s")
                         return self._build_summary_response(ans, f"Groq {m_name}", title, target_video_id)
                     else:
                         print(f"⚠️ [Groq Summary Notice] Groq {m_name} returned HTTP {r.status_code}: {r.text[:180]}. Cascading...")
-                        llm_router.record_error(m_name, r.status_code, r.text[:150])
+                        llm_router.record_error(
+                            m_name,
+                            r.status_code,
+                            r.text[:150],
+                            audit_meta={
+                                "request_id": req_id,
+                                "attempt_index": attempt_idx,
+                                "task_type": TaskType.COMPREHENSIVE_SUMMARY.value,
+                                "caller": "rag_engine.generate_full_transcript_summary",
+                                "status": classify_http_status(r.status_code),
+                                "latency_ms": latency_ms,
+                                "timeout_sec": 90,
+                                "estimated_input_tokens": est_prompt_tokens,
+                                "prompt_chars": prompt_chars,
+                                "temperature": 0.2,
+                                "max_tokens": completion_budget,
+                                "video_id": target_video_id,
+                                "user_email": user_email,
+                                "extra_metadata": {"headers": extract_response_headers(getattr(r, "headers", None))},
+                            },
+                        )
                 except Exception as ge:
+                    latency_ms = max(1, int(round((time.time() - t_groq_start) * 1000)))
+                    err_status, http_code, err_type = classify_exception(ge)
                     print(f"⚠️ [Groq Summary Notice] Error with {m_name} ({ge}). Cascading...")
-                    llm_router.record_error(m_name, 500, str(ge))
+                    llm_router.record_error(
+                        m_name,
+                        http_code or 500,
+                        str(ge),
+                        audit_meta={
+                            "request_id": req_id,
+                            "attempt_index": attempt_idx,
+                            "task_type": TaskType.COMPREHENSIVE_SUMMARY.value,
+                            "caller": "rag_engine.generate_full_transcript_summary",
+                            "status": err_status,
+                            "error_type": err_type,
+                            "latency_ms": latency_ms,
+                            "timeout_sec": 90,
+                            "estimated_input_tokens": est_prompt_tokens,
+                            "prompt_chars": prompt_chars,
+                            "temperature": 0.2,
+                            "max_tokens": completion_budget,
+                            "video_id": target_video_id,
+                            "user_email": user_email,
+                        },
+                    )
+                attempt_idx += 1
 
         # 3. Optional last resort: chapter outline from stored summary sections. Off by default because
         # a short chapter outline must never be stored as if it were the comprehensive study guide.

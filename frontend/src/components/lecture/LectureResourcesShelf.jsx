@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { formatRelativeTime, formatBytes, getFileTypeBadge } from '../../utils/formatters';
 import { sortResources, RESOURCE_SORT_OPTIONS } from '../../utils/lectureSort';
+import useResourceRename from '../../hooks/useResourceRename';
 
 export default function LectureResourcesShelf({
   lectureResources = [],
@@ -28,37 +29,19 @@ export default function LectureResourcesShelf({
   openUploadModal
 }) {
   const [sortBy, setSortBy] = useState('title_desc');
-  const [editingResourceId, setEditingResourceId] = useState(null);
-  const [renameTitleInput, setRenameTitleInput] = useState('');
-  const [isRenaming, setIsRenaming] = useState(false);
+  const {
+    editingResourceId,
+    renameTitleInput,
+    setRenameTitleInput,
+    isRenaming,
+    startRenaming,
+    cancelRenaming,
+    saveRename
+  } = useResourceRename(handleRenameResource);
 
   const sortedResources = useMemo(() => {
     return sortResources(lectureResources, sortBy);
   }, [lectureResources, sortBy]);
-
-  const startRenaming = (res) => {
-    setEditingResourceId(res.id);
-    setRenameTitleInput(res.title || res.filename || '');
-  };
-
-  const cancelRenaming = () => {
-    setEditingResourceId(null);
-    setRenameTitleInput('');
-  };
-
-  const saveRename = async (resId) => {
-    if (!renameTitleInput.trim() || !handleRenameResource) {
-      cancelRenaming();
-      return;
-    }
-    setIsRenaming(true);
-    try {
-      await handleRenameResource(resId, renameTitleInput.trim());
-      setEditingResourceId(null);
-    } finally {
-      setIsRenaming(false);
-    }
-  };
   return (
     <div style={{
       marginTop: '12px',

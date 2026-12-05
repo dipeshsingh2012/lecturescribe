@@ -147,66 +147,26 @@ def generate_llm_summary(cues: List[Dict[str, str]], title: str) -> Optional[Lis
         "Respond ONLY with a valid JSON array of objects with keys 'title' and 'points'. Do not include markdown codeblocks or extra text."
     )
     user_prompt = f"Video Title: {title}\n\nTranscript Excerpt:\n{sample_text}\n\nJSON output:"
-    est_tokens = (len(system_prompt) + len(user_prompt)) // 4
+    def _parse_summary_sections(raw: str) -> Optional[List[Dict[str, Any]]]:
+        from backend.latex_utils import safe_json_loads_with_latex, repair_latex_in_structure
+        data = repair_latex_in_structure(safe_json_loads_with_latex(raw))
+        return data if (isinstance(data, list) and len(data) >= 2) else None
 
-    candidates = llm_router.get_candidate_models(TaskType.SUMMARY_SECTIONS, est_tokens=est_tokens)
-    for model_spec in candidates:
-        model_name = model_spec.name
-        if model_spec.provider == "gemini" and gemini_key:
-            try:
-                import requests
-                api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
-                payload = {
-                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "generationConfig": {
-                        "temperature": 0.2,
-                        "responseMimeType": "application/json",
-                        "maxOutputTokens": 4096
-                    }
-                }
-                resp = requests.post(api_url, headers={"Content-Type": "application/json"}, json=payload, timeout=45)
-                if resp.status_code == 200:
-                    cand = (resp.json().get("candidates") or [{}])[0]
-                    parts = (cand.get("content") or {}).get("parts") or []
-                    raw = "".join(p.get("text", "") for p in parts).strip()
-                    from backend.latex_utils import safe_json_loads_with_latex, repair_latex_in_structure
-                    data = repair_latex_in_structure(safe_json_loads_with_latex(raw))
-                    if isinstance(data, list) and len(data) >= 2:
-                        llm_router.record_success(model_name)
-                        return data
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                print(f"[LLM Gemini Notice] ({model_name}) Skipped: {e}")
-
-        elif model_spec.provider == "groq" and groq_key:
-            try:
-                import requests
-                headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
-                payload = {
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ],
-                    "temperature": 0.2,
-                    "max_tokens": 4000
-                }
-                resp = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=45)
-                if resp.status_code == 200:
-                    raw = resp.json()["choices"][0]["message"]["content"].strip()
-                    from backend.latex_utils import safe_json_loads_with_latex, repair_latex_in_structure
-                    data = repair_latex_in_structure(safe_json_loads_with_latex(raw))
-                    if isinstance(data, list) and len(data) >= 2:
-                        llm_router.record_success(model_name)
-                        return data
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                print(f"[LLM Groq Notice] ({model_name}) Skipped: {e}")
-
-    return None
+    return llm_router.invoke_chat(
+        TaskType.SUMMARY_SECTIONS,
+        system_prompt,
+        user_prompt,
+        json_mode=True,
+        groq_json_mode=False,
+        temperature=0.2,
+        max_tokens=4096,
+        groq_max_tokens=4000,
+        timeout=45,
+        groq_timeout=45,
+        validate_and_parse=lambda raw, _spec: _parse_summary_sections(raw),
+        log_prefix="[LLM Summary]",
+        log_fn=print,
+    )
 
 
 def generate_summary_sections(cues: List[Dict[str, str]], title: str) -> List[Dict[str, Any]]:
@@ -309,64 +269,19 @@ def generate_lecture_topic_tags_slm(
         "4. Respond ONLY with a valid JSON object matching this exact schema: {\"topics\": [\"Topic 1\", \"Topic 2\", \"Topic 3\"]}"
     )
     user_prompt = f"Lecture Title: {title or 'Lecture'}\n\n{combined_context}\n\nJSON output:"
-    est_tokens = (len(system_prompt) + len(user_prompt)) // 4
-
-    candidates = llm_router.get_candidate_models(TaskType.TOPIC_TAGS, est_tokens=est_tokens)
-    for model_spec in candidates:
-        model_name = model_spec.name
-        if model_spec.provider == "gemini" and gemini_key:
-            try:
-                import requests
-                api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
-                payload = {
-                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "generationConfig": {
-                        "temperature": 0.1,
-                        "responseMimeType": "application/json",
-                        "maxOutputTokens": 256,
-                    },
-                }
-                resp = requests.post(api_url, headers={"Content-Type": "application/json"}, json=payload, timeout=20)
-                if resp.status_code == 200:
-                    cand = (resp.json().get("candidates") or [{}])[0]
-                    parts = (cand.get("content") or {}).get("parts") or []
-                    raw = "".join(p.get("text", "") for p in parts).strip()
-                    topics = _parse_slm_topics_payload(raw, max_topics=max_topics)
-                    if topics:
-                        llm_router.record_success(model_name)
-                        return topics
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                print(f"[SLM Topic Tags Gemini Notice] ({model_name}) Skipped: {e}")
-
-        elif model_spec.provider == "groq" and groq_key:
-            try:
-                import requests
-                headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
-                payload = {
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "response_format": {"type": "json_object"},
-                    "temperature": 0.1,
-                    "max_tokens": 256,
-                }
-                resp = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=20)
-                if resp.status_code == 200:
-                    raw = resp.json()["choices"][0]["message"]["content"].strip()
-                    topics = _parse_slm_topics_payload(raw, max_topics=max_topics)
-                    if topics:
-                        llm_router.record_success(model_name)
-                        return topics
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                print(f"[SLM Topic Tags Groq Notice] ({model_name}) Skipped: {e}")
-
-    return []
+    return llm_router.invoke_chat(
+        TaskType.TOPIC_TAGS,
+        system_prompt,
+        user_prompt,
+        json_mode=True,
+        temperature=0.1,
+        max_tokens=256,
+        groq_max_tokens=256,
+        timeout=20,
+        groq_timeout=20,
+        validate_and_parse=lambda raw, _spec: _parse_slm_topics_payload(raw, max_topics=max_topics) or None,
+        log_prefix="[SLM Topic Tags]",
+        log_fn=print,
+    ) or []
 
 

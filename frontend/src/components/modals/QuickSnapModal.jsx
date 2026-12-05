@@ -391,18 +391,17 @@ export default function QuickSnapModal({
             zIndex: 9999,
             display: 'flex',
             alignItems: 'center',
-            gap: '8px',
+            justifyContent: 'center',
             background: 'linear-gradient(135deg, var(--theme-primary, #0075ed) 0%, #3b82f6 100%)',
             color: '#ffffff',
             border: '1.5px solid rgba(255, 215, 0, 0.6)',
             boxShadow: '0 8px 24px rgba(0, 117, 237, 0.4), 0 0 12px rgba(255, 215, 0, 0.3)',
             cursor: 'pointer',
-            fontWeight: 700,
             transition: 'all 0.2s cubic-bezier(0.16, 1, 0.3, 1)',
             outline: 'none'
           }}
           onMouseEnter={(e) => {
-            e.currentTarget.style.transform = 'translateY(-2px) scale(1.02)';
+            e.currentTarget.style.transform = 'translateY(-2px) scale(1.06)';
             e.currentTarget.style.boxShadow = '0 12px 28px rgba(0, 117, 237, 0.5), 0 0 16px rgba(255, 215, 0, 0.5)';
           }}
           onMouseLeave={(e) => {
@@ -410,22 +409,7 @@ export default function QuickSnapModal({
             e.currentTarget.style.boxShadow = '0 8px 24px rgba(0, 117, 237, 0.4), 0 0 12px rgba(255, 215, 0, 0.3)';
           }}
         >
-          <Zap size={18} style={{ fill: '#ffd700', stroke: '#ffd700' }} />
-          <span>Quick Solver</span>
-          <span
-            className="quick-solver-fab-hotkey"
-            style={{
-              fontSize: '0.68rem',
-              background: 'rgba(0, 0, 0, 0.25)',
-              padding: '2px 6px',
-              borderRadius: '4px',
-              opacity: 0.9,
-              fontWeight: 600,
-              letterSpacing: '0.2px'
-            }}
-          >
-            Ctrl+Shift+V
-          </span>
+          <Zap size={20} style={{ fill: '#ffd700', stroke: '#ffd700' }} />
         </button>
       )}
 
@@ -1527,9 +1511,10 @@ export default function QuickSnapModal({
         .quick-solver-fab {
           bottom: 24px;
           right: 24px;
-          padding: 10px 18px;
-          border-radius: 9999px;
-          font-size: 0.86rem;
+          width: 44px;
+          height: 44px;
+          padding: 0;
+          border-radius: 50%;
         }
 
         /* Mobile Viewports (< 900px, smartphones and tablets) */
@@ -1558,8 +1543,9 @@ export default function QuickSnapModal({
           .quick-solver-fab {
             bottom: calc(var(--mobile-bottom-nav-height, 48px) + var(--safe-bottom, 0px) + 16px) !important;
             right: 14px !important;
-            padding: 8px 14px !important;
-            font-size: 0.82rem !important;
+            width: 42px !important;
+            height: 42px !important;
+            padding: 0 !important;
             box-shadow: 0 4px 18px rgba(0, 117, 237, 0.6), 0 0 12px rgba(255, 215, 0, 0.4) !important;
             z-index: 9999 !important;
           }

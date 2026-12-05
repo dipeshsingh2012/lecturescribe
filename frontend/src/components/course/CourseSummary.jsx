@@ -197,6 +197,26 @@ export default function CourseSummary({
     setTimeout(() => setCopied(false), 2000);
   };
 
+  const renderErrorAlert = (extraSx = {}) => error && (
+    <Alert
+      severity="error"
+      sx={{ mb: 3, ...extraSx }}
+      action={
+        typeof regenerateSummary === 'function' ? (
+          <Button color="inherit" size="small" onClick={() => regenerateSummary()} disabled={loading}>
+            Retry
+          </Button>
+        ) : typeof fetchSummary === 'function' ? (
+          <Button color="inherit" size="small" onClick={() => fetchSummary(true)} disabled={loading}>
+            Retry
+          </Button>
+        ) : null
+      }
+    >
+      {error}
+    </Alert>
+  );
+
   // 1. Initial State: No summary yet
   if (!summaryData && !loading) {
     return (
@@ -251,25 +271,7 @@ export default function CourseSummary({
             Generates thematic modules, core definitions, mathematical formulas, lecture synopses, and an exam checklist.
           </Typography>
 
-          {error && (
-            <Alert
-              severity="error"
-              sx={{ mb: 3, textAlign: 'left' }}
-              action={
-                typeof regenerateSummary === 'function' ? (
-                  <Button color="inherit" size="small" onClick={() => regenerateSummary()} disabled={loading}>
-                    Retry
-                  </Button>
-                ) : typeof fetchSummary === 'function' ? (
-                  <Button color="inherit" size="small" onClick={() => fetchSummary(true)} disabled={loading}>
-                    Retry
-                  </Button>
-                ) : null
-              }
-            >
-              {error}
-            </Alert>
-          )}
+          {renderErrorAlert({ textAlign: 'left' })}
 
           <Button
             variant="contained"
@@ -413,25 +415,7 @@ export default function CourseSummary({
         </Box>
       </Box>
 
-      {error && (
-        <Alert
-          severity="error"
-          sx={{ mb: 3 }}
-          action={
-            typeof regenerateSummary === 'function' ? (
-              <Button color="inherit" size="small" onClick={() => regenerateSummary()} disabled={loading}>
-                Retry
-              </Button>
-            ) : typeof fetchSummary === 'function' ? (
-              <Button color="inherit" size="small" onClick={() => fetchSummary(true)} disabled={loading}>
-                Retry
-              </Button>
-            ) : null
-          }
-        >
-          {error}
-        </Alert>
-      )}
+      {renderErrorAlert()}
 
       {/* 1. Executive Summary Card */}
       {executive_summary && (

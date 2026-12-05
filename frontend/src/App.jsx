@@ -3,7 +3,7 @@ import { ThemeProvider } from '@mui/material/styles';
 import CssBaseline from '@mui/material/CssBaseline';
 
 import { useThemeStore, LMS_THEMES, applyThemeCssVariables, createAppMuiTheme } from './store/themeStore';
-import { parsePathRoute, getLectureTabFromPath, getCourseTabFromPath, normalizeCourseSlug, isCalendarPath } from './utils/routing';
+import { parsePathRoute, getLectureTabFromPath, getCourseTabFromPath, normalizeCourseSlug, isCalendarPath, isLlmAuditPath } from './utils/routing';
 
 import { useGoogleAuth } from './hooks/useGoogleAuth';
 import { useUserLibrary } from './hooks/useUserLibrary';
@@ -20,6 +20,7 @@ import Header from './components/layout/Header';
 import MobileBottomNav from './components/layout/MobileBottomNav';
 import HomeView from './components/views/HomeView';
 import CalendarView from './components/views/CalendarView';
+import LLMAuditView from './components/views/LLMAuditView';
 import LectureWorkspace from './components/views/LectureWorkspace';
 import CourseNotepadView from './components/views/CourseNotepadView';
 import LoadingView from './components/views/LoadingView';
@@ -289,12 +290,36 @@ export default function App() {
     applyThemeCssVariables(currentTheme);
   }, [currentThemeId, currentTheme]);
 
+  const [isNotebookChromeCollapsed, setIsNotebookChromeCollapsed] = useState(false);
+
+  useEffect(() => {
+    const onCollapseEvent = (ev) => {
+      setIsNotebookChromeCollapsed(Boolean(ev?.detail?.collapsed));
+    };
+    window.addEventListener('lecturescribe:notebook-scroll-collapse', onCollapseEvent);
+    return () => window.removeEventListener('lecturescribe:notebook-scroll-collapse', onCollapseEvent);
+  }, []);
+
+  useEffect(() => {
+    setIsNotebookChromeCollapsed(false);
+  }, [currentPath]);
+
   const muiTheme = useMemo(() => createAppMuiTheme(currentTheme), [currentTheme]);
 
   return (
     <ThemeProvider theme={muiTheme}>
       <CssBaseline />
       <div style={{ minHeight: '100vh', backgroundColor: 'var(--bg-dark)', color: 'var(--text-primary)' }}>
+        <div
+          data-testid="app-header-collapse"
+          style={{
+            maxHeight: isNotebookChromeCollapsed ? 0 : 120,
+            opacity: isNotebookChromeCollapsed ? 0 : 1,
+            overflow: 'hidden',
+            pointerEvents: isNotebookChromeCollapsed ? 'none' : 'auto',
+            transition: 'max-height 0.22s ease, opacity 0.18s ease'
+          }}
+        >
         <Header
           activeData={activeData}
           activeTab={activeTab}
@@ -314,6 +339,12 @@ export default function App() {
             navigateTo('/calendar');
           }}
           isCalendarPage={isCalendarPath(currentPath)}
+          onNavigateLlmAudit={() => {
+            setActiveNoteId(null);
+            setActiveData(null);
+            navigateTo('/llm-audit');
+          }}
+          isLlmAuditPage={isLlmAuditPath(currentPath)}
           userLibrary={library.userLibrary}
           userMenuAnchor={userMenuAnchor}
           setUserMenuAnchor={setUserMenuAnchor}
@@ -321,6 +352,7 @@ export default function App() {
           setTheme={setTheme}
           currentTheme={currentTheme}
         />
+        </div>
 
         <ErrorBoundary title="Application View Error">
         {activeNoteId ? (
@@ -343,6 +375,8 @@ export default function App() {
             googleUser={auth.googleUser}
             currentTheme={currentTheme}
           />
+        ) : isLlmAuditPath(currentPath) ? (
+          <LLMAuditView onNavigateBack={handleNavigateHome} />
         ) : isCalendarPath(currentPath) ? (
           <CalendarView
             currentTheme={currentTheme}

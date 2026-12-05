@@ -13,7 +13,7 @@ import threading
 import requests
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, List, Optional, Any
+from typing import Callable, Dict, List, Optional, Any
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -45,6 +45,7 @@ class ModelSpec:
     supports_multimodal: bool = False
     supports_json: bool = True
     priority: int = 1
+    display_name: str = ""
     cooldown_until: float = 0.0
     consecutive_errors: int = 0
     last_error: str = ""
@@ -67,11 +68,92 @@ class ModelSpec:
 class LLMRouter:
     """Capability-aware router backed by Redis with 24-hour retention across server restarts."""
 
+    GEMINI_EXCLUDED_SUBSTRINGS = (
+        "embedding",
+        "aqa",
+        "imagen",
+        "tts",
+        "image",
+        "nano-banana",
+        "lyria",
+        "transcribe",
+        "robotics",
+        "computer-use",
+        "deep-research",
+        "antigravity",
+        "customtools",
+    )
+    GROQ_EXCLUDED_SUBSTRINGS = (
+        "whisper",
+        "embedding",
+        "tts",
+        "orpheus",
+        "prompt-guard",
+        "safeguard",
+    )
+    ASSIGNMENT_RECOMMENDED_MODELS = (
+        "gemini-4-hydrogen",
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-pro-latest",
+        "gemini-3.8-flash",
+    )
+
     def __init__(self):
         self._lock = threading.Lock()
         self._last_redis_sync = 0.0
         self._models: Dict[str, ModelSpec] = {
-            # --- Google Gemini Active 2026 Models (1M Context, Massive Throughput) ---
+            # --- Google Gemini Active Models (1M Context, Massive Throughput) ---
+            "gemini-3.8-flash": ModelSpec(
+                name="gemini-3.8-flash",
+                provider="gemini",
+                context_window=1048576,
+                tpm_limit=1000000,
+                supports_multimodal=True,
+                supports_json=True,
+                priority=1,
+                display_name="Gemini 3.8 Flash",
+            ),
+            "gemini-4-hydrogen": ModelSpec(
+                name="gemini-4-hydrogen",
+                provider="gemini",
+                context_window=1048576,
+                tpm_limit=1000000,
+                supports_multimodal=True,
+                supports_json=True,
+                priority=1,
+                display_name="Gemini 4 Hydrogen",
+            ),
+            "gemini-4-carbon": ModelSpec(
+                name="gemini-4-carbon",
+                provider="gemini",
+                context_window=1048576,
+                tpm_limit=1000000,
+                supports_multimodal=True,
+                supports_json=True,
+                priority=1,
+                display_name="Gemini 4 Carbon",
+            ),
+            "gemini-4-argon": ModelSpec(
+                name="gemini-4-argon",
+                provider="gemini",
+                context_window=1048576,
+                tpm_limit=1000000,
+                supports_multimodal=True,
+                supports_json=True,
+                priority=1,
+                display_name="Gemini 4 Argon",
+            ),
+            "gemini-4-neon": ModelSpec(
+                name="gemini-4-neon",
+                provider="gemini",
+                context_window=1048576,
+                tpm_limit=1000000,
+                supports_multimodal=True,
+                supports_json=True,
+                priority=1,
+                display_name="Gemini 4 Neon",
+            ),
             "gemini-flash-lite-latest": ModelSpec(
                 name="gemini-flash-lite-latest",
                 provider="gemini",
@@ -79,7 +161,8 @@ class LLMRouter:
                 tpm_limit=1000000,
                 supports_multimodal=True,
                 supports_json=True,
-                priority=1,
+                priority=2,
+                display_name="Gemini Flash-Lite Latest",
             ),
             "gemini-3.5-flash-lite": ModelSpec(
                 name="gemini-3.5-flash-lite",
@@ -89,6 +172,7 @@ class LLMRouter:
                 supports_multimodal=True,
                 supports_json=True,
                 priority=2,
+                display_name="Gemini 3.5 Flash Lite",
             ),
             "gemini-3.1-flash-lite-preview": ModelSpec(
                 name="gemini-3.1-flash-lite-preview",
@@ -98,15 +182,7 @@ class LLMRouter:
                 supports_multimodal=True,
                 supports_json=True,
                 priority=3,
-            ),
-            "gemma-4-26b-a4b-it": ModelSpec(
-                name="gemma-4-26b-a4b-it",
-                provider="gemini",
-                context_window=131072,
-                tpm_limit=1000000,
-                supports_multimodal=False,
-                supports_json=True,
-                priority=4,
+                display_name="Gemini 3.1 Flash Lite Preview",
             ),
             "gemini-flash-latest": ModelSpec(
                 name="gemini-flash-latest",
@@ -115,16 +191,28 @@ class LLMRouter:
                 tpm_limit=1000000,
                 supports_multimodal=True,
                 supports_json=True,
-                priority=5,
+                priority=3,
+                display_name="Gemini Flash Latest",
             ),
-            "gemini-3.8-flash": ModelSpec(
-                name="gemini-3.8-flash",
+            "gemma-4-31b-it": ModelSpec(
+                name="gemma-4-31b-it",
                 provider="gemini",
-                context_window=1048576,
+                context_window=262144,
                 tpm_limit=1000000,
-                supports_multimodal=True,
+                supports_multimodal=False,
                 supports_json=True,
                 priority=6,
+                display_name="Gemma 4 31B IT",
+            ),
+            "gemma-4-26b-a4b-it": ModelSpec(
+                name="gemma-4-26b-a4b-it",
+                provider="gemini",
+                context_window=262144,
+                tpm_limit=1000000,
+                supports_multimodal=False,
+                supports_json=True,
+                priority=6,
+                display_name="Gemma 4 26B A4B IT",
             ),
 
             # --- Groq Models (Ultra-fast SLM/LLM inference, 8k TPM On-Demand Tier) ---
@@ -136,15 +224,17 @@ class LLMRouter:
                 supports_multimodal=False,
                 supports_json=True,
                 priority=1,
+                display_name="Groq GPT-OSS 120B",
             ),
             "qwen/qwen3.8-27b": ModelSpec(
                 name="qwen/qwen3.8-27b",
                 provider="groq",
-                context_window=32768,
+                context_window=131072,
                 tpm_limit=int(os.getenv("GROQ_ITPM_LIMIT_QWEN", "7000")),
                 supports_multimodal=False,
                 supports_json=True,
                 priority=2,
+                display_name="Groq Qwen 3.8 27B",
             ),
             "openai/gpt-oss-20b": ModelSpec(
                 name="openai/gpt-oss-20b",
@@ -154,10 +244,129 @@ class LLMRouter:
                 supports_multimodal=False,
                 supports_json=True,
                 priority=3,
+                display_name="Groq GPT-OSS 20B",
             ),
         }
         # Hydrate dynamic state from Redis on startup
         self._load_from_redis()
+
+    @classmethod
+    def _is_supported_gemini_model(cls, model_name: str, methods: List[str]) -> bool:
+        """Return True when a Gemini API entry is a usable text/multimodal chat model."""
+        if "generateContent" not in methods:
+            return False
+        low = model_name.lower()
+        return not any(tok in low for tok in cls.GEMINI_EXCLUDED_SUBSTRINGS)
+
+    @classmethod
+    def _is_supported_groq_model(cls, model_id: str, active: bool, ctx: int) -> bool:
+        """Return True when a Groq API entry is an active text-generation LLM."""
+        if not active or ctx < 2048:
+            return False
+        low = model_id.lower()
+        return not any(tok in low for tok in cls.GROQ_EXCLUDED_SUBSTRINGS)
+
+    @staticmethod
+    def _gemini_priority(model_name: str) -> int:
+        low = model_name.lower()
+        if "3.8-flash" in low or low.startswith("gemini-4-"):
+            return 1
+        if "flash-lite" in low:
+            return 2
+        if "gemini-3." in low or "gemini-3-" in low or "flash-latest" in low:
+            return 3
+        if "pro" in low:
+            return 4
+        if "gemini-2.5" in low or "omni" in low:
+            return 5
+        if low.startswith("gemma-"):
+            return 6
+        return 7
+
+    @staticmethod
+    def _groq_priority(model_id: str) -> int:
+        low = model_id.lower()
+        if "120b" in low:
+            return 1
+        if "27b" in low or "70b" in low:
+            return 2
+        if "20b" in low:
+            return 3
+        return 4
+
+    @staticmethod
+    def _format_display_name(spec: ModelSpec, is_recommended: bool = False) -> str:
+        """Build a clean human-readable model label for UI selectors."""
+        name = spec.name
+        if spec.display_name:
+            base = spec.display_name
+        elif spec.provider == "groq":
+            known_groq = {
+                "openai/gpt-oss-120b": "Groq GPT-OSS 120B",
+                "qwen/qwen3.8-27b": "Groq Qwen 3.8 27B",
+                "openai/gpt-oss-20b": "Groq GPT-OSS 20B",
+                "allam-2-7b": "Groq Allam 2 7B",
+            }
+            base = known_groq.get(name) or f"Groq {name.split('/')[-1].replace('-', ' ').title()}"
+        else:
+            known_gemini = {
+                "gemini-3.8-flash": "Gemini 3.8 Flash",
+                "gemini-flash-lite-latest": "Gemini Flash-Lite Latest",
+                "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite",
+            }
+            base = known_gemini.get(name) or name.replace("-", " ").title()
+
+        if is_recommended and "(Recommended)" not in base:
+            return f"{base} (Recommended)"
+        return base
+
+    @classmethod
+    def _assignment_preference_chain(cls) -> List[str]:
+        """Ordered model preference chain for assignment synthesis, honoring ASSIGNMENT_RECOMMENDED_MODEL."""
+        override = os.getenv("ASSIGNMENT_RECOMMENDED_MODEL", "").strip()
+        chain: List[str] = []
+        if override:
+            chain.append(override)
+        for m in cls.ASSIGNMENT_RECOMMENDED_MODELS:
+            if m not in chain:
+                chain.append(m)
+        return chain
+
+    def get_recommended_assignment_model(self) -> str:
+        """Return the highest-priority active, non-cooled-down model for Assignment Studio."""
+        now = time.time()
+        gemini_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
+        groq_key = bool(os.getenv("GROQ_API_KEY", "").strip())
+        chain = self._assignment_preference_chain()
+
+        with self._lock:
+            available: Dict[str, ModelSpec] = {}
+            for spec in self._models.values():
+                if (gemini_key or groq_key):
+                    if spec.provider == "gemini" and not gemini_key:
+                        continue
+                    if spec.provider == "groq" and not groq_key:
+                        continue
+                if spec.provider == "gemini" and not self._is_supported_gemini_model(spec.name, ["generateContent"]):
+                    continue
+                if spec.provider == "groq" and not self._is_supported_groq_model(spec.name, True, spec.context_window):
+                    continue
+                if spec.cooldown_until > now:
+                    continue
+                available[spec.name] = spec
+
+            for candidate_name in chain:
+                if candidate_name in available:
+                    return candidate_name
+
+            if available:
+                best = min(
+                    available.values(),
+                    key=lambda s: (0 if s.provider == "gemini" else 10, s.priority, s.name),
+                )
+                return best.name
+
+        return chain[0] if chain else "gemini-4-hydrogen"
 
     def _get_redis_client(self):
         """Safely retrieve Redis client from redis_service if available."""
@@ -194,16 +403,32 @@ class LLMRouter:
                             spec.consecutive_errors = int(saved.get("consecutive_errors", 0))
                             spec.last_error = str(saved.get("last_error", ""))
                             spec.last_status = int(saved.get("last_status", 200))
+                            if saved.get("display_name"):
+                                spec.display_name = str(saved["display_name"])
+                            if saved.get("context_window"):
+                                spec.context_window = int(saved["context_window"])
+                            if saved.get("priority") is not None:
+                                spec.priority = int(saved["priority"])
                         else:
                             # Dynamically restore discovered models saved in Redis
+                            provider = saved.get("provider", "gemini")
+                            ctx = int(saved.get("context_window", 1048576))
+                            if provider == "gemini" and not self._is_supported_gemini_model(name, ["generateContent"]):
+                                continue
+                            if provider == "groq" and not self._is_supported_groq_model(name, True, ctx):
+                                continue
+                            default_prio = self._gemini_priority(name) if provider == "gemini" else self._groq_priority(name)
+                            saved_prio = saved.get("priority")
+                            prio = int(saved_prio) if saved_prio is not None else default_prio
                             self._models[name] = ModelSpec(
                                 name=name,
-                                provider=saved.get("provider", "gemini"),
-                                context_window=int(saved.get("context_window", 1048576)),
+                                provider=provider,
+                                context_window=ctx,
                                 tpm_limit=int(saved.get("tpm_limit", 1000000)),
-                                supports_multimodal=bool(saved.get("supports_multimodal", True)),
+                                supports_multimodal=bool(saved.get("supports_multimodal", provider == "gemini" and not name.startswith("gemma-"))),
                                 supports_json=bool(saved.get("supports_json", True)),
-                                priority=int(saved.get("priority", 10)),
+                                priority=prio,
+                                display_name=str(saved.get("display_name", "")),
                                 cooldown_until=float(saved.get("cooldown_until", 0.0)),
                                 consecutive_errors=int(saved.get("consecutive_errors", 0)),
                                 last_error=str(saved.get("last_error", "")),
@@ -217,7 +442,7 @@ class LLMRouter:
     def sync_available_models_to_redis(self) -> List[Dict[str, Any]]:
         """
         Probe provider endpoints (Gemini & Groq), register live available models,
-        filter out deprecated ones, and persist metadata to Redis on server start.
+        prune deprecated or non-chat models, and persist metadata to Redis.
         """
         gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
         groq_key = os.getenv("GROQ_API_KEY", "").strip()
@@ -227,33 +452,49 @@ class LLMRouter:
             try:
                 r = requests.get(
                     f"https://generativelanguage.googleapis.com/v1beta/models?key={gemini_key}",
-                    timeout=10
+                    timeout=20
                 )
                 if r.status_code == 200:
                     g_models = r.json().get("models", [])
+                    discovered_gemini: set = set()
                     with self._lock:
                         for gm in g_models:
                             m_name = gm.get("name", "").replace("models/", "").strip()
                             methods = gm.get("supportedGenerationMethods", [])
-                            if "generateContent" in methods and not any(x in m_name for x in ("embedding", "aqa", "imagen", "tts")):
-                                ctx = gm.get("inputTokenLimit", 1048576)
-                                is_38 = "3.8-flash" in m_name
-                                is_lite = "flash-lite" in m_name
-                                prio = 1 if is_38 else (2 if is_lite else 5)
-                                if m_name in self._models:
-                                    self._models[m_name].context_window = ctx
-                                    self._models[m_name].priority = prio
-                                else:
-                                    self._models[m_name] = ModelSpec(
-                                        name=m_name,
-                                        provider="gemini",
-                                        context_window=ctx,
-                                        tpm_limit=1000000,
-                                        supports_multimodal=True,
-                                        supports_json=True,
-                                        priority=prio
-                                    )
-                    print(f"✅ [LLMRouter] Synced active Gemini models from Google API.")
+                            if not m_name or not self._is_supported_gemini_model(m_name, methods):
+                                continue
+                            discovered_gemini.add(m_name)
+                            ctx = int(gm.get("inputTokenLimit", 1048576))
+                            disp = str(gm.get("displayName", "")).strip()
+                            prio = self._gemini_priority(m_name)
+                            multimodal = not m_name.lower().startswith("gemma-")
+                            if m_name in self._models:
+                                self._models[m_name].context_window = ctx
+                                self._models[m_name].priority = prio
+                                self._models[m_name].supports_multimodal = multimodal
+                                if disp:
+                                    self._models[m_name].display_name = disp
+                            else:
+                                self._models[m_name] = ModelSpec(
+                                    name=m_name,
+                                    provider="gemini",
+                                    context_window=ctx,
+                                    tpm_limit=1000000,
+                                    supports_multimodal=multimodal,
+                                    supports_json=True,
+                                    priority=prio,
+                                    display_name=disp,
+                                )
+                        if discovered_gemini:
+                            stale = [
+                                k for k, v in self._models.items()
+                                if v.provider == "gemini" and k not in discovered_gemini
+                            ]
+                            for k in stale:
+                                del self._models[k]
+                    print(f"✅ [LLMRouter] Synced {len(discovered_gemini)} active Gemini models from Google API.")
+                else:
+                    print(f"⚠️ [LLMRouter] Gemini models API returned HTTP {r.status_code}. Keeping cached models.")
             except Exception as e:
                 print(f"⚠️ [LLMRouter] Could not probe Gemini models API ({e}). Keeping cached models.")
 
@@ -263,30 +504,43 @@ class LLMRouter:
                 r = requests.get(
                     "https://api.groq.com/openai/v1/models",
                     headers={"Authorization": f"Bearer {groq_key}"},
-                    timeout=10
+                    timeout=20
                 )
                 if r.status_code == 200:
                     q_models = r.json().get("data", [])
+                    discovered_groq: set = set()
                     with self._lock:
                         for qm in q_models:
                             qid = qm.get("id", "").strip()
-                            if qm.get("active", True) and not any(x in qid for x in ("whisper", "embedding", "tts")):
-                                ctx = qm.get("context_window", 131072)
-                                prio = 1 if "120b" in qid else 2
-                                if qid in self._models:
-                                    self._models[qid].context_window = ctx
-                                    self._models[qid].priority = prio
-                                else:
-                                    self._models[qid] = ModelSpec(
-                                        name=qid,
-                                        provider="groq",
-                                        context_window=ctx,
-                                        tpm_limit=int(os.getenv("GROQ_TPM_LIMIT", "8000")),
-                                        supports_multimodal=False,
-                                        supports_json=True,
-                                        priority=prio
-                                    )
-                    print(f"✅ [LLMRouter] Synced active Groq models from Groq API.")
+                            active = bool(qm.get("active", True))
+                            ctx = int(qm.get("context_window", 131072))
+                            if not qid or not self._is_supported_groq_model(qid, active, ctx):
+                                continue
+                            discovered_groq.add(qid)
+                            prio = self._groq_priority(qid)
+                            if qid in self._models:
+                                self._models[qid].context_window = ctx
+                                self._models[qid].priority = prio
+                            else:
+                                self._models[qid] = ModelSpec(
+                                    name=qid,
+                                    provider="groq",
+                                    context_window=ctx,
+                                    tpm_limit=int(os.getenv("GROQ_TPM_LIMIT", "8000")),
+                                    supports_multimodal=False,
+                                    supports_json=True,
+                                    priority=prio,
+                                )
+                        if discovered_groq:
+                            stale = [
+                                k for k, v in self._models.items()
+                                if v.provider == "groq" and k not in discovered_groq
+                            ]
+                            for k in stale:
+                                del self._models[k]
+                    print(f"✅ [LLMRouter] Synced {len(discovered_groq)} active Groq models from Groq API.")
+                else:
+                    print(f"⚠️ [LLMRouter] Groq models API returned HTTP {r.status_code}. Keeping cached models.")
             except Exception as e:
                 print(f"⚠️ [LLMRouter] Could not probe Groq models API ({e}). Keeping cached models.")
 
@@ -299,6 +553,7 @@ class LLMRouter:
         Return the list of active models directly from Redis/memory formatted for UI selection.
         """
         self._load_from_redis()
+        rec_model = self.get_recommended_assignment_model()
         out = []
         now = time.time()
         gemini_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
@@ -313,26 +568,19 @@ class LLMRouter:
                     if spec.provider == "groq" and not groq_key:
                         continue
 
+                # Filter out non-chat models that may exist in stale caches
+                if spec.provider == "gemini" and not self._is_supported_gemini_model(spec.name, ["generateContent"]):
+                    continue
+                if spec.provider == "groq" and not self._is_supported_groq_model(spec.name, True, spec.context_window):
+                    continue
+
                 # Filter out models currently on cooldown
                 if spec.cooldown_until > now:
                     continue
 
                 provider_display = "Google Gemini" if spec.provider == "gemini" else "Groq"
-                is_recommended = (spec.name == "gemini-3.8-flash")
-
-                display_name = spec.name
-                if "gemini-3.8-flash" in spec.name:
-                    display_name = "Gemini 3.8 Flash (Recommended)"
-                elif "gemini-flash-lite-latest" in spec.name:
-                    display_name = "Gemini Flash Lite Latest"
-                elif "gemini-3.5-flash-lite" in spec.name:
-                    display_name = "Gemini 3.5 Flash Lite"
-                elif "120b" in spec.name:
-                    display_name = "Groq GPT-OSS 120B"
-                elif "27b" in spec.name:
-                    display_name = "Groq Qwen 3.8 27B"
-                elif "20b" in spec.name:
-                    display_name = "Groq GPT-OSS 20B"
+                is_recommended = (spec.name == rec_model)
+                display_name = self._format_display_name(spec, is_recommended=is_recommended)
 
                 out.append({
                     "id": spec.name,
@@ -344,7 +592,7 @@ class LLMRouter:
                     "priority": 0 if is_recommended else (spec.priority if spec.provider == "gemini" else 10 + spec.priority)
                 })
 
-        out.sort(key=lambda x: x["priority"])
+        out.sort(key=lambda x: (x["priority"], x["displayName"]))
         return out
 
     def _save_to_redis(self):
@@ -361,6 +609,9 @@ class LLMRouter:
                     "provider": m.provider,
                     "context_window": m.context_window,
                     "tpm_limit": m.tpm_limit,
+                    "priority": m.priority,
+                    "display_name": m.display_name,
+                    "supports_multimodal": m.supports_multimodal,
                     "cooldown_until": m.cooldown_until,
                     "consecutive_errors": m.consecutive_errors,
                     "last_error": m.last_error,
@@ -372,46 +623,98 @@ class LLMRouter:
         except Exception as e:
             print(f"⚠️ [LLMRouter] Could not persist model metadata to Redis ({e}).")
 
-    def record_success(self, model_name: str):
+    def record_success(
+        self,
+        model_name: str,
+        *,
+        _skip_audit: bool = False,
+        audit_meta: Optional[Dict[str, Any]] = None,
+    ):
         """Reset consecutive error counts on successful generation and sync to Redis."""
+        provider = "unknown"
         with self._lock:
             spec = self._models.get(model_name)
             if spec:
+                provider = spec.provider
                 spec.consecutive_errors = 0
                 spec.last_status = 200
                 spec.cooldown_until = 0.0
             self._save_to_redis()
 
-    def record_error(self, model_name: str, status_code: int = 500, error_msg: str = ""):
+        if not _skip_audit:
+            from backend.llm_audit import record_llm_event
+
+            meta = dict(audit_meta or {})
+            meta.setdefault("provider", provider)
+            meta.setdefault("model_name", model_name)
+            meta.setdefault("status", "success")
+            meta.setdefault("http_status_code", 200)
+            record_llm_event(**meta)
+
+    def record_error(
+        self,
+        model_name: str,
+        status_code: int = 500,
+        error_msg: str = "",
+        *,
+        _skip_audit: bool = False,
+        audit_meta: Optional[Dict[str, Any]] = None,
+    ) -> float:
         """Mark model with temporary cooldown according to error severity and sync to Redis."""
+        cooldown_sec = 0.0
+        provider = "unknown"
         with self._lock:
             spec = self._models.get(model_name)
-            if not spec:
-                return
-            spec.consecutive_errors += 1
-            spec.last_status = status_code
-            spec.last_error = str(error_msg)[:200]
-            now = time.time()
+            if spec:
+                provider = spec.provider
+                spec.consecutive_errors += 1
+                spec.last_status = status_code
+                spec.last_error = str(error_msg)[:200]
+                now = time.time()
 
-            if status_code == 429:
-                # Rate limit / quota exhausted: 60s cooldown
-                cooldown_sec = 60.0 * min(spec.consecutive_errors, 5)
-                spec.cooldown_until = now + cooldown_sec
-                print(f"⏳ [LLMRouter] Model '{model_name}' hit 429. Cooldown for {cooldown_sec:.0f}s (saved to Redis).")
-            elif status_code == 404:
-                # Deprecated or nonexistent: 1 hour cooldown
-                spec.cooldown_until = now + 3600.0
-                print(f"🚫 [LLMRouter] Model '{model_name}' returned 404 (deprecated). Cooldown for 1hr (saved to Redis).")
-            elif status_code in (500, 502, 503, 504):
-                # Temporary server error or high demand: 20s cooldown
-                spec.cooldown_until = now + 20.0
-                print(f"⚠️ [LLMRouter] Model '{model_name}' returned {status_code}. Cooldown for 20s (saved to Redis).")
-            elif status_code == 413:
-                # Request too large for model TPM limit: 5s cooldown
-                spec.cooldown_until = now + 5.0
-                print(f"⚠️ [LLMRouter] Model '{model_name}' returned 413 (Payload too large).")
+                if status_code == 429:
+                    # Rate limit / quota exhausted: 60s cooldown
+                    cooldown_sec = 60.0 * min(spec.consecutive_errors, 5)
+                    spec.cooldown_until = now + cooldown_sec
+                    print(f"⏳ [LLMRouter] Model '{model_name}' hit 429. Cooldown for {cooldown_sec:.0f}s (saved to Redis).")
+                elif status_code == 404:
+                    # Deprecated or nonexistent: 1 hour cooldown
+                    cooldown_sec = 3600.0
+                    spec.cooldown_until = now + cooldown_sec
+                    print(f"🚫 [LLMRouter] Model '{model_name}' returned 404 (deprecated). Cooldown for 1hr (saved to Redis).")
+                elif status_code in (500, 502, 503, 504):
+                    # Temporary server error or high demand: 20s cooldown
+                    cooldown_sec = 20.0
+                    spec.cooldown_until = now + cooldown_sec
+                    print(f"⚠️ [LLMRouter] Model '{model_name}' returned {status_code}. Cooldown for 20s (saved to Redis).")
+                elif status_code == 413:
+                    # Request too large for model TPM limit: 5s cooldown
+                    cooldown_sec = 5.0
+                    spec.cooldown_until = now + cooldown_sec
+                    print(f"⚠️ [LLMRouter] Model '{model_name}' returned 413 (Payload too large).")
 
-            self._save_to_redis()
+                self._save_to_redis()
+
+        if not _skip_audit:
+            from backend.llm_audit import classify_http_status, record_llm_event
+
+            meta = dict(audit_meta or {})
+            err_low = str(error_msg or "").lower()
+            default_status = (
+                "timeout"
+                if ("timed out" in err_low or "timeout" in err_low)
+                else classify_http_status(status_code)
+            )
+            meta.setdefault("provider", provider)
+            meta.setdefault("model_name", model_name)
+            meta.setdefault("status", default_status)
+            meta.setdefault("http_status_code", status_code)
+            meta.setdefault("error_message", str(error_msg))
+            if cooldown_sec:
+                meta.setdefault("cooldown_triggered_sec", cooldown_sec)
+            record_llm_event(**meta)
+
+        return cooldown_sec
 
     def get_candidate_models(
         self,
@@ -489,10 +792,16 @@ class LLMRouter:
 
         elif task_type == TaskType.ASSIGNMENT:
             # Research synthesis, academic documents & notebook code solutions:
-            # Gemini 3.8 Flash is specifically prioritized for deep reasoning, 1M context, and 8k+ output tokens.
+            # Prioritize configured/best reasoning model (Gemini 4 Hydrogen -> Carbon -> Neon -> Pro -> 3.8 Flash)
+            # with automatic failover across active Gemini and Groq candidates.
+            pref_chain = self._assignment_preference_chain()
+            pref_rank = {name: idx for idx, name in enumerate(pref_chain)}
+
             def assignment_sort(m: ModelSpec):
-                is_gemini_38 = 0 if m.name == "gemini-3.8-flash" else (1 if m.provider == "gemini" else 10)
-                return (is_gemini_38, m.priority)
+                if m.name in pref_rank:
+                    return (0, pref_rank[m.name], m.priority)
+                provider_weight = 1 if m.provider == "gemini" else 10
+                return (provider_weight, 999, m.priority)
             candidates.sort(key=assignment_sort)
 
         elif task_type == TaskType.TOPIC_TAGS:
@@ -530,6 +839,494 @@ class LLMRouter:
                             candidates.insert(0, raw_spec)
 
         return candidates
+
+    def invoke_chat(
+        self,
+        task_type: TaskType,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        est_tokens: Optional[int] = None,
+        json_mode: bool = False,
+        groq_json_mode: Optional[bool] = None,
+        temperature: float = 0.2,
+        max_tokens: int = 4096,
+        groq_max_tokens: Optional[int] = None,
+        timeout: int = 60,
+        groq_timeout: Optional[int] = None,
+        preferred_model: Optional[str] = None,
+        multimodal: bool = False,
+        gemini_extra_parts_fn: Optional[Callable[[ModelSpec], List[Dict[str, Any]]]] = None,
+        groq_user_prompt: Optional[str] = None,
+        skip_model_fn: Optional[Callable[[ModelSpec], bool]] = None,
+        validate_and_parse: Optional[Callable[[str, ModelSpec], Any]] = None,
+        post_fn: Optional[Callable[..., Any]] = None,
+        log_prefix: str = "[LLMRouter]",
+        log_fn: Optional[Callable[[str], None]] = None,
+        caller: str = "",
+        video_id: Optional[str] = None,
+        course_name: Optional[str] = None,
+        user_email: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> Optional[Any]:
+        """Execute a chat/completion request across routed Gemini & Groq candidates with fallback."""
+        from backend.llm_audit import (
+            classify_exception,
+            classify_http_status,
+            extract_gemini_metadata,
+            extract_groq_metadata,
+            extract_response_headers,
+            new_request_id,
+            record_llm_event,
+        )
+
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        groq_key = os.getenv("GROQ_API_KEY", "").strip()
+        if not gemini_key and not groq_key:
+            return None
+
+        tokens = est_tokens if est_tokens is not None else (len(system_prompt) + len(user_prompt)) // 4
+        candidates = self.get_candidate_models(
+            task_type,
+            est_tokens=tokens,
+            multimodal=multimodal,
+            preferred_model=preferred_model,
+        )
+        do_post = post_fn or requests.post
+        use_groq_json = json_mode if groq_json_mode is None else groq_json_mode
+        eff_groq_max = groq_max_tokens if groq_max_tokens is not None else min(max_tokens, 4096)
+        eff_groq_timeout = groq_timeout if groq_timeout is not None else timeout
+        req_id = (request_id or "").strip() or new_request_id()
+        eff_caller = caller or log_prefix
+        attempt_idx = 0
+
+        for model_spec in candidates:
+            if skip_model_fn and skip_model_fn(model_spec):
+                continue
+            model_name = model_spec.name
+
+            if model_spec.provider == "gemini" and gemini_key:
+                t0 = time.perf_counter()
+                prompt_chars = len(system_prompt or "") + len(user_prompt or "")
+                try:
+                    api_url = (
+                        f"https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{model_name}:generateContent?key={gemini_key}"
+                    )
+                    user_parts: List[Dict[str, Any]] = [{"text": user_prompt}]
+                    if gemini_extra_parts_fn:
+                        extra = gemini_extra_parts_fn(model_spec) or []
+                        if extra:
+                            user_parts = list(extra) + user_parts
+
+                    gen_config: Dict[str, Any] = {
+                        "temperature": temperature,
+                        "maxOutputTokens": max_tokens,
+                    }
+                    if json_mode:
+                        gen_config["responseMimeType"] = "application/json"
+
+                    payload: Dict[str, Any] = {
+                        "contents": [{"role": "user", "parts": user_parts}],
+                        "generationConfig": gen_config,
+                    }
+                    if system_prompt:
+                        payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+                    resp = do_post(
+                        api_url,
+                        headers={"Content-Type": "application/json"},
+                        json=payload,
+                        timeout=timeout,
+                    )
+                    latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+                    if resp.status_code == 200:
+                        resp_json = resp.json()
+                        gmeta = extract_gemini_metadata(resp_json, getattr(resp, "headers", None))
+                        cand = (resp_json.get("candidates") or [{}])[0]
+                        parts = (cand.get("content") or {}).get("parts") or []
+                        raw = "".join(p.get("text", "") for p in parts).strip()
+                        if raw:
+                            if validate_and_parse is not None:
+                                parsed = validate_and_parse(raw, model_spec)
+                                if parsed is not None:
+                                    self.record_success(model_name, _skip_audit=True)
+                                    record_llm_event(
+                                        request_id=req_id,
+                                        attempt_index=attempt_idx,
+                                        provider="gemini",
+                                        model_name=model_name,
+                                        task_type=task_type,
+                                        caller=eff_caller,
+                                        preferred_model=preferred_model,
+                                        status="success",
+                                        http_status_code=200,
+                                        latency_ms=latency_ms,
+                                        timeout_sec=timeout,
+                                        estimated_input_tokens=tokens,
+                                        prompt_chars=prompt_chars,
+                                        response_chars=len(raw),
+                                        temperature=temperature,
+                                        max_tokens=max_tokens,
+                                        json_mode=json_mode,
+                                        multimodal=multimodal,
+                                        video_id=video_id,
+                                        course_name=course_name,
+                                        user_email=user_email,
+                                        **gmeta,
+                                    )
+                                    return parsed
+                                cooldown = self.record_error(model_name, 200, "Validation/parse returned None", _skip_audit=True)
+                                record_llm_event(
+                                    request_id=req_id,
+                                    attempt_index=attempt_idx,
+                                    provider="gemini",
+                                    model_name=model_name,
+                                    task_type=task_type,
+                                    caller=eff_caller,
+                                    preferred_model=preferred_model,
+                                    status="parse_error",
+                                    http_status_code=200,
+                                    error_type="ValidationError",
+                                    error_message="validate_and_parse returned None",
+                                    latency_ms=latency_ms,
+                                    timeout_sec=timeout,
+                                    estimated_input_tokens=tokens,
+                                    prompt_chars=prompt_chars,
+                                    response_chars=len(raw),
+                                    temperature=temperature,
+                                    max_tokens=max_tokens,
+                                    json_mode=json_mode,
+                                    multimodal=multimodal,
+                                    video_id=video_id,
+                                    course_name=course_name,
+                                    user_email=user_email,
+                                    cooldown_triggered_sec=cooldown,
+                                    **gmeta,
+                                )
+                            else:
+                                self.record_success(model_name, _skip_audit=True)
+                                record_llm_event(
+                                    request_id=req_id,
+                                    attempt_index=attempt_idx,
+                                    provider="gemini",
+                                    model_name=model_name,
+                                    task_type=task_type,
+                                    caller=eff_caller,
+                                    preferred_model=preferred_model,
+                                    status="success",
+                                    http_status_code=200,
+                                    latency_ms=latency_ms,
+                                    timeout_sec=timeout,
+                                    estimated_input_tokens=tokens,
+                                    prompt_chars=prompt_chars,
+                                    response_chars=len(raw),
+                                    temperature=temperature,
+                                    max_tokens=max_tokens,
+                                    json_mode=json_mode,
+                                    multimodal=multimodal,
+                                    video_id=video_id,
+                                    course_name=course_name,
+                                    user_email=user_email,
+                                    **gmeta,
+                                )
+                                return raw
+                        else:
+                            cooldown = self.record_error(model_name, 200, "Empty response text", _skip_audit=True)
+                            record_llm_event(
+                                request_id=req_id,
+                                attempt_index=attempt_idx,
+                                provider="gemini",
+                                model_name=model_name,
+                                task_type=task_type,
+                                caller=eff_caller,
+                                preferred_model=preferred_model,
+                                status="empty_response",
+                                http_status_code=200,
+                                error_message="Gemini returned empty text",
+                                latency_ms=latency_ms,
+                                timeout_sec=timeout,
+                                estimated_input_tokens=tokens,
+                                prompt_chars=prompt_chars,
+                                response_chars=0,
+                                temperature=temperature,
+                                max_tokens=max_tokens,
+                                json_mode=json_mode,
+                                multimodal=multimodal,
+                                video_id=video_id,
+                                course_name=course_name,
+                                user_email=user_email,
+                                cooldown_triggered_sec=cooldown,
+                                **gmeta,
+                            )
+                    else:
+                        err_text = getattr(resp, "text", "")[:500]
+                        cooldown = self.record_error(model_name, resp.status_code, err_text[:150], _skip_audit=True)
+                        record_llm_event(
+                            request_id=req_id,
+                            attempt_index=attempt_idx,
+                            provider="gemini",
+                            model_name=model_name,
+                            task_type=task_type,
+                            caller=eff_caller,
+                            preferred_model=preferred_model,
+                            status=classify_http_status(resp.status_code),
+                            http_status_code=resp.status_code,
+                            error_message=err_text,
+                            latency_ms=latency_ms,
+                            timeout_sec=timeout,
+                            estimated_input_tokens=tokens,
+                            prompt_chars=prompt_chars,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            json_mode=json_mode,
+                            multimodal=multimodal,
+                            video_id=video_id,
+                            course_name=course_name,
+                            user_email=user_email,
+                            cooldown_triggered_sec=cooldown,
+                            extra_metadata={"headers": extract_response_headers(getattr(resp, "headers", None))},
+                        )
+                except Exception as e:
+                    latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+                    err_status, http_code, err_type = classify_exception(e)
+                    cooldown = self.record_error(model_name, http_code or 500, str(e), _skip_audit=True)
+                    record_llm_event(
+                        request_id=req_id,
+                        attempt_index=attempt_idx,
+                        provider="gemini",
+                        model_name=model_name,
+                        task_type=task_type,
+                        caller=eff_caller,
+                        preferred_model=preferred_model,
+                        status=err_status,
+                        http_status_code=http_code,
+                        error_type=err_type,
+                        error_message=str(e),
+                        latency_ms=latency_ms,
+                        timeout_sec=timeout,
+                        estimated_input_tokens=tokens,
+                        prompt_chars=prompt_chars,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        json_mode=json_mode,
+                        multimodal=multimodal,
+                        video_id=video_id,
+                        course_name=course_name,
+                        user_email=user_email,
+                        cooldown_triggered_sec=cooldown,
+                    )
+                    if log_fn:
+                        log_fn(f"{log_prefix} Gemini ({model_name}) error: {e}")
+                attempt_idx += 1
+
+            elif model_spec.provider == "groq" and groq_key:
+                t0 = time.perf_counter()
+                eff_user = groq_user_prompt if groq_user_prompt is not None else user_prompt
+                prompt_chars = len(system_prompt or "") + len(eff_user or "")
+                try:
+                    headers = {
+                        "Authorization": f"Bearer {groq_key}",
+                        "Content-Type": "application/json",
+                    }
+                    messages = []
+                    if system_prompt:
+                        messages.append({"role": "system", "content": system_prompt})
+                    messages.append({"role": "user", "content": eff_user})
+                    payload = {
+                        "model": model_name,
+                        "messages": messages,
+                        "temperature": temperature,
+                        "max_tokens": eff_groq_max,
+                    }
+                    if use_groq_json:
+                        payload["response_format"] = {"type": "json_object"}
+
+                    resp = do_post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers=headers,
+                        json=payload,
+                        timeout=eff_groq_timeout,
+                    )
+                    latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+                    if resp.status_code == 200:
+                        resp_json = resp.json()
+                        qmeta = extract_groq_metadata(resp_json, getattr(resp, "headers", None))
+                        raw = resp_json["choices"][0]["message"]["content"].strip()
+                        if raw:
+                            if validate_and_parse is not None:
+                                parsed = validate_and_parse(raw, model_spec)
+                                if parsed is not None:
+                                    self.record_success(model_name, _skip_audit=True)
+                                    record_llm_event(
+                                        request_id=req_id,
+                                        attempt_index=attempt_idx,
+                                        provider="groq",
+                                        model_name=model_name,
+                                        task_type=task_type,
+                                        caller=eff_caller,
+                                        preferred_model=preferred_model,
+                                        status="success",
+                                        http_status_code=200,
+                                        latency_ms=latency_ms,
+                                        timeout_sec=eff_groq_timeout,
+                                        estimated_input_tokens=tokens,
+                                        prompt_chars=prompt_chars,
+                                        response_chars=len(raw),
+                                        temperature=temperature,
+                                        max_tokens=eff_groq_max,
+                                        json_mode=use_groq_json,
+                                        multimodal=multimodal,
+                                        video_id=video_id,
+                                        course_name=course_name,
+                                        user_email=user_email,
+                                        **qmeta,
+                                    )
+                                    return parsed
+                                cooldown = self.record_error(model_name, 200, "Validation/parse returned None", _skip_audit=True)
+                                record_llm_event(
+                                    request_id=req_id,
+                                    attempt_index=attempt_idx,
+                                    provider="groq",
+                                    model_name=model_name,
+                                    task_type=task_type,
+                                    caller=eff_caller,
+                                    preferred_model=preferred_model,
+                                    status="parse_error",
+                                    http_status_code=200,
+                                    error_type="ValidationError",
+                                    error_message="validate_and_parse returned None",
+                                    latency_ms=latency_ms,
+                                    timeout_sec=eff_groq_timeout,
+                                    estimated_input_tokens=tokens,
+                                    prompt_chars=prompt_chars,
+                                    response_chars=len(raw),
+                                    temperature=temperature,
+                                    max_tokens=eff_groq_max,
+                                    json_mode=use_groq_json,
+                                    multimodal=multimodal,
+                                    video_id=video_id,
+                                    course_name=course_name,
+                                    user_email=user_email,
+                                    cooldown_triggered_sec=cooldown,
+                                    **qmeta,
+                                )
+                            else:
+                                self.record_success(model_name, _skip_audit=True)
+                                record_llm_event(
+                                    request_id=req_id,
+                                    attempt_index=attempt_idx,
+                                    provider="groq",
+                                    model_name=model_name,
+                                    task_type=task_type,
+                                    caller=eff_caller,
+                                    preferred_model=preferred_model,
+                                    status="success",
+                                    http_status_code=200,
+                                    latency_ms=latency_ms,
+                                    timeout_sec=eff_groq_timeout,
+                                    estimated_input_tokens=tokens,
+                                    prompt_chars=prompt_chars,
+                                    response_chars=len(raw),
+                                    temperature=temperature,
+                                    max_tokens=eff_groq_max,
+                                    json_mode=use_groq_json,
+                                    multimodal=multimodal,
+                                    video_id=video_id,
+                                    course_name=course_name,
+                                    user_email=user_email,
+                                    **qmeta,
+                                )
+                                return raw
+                        else:
+                            cooldown = self.record_error(model_name, 200, "Empty response text", _skip_audit=True)
+                            record_llm_event(
+                                request_id=req_id,
+                                attempt_index=attempt_idx,
+                                provider="groq",
+                                model_name=model_name,
+                                task_type=task_type,
+                                caller=eff_caller,
+                                preferred_model=preferred_model,
+                                status="empty_response",
+                                http_status_code=200,
+                                error_message="Groq returned empty text",
+                                latency_ms=latency_ms,
+                                timeout_sec=eff_groq_timeout,
+                                estimated_input_tokens=tokens,
+                                prompt_chars=prompt_chars,
+                                response_chars=0,
+                                temperature=temperature,
+                                max_tokens=eff_groq_max,
+                                json_mode=use_groq_json,
+                                multimodal=multimodal,
+                                video_id=video_id,
+                                course_name=course_name,
+                                user_email=user_email,
+                                cooldown_triggered_sec=cooldown,
+                                **qmeta,
+                            )
+                    else:
+                        err_text = getattr(resp, "text", "")[:500]
+                        cooldown = self.record_error(model_name, resp.status_code, err_text[:150], _skip_audit=True)
+                        record_llm_event(
+                            request_id=req_id,
+                            attempt_index=attempt_idx,
+                            provider="groq",
+                            model_name=model_name,
+                            task_type=task_type,
+                            caller=eff_caller,
+                            preferred_model=preferred_model,
+                            status=classify_http_status(resp.status_code),
+                            http_status_code=resp.status_code,
+                            error_message=err_text,
+                            latency_ms=latency_ms,
+                            timeout_sec=eff_groq_timeout,
+                            estimated_input_tokens=tokens,
+                            prompt_chars=prompt_chars,
+                            temperature=temperature,
+                            max_tokens=eff_groq_max,
+                            json_mode=use_groq_json,
+                            multimodal=multimodal,
+                            video_id=video_id,
+                            course_name=course_name,
+                            user_email=user_email,
+                            cooldown_triggered_sec=cooldown,
+                            extra_metadata={"headers": extract_response_headers(getattr(resp, "headers", None))},
+                        )
+                except Exception as e:
+                    latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+                    err_status, http_code, err_type = classify_exception(e)
+                    cooldown = self.record_error(model_name, http_code or 500, str(e), _skip_audit=True)
+                    record_llm_event(
+                        request_id=req_id,
+                        attempt_index=attempt_idx,
+                        provider="groq",
+                        model_name=model_name,
+                        task_type=task_type,
+                        caller=eff_caller,
+                        preferred_model=preferred_model,
+                        status=err_status,
+                        http_status_code=http_code,
+                        error_type=err_type,
+                        error_message=str(e),
+                        latency_ms=latency_ms,
+                        timeout_sec=eff_groq_timeout,
+                        estimated_input_tokens=tokens,
+                        prompt_chars=prompt_chars,
+                        temperature=temperature,
+                        max_tokens=eff_groq_max,
+                        json_mode=use_groq_json,
+                        multimodal=multimodal,
+                        video_id=video_id,
+                        course_name=course_name,
+                        user_email=user_email,
+                        cooldown_triggered_sec=cooldown,
+                    )
+                    if log_fn:
+                        log_fn(f"{log_prefix} Groq ({model_name}) error: {e}")
+                attempt_idx += 1
+
+        return None
 
     def get_status_overview(self) -> Dict[str, Any]:
         """Diagnostic snapshot of all models in the registry including Redis persistence state."""

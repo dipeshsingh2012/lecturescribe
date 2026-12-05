@@ -12,9 +12,10 @@ Handles two common failure modes when LLMs emit LaTeX math inside JSON strings:
 """
 from __future__ import annotations
 
+import html as _html
 import json
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 _ASCII_WORD_RE = re.compile(r"[a-zA-Z]+")
 
@@ -402,3 +403,718 @@ def repair_latex_in_structure(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {k: repair_latex_in_structure(v) for k, v in obj.items()}
     return obj
+
+
+# ==============================================================================
+# Pure-Python LaTeX-to-HTML Renderer (for WeasyPrint Academic PDFs)
+# ==============================================================================
+
+_LATEX_SYMBOL_MAP: Dict[str, str] = {
+    # Lowercase Greek
+    "alpha": "&alpha;",
+    "beta": "&beta;",
+    "gamma": "&gamma;",
+    "delta": "&delta;",
+    "epsilon": "&epsilon;",
+    "varepsilon": "&#603;",
+    "zeta": "&zeta;",
+    "eta": "&eta;",
+    "theta": "&theta;",
+    "vartheta": "&thetasym;",
+    "iota": "&iota;",
+    "kappa": "&kappa;",
+    "lambda": "&lambda;",
+    "mu": "&mu;",
+    "nu": "&nu;",
+    "xi": "&xi;",
+    "pi": "&pi;",
+    "varpi": "&piv;",
+    "rho": "&rho;",
+    "varrho": "&#1009;",
+    "sigma": "&sigma;",
+    "varsigma": "&sigmaf;",
+    "tau": "&tau;",
+    "upsilon": "&upsilon;",
+    "phi": "&phi;",
+    "varphi": "&#981;",
+    "chi": "&chi;",
+    "psi": "&psi;",
+    "omega": "&omega;",
+    # Uppercase Greek
+    "Gamma": "&Gamma;",
+    "Delta": "&Delta;",
+    "Theta": "&Theta;",
+    "Lambda": "&Lambda;",
+    "Xi": "&Xi;",
+    "Pi": "&Pi;",
+    "Sigma": "&Sigma;",
+    "Upsilon": "&Upsilon;",
+    "Phi": "&Phi;",
+    "Psi": "&Psi;",
+    "Omega": "&Omega;",
+    # Binary operators & relations
+    "cdot": "&middot;",
+    "cdots": "&#8943;",
+    "ldots": "&hellip;",
+    "dots": "&hellip;",
+    "vdots": "&#8942;",
+    "ddots": "&#8945;",
+    "times": "&times;",
+    "div": "&divide;",
+    "pm": "&plusmn;",
+    "mp": "&#8723;",
+    "ast": "&#8727;",
+    "star": "&#8902;",
+    "circ": "&#8728;",
+    "bullet": "&bull;",
+    "oplus": "&oplus;",
+    "otimes": "&otimes;",
+    "odot": "&#8857;",
+    "le": "&le;",
+    "leq": "&le;",
+    "leqslant": "&le;",
+    "ge": "&ge;",
+    "geq": "&ge;",
+    "geqslant": "&ge;",
+    "ne": "&ne;",
+    "neq": "&ne;",
+    "approx": "&asymp;",
+    "thickapprox": "&asymp;",
+    "equiv": "&equiv;",
+    "sim": "&sim;",
+    "simeq": "&#8771;",
+    "cong": "&cong;",
+    "propto": "&prop;",
+    "ll": "&#8810;",
+    "gg": "&#8811;",
+    "prec": "&#8826;",
+    "preceq": "&#10927;",
+    "succ": "&#8827;",
+    "succeq": "&#10928;",
+    "mid": "&#8739;",
+    "nmid": "&#8740;",
+    "parallel": "&#8741;",
+    "perp": "&perp;",
+    # Arrows
+    "to": "&rarr;",
+    "rightarrow": "&rarr;",
+    "gets": "&larr;",
+    "leftarrow": "&larr;",
+    "leftrightarrow": "&harr;",
+    "longrightarrow": "&xrarr;",
+    "longleftarrow": "&xlarr;",
+    "Rightarrow": "&rArr;",
+    "implies": "&rArr;",
+    "Leftarrow": "&lArr;",
+    "Leftrightarrow": "&hArr;",
+    "iff": "&hArr;",
+    "mapsto": "&#8614;",
+    "uparrow": "&uarr;",
+    "downarrow": "&darr;",
+    "nearrow": "&#8599;",
+    "searrow": "&#8600;",
+    # Set theory & logic
+    "in": "&isin;",
+    "notin": "&notin;",
+    "ni": "&ni;",
+    "subset": "&sub;",
+    "subseteq": "&sube;",
+    "supset": "&sup;",
+    "supseteq": "&supe;",
+    "cup": "&cup;",
+    "cap": "&cap;",
+    "bigcup": "&#8899;",
+    "bigcap": "&#8898;",
+    "setminus": "&#8726;",
+    "emptyset": "&empty;",
+    "varnothing": "&empty;",
+    "forall": "&forall;",
+    "exists": "&exist;",
+    "nexists": "&#8708;",
+    "neg": "&not;",
+    "lnot": "&not;",
+    "land": "&and;",
+    "wedge": "&and;",
+    "lor": "&or;",
+    "vee": "&or;",
+    "top": "&#8868;",
+    "bot": "&perp;",
+    "vdash": "&#8866;",
+    "models": "&#8872;",
+    "therefore": "&there4;",
+    "because": "&#8757;",
+    # Calculus & big operators
+    "infty": "&infin;",
+    "nabla": "&nabla;",
+    "partial": "&part;",
+    "sum": "&sum;",
+    "prod": "&prod;",
+    "coprod": "&#8720;",
+    "int": "&int;",
+    "iint": "&#8748;",
+    "iiint": "&#8749;",
+    "oint": "&#8750;",
+    # Misc letters & delimiters
+    "ell": "&#8467;",
+    "hbar": "&#8463;",
+    "Re": "&real;",
+    "Im": "&image;",
+    "aleph": "&alefsym;",
+    "angle": "&ang;",
+    "triangle": "&#9651;",
+    "prime": "&prime;",
+    "dagger": "&dagger;",
+    "ddagger": "&Dagger;",
+    "langle": "&lang;",
+    "rangle": "&rang;",
+    "lfloor": "&lfloor;",
+    "rfloor": "&rfloor;",
+    "lceil": "&lceil;",
+    "rceil": "&rceil;",
+    "lbrace": "{",
+    "rbrace": "}",
+    "vert": "|",
+    "Vert": "&#8214;",
+    "quad": "&emsp;",
+    "qquad": "&emsp;&emsp;",
+    "enspace": "&ensp;",
+    "thinspace": "&thinsp;",
+}
+
+_LATEX_ESCAPED_CHARS: Dict[str, str] = {
+    "|": "&#8214;",
+    "{": "{",
+    "}": "}",
+    "&": "&amp;",
+    "%": "%",
+    "$": "$",
+    "_": "_",
+    "#": "#",
+    ",": "&thinsp;",
+    ":": "&thinsp;",
+    ";": "&nbsp;",
+    "!": "",
+    " ": "&nbsp;",
+}
+
+_LATEX_TEXT_FUNCTIONS = frozenset({
+    "lim", "limsup", "liminf", "max", "min", "sup", "inf",
+    "arg", "argmax", "argmin", "log", "ln", "lg", "exp",
+    "sin", "cos", "tan", "cot", "sec", "csc",
+    "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh",
+    "det", "dim", "ker", "rank", "tr", "Pr", "deg", "gcd",
+    "mod", "bmod", "pmod", "hom", "var", "cov", "corr",
+    "softmax", "sigmoid", "relu", "tanh",
+})
+
+_MATHBB_MAP: Dict[str, str] = {
+    "R": "&#8477;",
+    "N": "&#8469;",
+    "Z": "&#8484;",
+    "Q": "&#8474;",
+    "C": "&#8450;",
+    "H": "&#8461;",
+    "P": "&#8473;",
+    "E": "&#120124;",
+    "F": "&#120125;",
+    "I": "&#120128;",
+    "1": "&#120793;",
+}
+
+_MATHCAL_MAP: Dict[str, str] = {
+    "A": "&#119964;", "B": "&#8492;", "C": "&#119966;", "D": "&#119967;",
+    "E": "&#8496;", "F": "&#8497;", "G": "&#119970;", "H": "&#8459;",
+    "I": "&#8464;", "J": "&#119973;", "K": "&#119974;", "L": "&#8466;",
+    "M": "&#8499;", "N": "&#119977;", "O": "&#119978;", "P": "&#119979;",
+    "Q": "&#119980;", "R": "&#8475;", "S": "&#119982;", "T": "&#119983;",
+    "U": "&#119984;", "V": "&#119985;", "W": "&#119986;", "X": "&#119987;",
+    "Y": "&#119988;", "Z": "&#119989;",
+}
+
+_ACCENT_MARKS: Dict[str, str] = {
+    "vec": "&rarr;",
+    "overrightarrow": "&rarr;",
+    "overleftarrow": "&larr;",
+    "hat": "&#770;",
+    "widehat": "^",
+    "bar": "&#772;",
+    "overline": "&macr;",
+    "tilde": "~",
+    "widetilde": "~",
+    "dot": "&middot;",
+    "ddot": "&uml;",
+}
+
+_SIZING_COMMANDS = frozenset({"left", "right", "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr", "Biggl", "Biggr", "middle"})
+
+
+def _skip_ws(s: str, i: int) -> int:
+    n = len(s)
+    while i < n and s[i].isspace():
+        i += 1
+    return i
+
+
+def _read_braced_or_token(s: str, i: int) -> Tuple[str, int]:
+    """Read a {...} group (stripping outer braces) or a single LaTeX token/character."""
+    i = _skip_ws(s, i)
+    n = len(s)
+    if i >= n:
+        return "", i
+    if s[i] == "{":
+        depth = 1
+        j = i + 1
+        while j < n and depth > 0:
+            if s[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if s[j] == "{":
+                depth += 1
+            elif s[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    return s[i + 1:j], j + 1
+            j += 1
+        return s[i + 1:], n
+    if s[i] == "\\":
+        j = i + 1
+        if j < n and s[j].isalpha():
+            while j < n and s[j].isalpha():
+                j += 1
+            return s[i:j], j
+        if j < n:
+            return s[i:j + 1], j + 1
+        return "\\", j
+    return s[i], i + 1
+
+
+def _read_opt_bracket(s: str, i: int) -> Tuple[Optional[str], int]:
+    """Read an optional [...] group if present."""
+    j = _skip_ws(s, i)
+    n = len(s)
+    if j >= n or s[j] != "[":
+        return None, i
+    depth = 1
+    k = j + 1
+    while k < n and depth > 0:
+        if s[k] == "\\" and k + 1 < n:
+            k += 2
+            continue
+        if s[k] == "[":
+            depth += 1
+        elif s[k] == "]":
+            depth -= 1
+            if depth == 0:
+                return s[j + 1:k], k + 1
+        k += 1
+    return None, i
+
+
+def _render_latex_text_arg(raw: str) -> str:
+    """Render text-mode content inside \\text{...} / \\mathrm{...} while handling inline $...$ if present."""
+    if "$" in raw:
+        return format_markdown_inline_with_math(raw)
+    out: List[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in _LATEX_ESCAPED_CHARS:
+                out.append(_LATEX_ESCAPED_CHARS[nxt])
+                i += 2
+                continue
+            j = i + 1
+            if nxt.isalpha():
+                while j < n and raw[j].isalpha():
+                    j += 1
+                cmd = raw[i + 1:j]
+                if cmd in _LATEX_SYMBOL_MAP:
+                    out.append(_LATEX_SYMBOL_MAP[cmd])
+                    i = j
+                    continue
+        out.append(_html.escape(raw[i]))
+        i += 1
+    return "".join(out)
+
+
+def _split_env_rows_and_cols(body: str) -> List[List[str]]:
+    """Split a LaTeX matrix/cases/aligned environment body into rows and '&'-separated cells."""
+    rows: List[List[str]] = []
+    current_row: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "{":
+            depth += 1
+            buf.append(ch)
+            i += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+        elif depth == 0 and ch == "\\" and i + 1 < n and body[i + 1] == "\\":
+            current_row.append("".join(buf).strip())
+            rows.append(current_row)
+            current_row = []
+            buf = []
+            i += 2
+            # Skip optional [6pt] line spacing
+            _, i = _read_opt_bracket(body, i)
+        elif depth == 0 and ch == "&":
+            current_row.append("".join(buf).strip())
+            buf = []
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    tail = "".join(buf).strip()
+    if tail or current_row:
+        current_row.append(tail)
+        rows.append(current_row)
+    return rows
+
+
+def render_latex_math_to_html(expr: str) -> str:
+    """
+    Convert a LaTeX math expression (without outer $ delimiters) into clean HTML+CSS.
+    Supports fractions, extensible arrows (\\xrightarrow), accents (\\vec, \\hat, \\bar),
+    roots, sub/superscripts, Greek letters, operators, text macros, and environments.
+    """
+    s = (expr or "").strip()
+    if not s:
+        return ""
+
+    atoms: List[str] = []
+    i = 0
+    n = len(s)
+
+    while i < n:
+        ch = s[i]
+
+        if ch.isspace():
+            # Preserve a single space if between two non-empty atoms
+            if atoms and not atoms[-1].endswith(" "):
+                atoms.append(" ")
+            i = _skip_ws(s, i)
+            continue
+
+        if ch == "{":
+            inner, i = _read_braced_or_token(s, i)
+            atoms.append(render_latex_math_to_html(inner))
+            continue
+
+        if ch in ("_", "^"):
+            sub_html = None
+            sup_html = None
+            while i < n and s[i] in ("_", "^"):
+                kind = s[i]
+                arg, i = _read_braced_or_token(s, i + 1)
+                rendered_arg = render_latex_math_to_html(arg)
+                m_rm = re.fullmatch(r"<span class='math-rm'>([^<]+)</span>", rendered_arg)
+                if m_rm:
+                    rendered_arg = m_rm.group(1)
+                if kind == "_":
+                    sub_html = rendered_arg
+                else:
+                    sup_html = rendered_arg
+                i = _skip_ws(s, i)
+
+            # Pop trailing whitespace before attaching script
+            if atoms and atoms[-1] == " ":
+                atoms.pop()
+            base = atoms.pop() if atoms else ""
+            if sub_html is not None and sup_html is not None:
+                atoms.append(
+                    f"{base}"
+                    f"<span class='math-subsup'><span class='math-sup'>{sup_html}</span>"
+                    f"<span class='math-sub'>{sub_html}</span></span>"
+                )
+            elif sub_html is not None:
+                atoms.append(f"{base}<sub>{sub_html}</sub>")
+            elif sup_html is not None:
+                atoms.append(f"{base}<sup>{sup_html}</sup>")
+            continue
+
+        if ch == "\\":
+            if i + 1 >= n:
+                i += 1
+                continue
+            nxt = s[i + 1]
+            if not nxt.isalpha():
+                if nxt == "\\":
+                    atoms.append("<br/>")
+                elif nxt in _LATEX_ESCAPED_CHARS:
+                    atoms.append(_LATEX_ESCAPED_CHARS[nxt])
+                else:
+                    atoms.append(_html.escape(nxt))
+                i += 2
+                continue
+
+            j = i + 1
+            while j < n and s[j].isalpha():
+                j += 1
+            cmd = s[i + 1:j]
+            i = j
+
+            # Skip optional trailing '*' on environments/commands like \operatorname*
+            if cmd in _SIZING_COMMANDS:
+                k = _skip_ws(s, i)
+                if k < n and s[k] == ".":
+                    i = k + 1
+                continue
+
+            if cmd in ("frac", "dfrac", "tfrac", "cfrac"):
+                num, i = _read_braced_or_token(s, i)
+                den, i = _read_braced_or_token(s, i)
+                atoms.append(
+                    "<span class='math-frac'>"
+                    f"<span class='math-frac-row'><span class='math-frac-num'>{render_latex_math_to_html(num)}</span></span>"
+                    f"<span class='math-frac-row'><span class='math-frac-den'>{render_latex_math_to_html(den)}</span></span>"
+                    "</span>"
+                )
+                continue
+
+            if cmd in ("binom", "dbinom", "tbinom"):
+                top, i = _read_braced_or_token(s, i)
+                bot, i = _read_braced_or_token(s, i)
+                atoms.append(
+                    "<span class='math-paren'>(</span>"
+                    "<span class='math-binom'>"
+                    f"<span class='math-frac-row'><span class='math-binom-num'>{render_latex_math_to_html(top)}</span></span>"
+                    f"<span class='math-frac-row'><span class='math-binom-den'>{render_latex_math_to_html(bot)}</span></span>"
+                    "</span>"
+                    "<span class='math-paren'>)</span>"
+                )
+                continue
+
+            if cmd in ("xrightarrow", "xleftarrow"):
+                below, i = _read_opt_bracket(s, i)
+                above, i = _read_braced_or_token(s, i)
+                arrow_cls = "math-xarrow-right" if cmd == "xrightarrow" else "math-xarrow-left"
+                arrow_char = "&#10230;" if cmd == "xrightarrow" else "&#10229;"
+                top_html = render_latex_math_to_html(above) if above else "&nbsp;"
+                bot_html = f"<span class='math-xarrow-bot'>{render_latex_math_to_html(below)}</span>" if below else ""
+                atoms.append(
+                    f"<span class='math-xarrow {arrow_cls}'>"
+                    f"<span class='math-xarrow-top'>{top_html}</span>"
+                    f"<span class='math-xarrow-line'>{arrow_char}</span>"
+                    f"{bot_html}"
+                    "</span>"
+                )
+                continue
+
+            if cmd == "sqrt":
+                deg, i = _read_opt_bracket(s, i)
+                radicand, i = _read_braced_or_token(s, i)
+                deg_html = f"<sup class='math-sqrt-deg'>{render_latex_math_to_html(deg)}</sup>" if deg else ""
+                atoms.append(
+                    f"<span class='math-atom'>{deg_html}&radic;"
+                    f"<span class='math-sqrt'>{render_latex_math_to_html(radicand)}</span></span>"
+                )
+                continue
+
+            if cmd in _ACCENT_MARKS:
+                arg, i = _read_braced_or_token(s, i)
+                base_html = render_latex_math_to_html(arg)
+                if cmd in ("overline", "bar"):
+                    atoms.append(f"<span class='math-overline'>{base_html}</span>")
+                elif cmd == "vec" or cmd == "overrightarrow":
+                    atoms.append(
+                        "<span class='math-accent math-accent-vec'>"
+                        "<span class='math-accent-mark'>&rarr;</span>"
+                        f"<span class='math-accent-base'>{base_html}</span>"
+                        "</span>"
+                    )
+                else:
+                    mark = _ACCENT_MARKS[cmd]
+                    atoms.append(
+                        "<span class='math-accent'>"
+                        f"<span class='math-accent-mark'>{mark}</span>"
+                        f"<span class='math-accent-base'>{base_html}</span>"
+                        "</span>"
+                    )
+                continue
+
+            if cmd == "underline":
+                arg, i = _read_braced_or_token(s, i)
+                atoms.append(f"<span class='math-underline'>{render_latex_math_to_html(arg)}</span>")
+                continue
+
+            if cmd in ("text", "textrm", "textnormal", "textup", "textmd", "mathrm", "mathsf", "operatorname"):
+                if i < n and s[i] == "*":
+                    i += 1
+                arg, i = _read_braced_or_token(s, i)
+                # Strip redundant math-rm wrapper if used directly as a standalone word inside sub/sup
+                atoms.append(f"<span class='math-rm'>{_render_latex_text_arg(arg)}</span>")
+                continue
+
+            if cmd in ("textbf", "mathbf", "boldsymbol", "bm"):
+                arg, i = _read_braced_or_token(s, i)
+                atoms.append(f"<strong class='math-bf'>{render_latex_math_to_html(arg)}</strong>")
+                continue
+
+            if cmd in ("textit", "mathit"):
+                arg, i = _read_braced_or_token(s, i)
+                atoms.append(f"<em class='math-it'>{render_latex_math_to_html(arg)}</em>")
+                continue
+
+            if cmd in ("texttt", "mathtt"):
+                arg, i = _read_braced_or_token(s, i)
+                atoms.append(f"<code class='math-tt'>{_html.escape(arg)}</code>")
+                continue
+
+            if cmd == "mathbb":
+                arg, i = _read_braced_or_token(s, i)
+                mapped = "".join(_MATHBB_MAP.get(c, _html.escape(c)) for c in arg)
+                atoms.append(f"<span class='math-bb'>{mapped}</span>")
+                continue
+
+            if cmd == "mathcal":
+                arg, i = _read_braced_or_token(s, i)
+                mapped = "".join(_MATHCAL_MAP.get(c, _html.escape(c)) for c in arg)
+                atoms.append(f"<span class='math-cal'>{mapped}</span>")
+                continue
+
+            if cmd == "boxed":
+                arg, i = _read_braced_or_token(s, i)
+                atoms.append(f"<span class='math-boxed'>{render_latex_math_to_html(arg)}</span>")
+                continue
+
+            if cmd == "begin":
+                env, i = _read_braced_or_token(s, i)
+                end_token = f"\\end{{{env}}}"
+                end_idx = s.find(end_token, i)
+                if end_idx == -1:
+                    env_body = s[i:]
+                    i = n
+                else:
+                    env_body = s[i:end_idx]
+                    i = end_idx + len(end_token)
+                rows = _split_env_rows_and_cols(env_body)
+                row_html = "".join(
+                    "<tr>" + "".join(f"<td>{render_latex_math_to_html(cell)}</td>" for cell in r) + "</tr>"
+                    for r in rows
+                )
+                env_clean = env.rstrip("*")
+                if env_clean in ("bmatrix", "pmatrix", "vmatrix", "Vmatrix", "matrix"):
+                    atoms.append(f"<table class='math-matrix math-matrix-{env_clean}'>{row_html}</table>")
+                elif env_clean == "cases":
+                    atoms.append(f"<span class='math-cases'><table class='math-matrix'>{row_html}</table></span>")
+                else:
+                    atoms.append(f"<table class='math-aligned'>{row_html}</table>")
+                continue
+
+            if cmd in _LATEX_SYMBOL_MAP:
+                atoms.append(_LATEX_SYMBOL_MAP[cmd])
+                continue
+
+            if cmd in _LATEX_TEXT_FUNCTIONS:
+                atoms.append(f"<span class='math-fn'>{_html.escape(cmd)}</span>")
+                continue
+
+            # Fallback for unknown text-like commands
+            atoms.append(f"<span class='math-fn'>{_html.escape(cmd)}</span>")
+            continue
+
+        # Ordinary character
+        if ch in ("=", "+", "-", "<", ">", ","):
+            if atoms and atoms[-1] != " " and ch != ",":
+                atoms.append(f" {_html.escape(ch)} ")
+            else:
+                atoms.append(_html.escape(ch))
+        elif ch.isdigit() or ch in ("(", ")", "[", "]", "|", "/", ".", ":", ";", "!", "'"):
+            atoms.append(f"<span class='math-rm'>{_html.escape(ch)}</span>" if ch.isdigit() else _html.escape(ch))
+        else:
+            atoms.append(_html.escape(ch))
+        i += 1
+
+    result = "".join(atoms)
+    result = re.sub(r" {2,}", " ", result).strip()
+    return result
+
+
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_NESTED_BRACE_ARG = r"\{(?:[^{}]|\{[^{}]*\})*\}"
+_BARE_LATEX_FALLBACK_RE = re.compile(
+    r"((?:\\Delta|\\alpha|\\beta|\\gamma|\\sigma|\\mu|\\theta|\\lambda|\\omega)"
+    rf"(?:_(?:{_NESTED_BRACE_ARG}|[a-zA-Z0-9])|\^(?:{_NESTED_BRACE_ARG}|[a-zA-Z0-9]))*)"
+)
+
+
+def format_markdown_inline_with_math(text: str) -> str:
+    """
+    Format inline Markdown (code, bold, italic, links) and LaTeX math ($...$, $$...$$,
+    \\(...\\), \\[...\\]) cleanly into HTML without corrupting '*' inside math or HTML tags.
+    """
+    if not text:
+        return ""
+
+    # First protect inline code spans
+    code_placeholders: List[str] = []
+
+    def _stash_code(m: re.Match) -> str:
+        idx = len(code_placeholders)
+        code_placeholders.append(f"<code class='inline-code'>{_html.escape(m.group(1))}</code>")
+        return f"\x00CODE{idx}\x00"
+
+    working = _INLINE_CODE_RE.sub(_stash_code, text.strip())
+
+    # Next extract and render math spans BEFORE HTML escaping & bold/italic matching
+    math_placeholders: List[str] = []
+
+    def _stash_math(m: re.Match) -> str:
+        idx = len(math_placeholders)
+        if m.group(2) is not None:
+            inner = render_latex_math_to_html(m.group(2))
+            math_placeholders.append(f"<div class='math-display'>{inner}</div>")
+        elif m.group(4) is not None:
+            inner = render_latex_math_to_html(m.group(4))
+            math_placeholders.append(f"<div class='math-display'>{inner}</div>")
+        elif m.group(3) is not None:
+            inner = render_latex_math_to_html(m.group(3))
+            math_placeholders.append(f"<span class='math-inline'>{inner}</span>")
+        elif m.group(5) is not None:
+            inner = render_latex_math_to_html(m.group(5))
+            math_placeholders.append(f"<span class='math-inline'>{inner}</span>")
+        else:
+            math_placeholders.append(_html.escape(m.group(0)))
+        return f"\x00MATH{idx}\x00"
+
+    working = _UNIFIED_MATH_SPAN_RE.sub(_stash_math, working)
+
+    # Also handle bare LaTeX symbols/scripts left outside $...$ (e.g. (\Delta_{\text{lead}}))
+    def _stash_bare_latex(m: re.Match) -> str:
+        idx = len(math_placeholders)
+        math_placeholders.append(render_latex_math_to_html(m.group(1)))
+        return f"\x00MATH{idx}\x00"
+
+    working = _BARE_LATEX_FALLBACK_RE.sub(_stash_bare_latex, working)
+
+    # Handle bare Unicode Greek + LaTeX sub/superscripts like Δ_{\text{lead}}
+    def _stash_unicode_script(m: re.Match) -> str:
+        idx = len(math_placeholders)
+        sym = "&Delta;" if m.group(1) == "Δ" else _html.escape(m.group(1))
+        sub = m.group(2)
+        sub_clean = re.sub(r"^\\text\{([^}]+)\}$", r"\1", sub)
+        math_placeholders.append(f"{sym}<sub>{_html.escape(sub_clean)}</sub>")
+        return f"\x00MATH{idx}\x00"
+
+    working = re.sub(r"(Δ)_\{((?:[^{}]|\{[^{}]*\})*)\}", _stash_unicode_script, working)
+
+    # Escape remaining prose HTML and format markdown links/bold/italic
+    escaped = _html.escape(working)
+    escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", escaped)
+    escaped = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"<a href='\2'>\1</a>", escaped)
+
+    # Restore math and code placeholders
+    for idx, val in enumerate(math_placeholders):
+        escaped = escaped.replace(f"\x00MATH{idx}\x00", val)
+    for idx, val in enumerate(code_placeholders):
+        escaped = escaped.replace(f"\x00CODE{idx}\x00", val)
+
+    return escaped

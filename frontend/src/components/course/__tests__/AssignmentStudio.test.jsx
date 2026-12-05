@@ -590,4 +590,125 @@ describe('AssignmentStudio Component', () => {
     expect(nb.cells).toHaveLength(3);
     expect(nb.cells[1].cell_type).toBe('code');
   });
+
+  it('refreshes available models list when clicking refresh button', async () => {
+    const refreshedModelsData = {
+      status: 'success',
+      models: [
+        ...mockModelsData.models,
+        { id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', provider: 'Google Gemini', contextWindow: 1048576, isRecommended: false }
+      ],
+      recommended_model: 'gemini-3.8-flash',
+      refreshed: true
+    };
+
+    global.fetch = vi.fn().mockImplementation(async (url) => {
+      if (url.includes('/api/llm/available-models?refresh=true')) {
+        return { ok: true, json: async () => refreshedModelsData };
+      }
+      if (url.includes('/api/llm/available-models')) {
+        return { ok: true, json: async () => mockModelsData };
+      }
+      return { ok: true, json: async () => ({ status: 'success' }) };
+    });
+
+    render(
+      <AssignmentStudio
+        courseName="Machine Learning"
+        onClose={vi.fn()}
+        currentTheme={mockTheme}
+      />
+    );
+
+    const refreshBtn = await screen.findByRole('button', { name: /Refresh available models/i });
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/llm/available-models?refresh=true'));
+    });
+  });
+
+  it('runs content authenticity verification and renders verification report panel', async () => {
+    global.fetch = vi.fn().mockImplementation(async (url, opts) => {
+      if (url.includes('/api/llm/available-models')) {
+        return { ok: true, json: async () => mockModelsData };
+      }
+      if (url.includes('/assignments/studio/asgn_studio_verify/verify')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'success',
+            overall_status: 'issues_found',
+            authenticity_score: 73,
+            summary: {
+              inline_citations_count: 2,
+              references_count: 1,
+              verified_references_count: 1,
+              unverified_references_count: 0,
+              orphan_citations_count: 1,
+              unused_references_count: 0,
+              flagged_claims_count: 1,
+              total_claims_checked: 2
+            },
+            references: [
+              {
+                index: 1,
+                status: 'verified',
+                matched_title: 'Attention Is All You Need',
+                matched_year: '2017',
+                verified_url: 'https://doi.org/10.48550/arXiv.1706.03762'
+              }
+            ],
+            orphan_citations: [{ raw: 'Booth et al., 2016', type: 'author_year' }],
+            unused_references: [],
+            structural_issues: [],
+            claims: [
+              {
+                claim: 'Booth et al. (2016) is cited without a bibliography entry.',
+                verdict: 'needs_review',
+                evidence: 'Missing from ## References',
+                suggested_fix: 'Add verified bibliographic entry for Booth et al. (2016).'
+              }
+            ]
+          })
+        };
+      }
+      if (url.includes('/assignments/studio/asgn_studio_verify')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'success',
+            session_id: 'asgn_studio_verify',
+            title: 'GenAI Research Guide',
+            selected_model: 'gemini-3.8-flash',
+            problem_statement: 'Write a guide on GenAI tools.',
+            chat_history: [],
+            draft_markdown: '# GenAI Research Guide\n\nSee (Booth et al., 2016).',
+            citations: [],
+            studio_status: 'drafting'
+          })
+        };
+      }
+      return { ok: true, json: async () => ({ status: 'success' }) };
+    });
+
+    render(
+      <AssignmentStudio
+        courseName="Research Methods"
+        initialSessionId="asgn_studio_verify"
+        onClose={vi.fn()}
+        currentTheme={mockTheme}
+      />
+    );
+
+    const verifyBtn = await screen.findByRole('button', { name: /Verify Content/i });
+    fireEvent.click(verifyBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('verification-report-panel')).toBeInTheDocument();
+      expect(screen.getByText(/Score: 73\/100/i)).toBeInTheDocument();
+      expect(screen.getByText(/Attention Is All You Need/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Ask Co-Pilot to Fix Issues/i })).toBeInTheDocument();
+    });
+  });
 });

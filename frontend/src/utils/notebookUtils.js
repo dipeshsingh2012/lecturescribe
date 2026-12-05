@@ -153,12 +153,14 @@ export function buildIpynbObject(draftMarkdown = '') {
 export function downloadIpynbObject(notebookObj, title = 'assignment_notebook') {
   const json = JSON.stringify(notebookObj, null, 2);
   const blob = new Blob([json], { type: 'application/x-ipynb+json;charset=utf-8' });
+  const strippedTitle = String(title || 'assignment_notebook')
+    .trim()
+    .replace(/(?:\.ipynb)+$/i, '');
   const safeName =
-    String(title || 'assignment_notebook')
-      .trim()
+    strippedTitle
       .replace(/[^a-zA-Z0-9_-]+/g, '_')
       .replace(/^_+|_+$/g, '') || 'assignment_notebook';
-  const filename = safeName.endsWith('.ipynb') ? safeName : `${safeName}.ipynb`;
+  const filename = `${safeName}.ipynb`;
 
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

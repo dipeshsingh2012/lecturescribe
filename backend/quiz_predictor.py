@@ -72,70 +72,29 @@ def predict_quizzes_from_cues(
     )
 
     user_prompt = f"Lecture Title: {actual_title}\nVideo ID: {video_id}\n\nTranscript Cues:\n{cues_text}\n\nJSON output:"
-    est_tokens = (len(system_prompt) + len(user_prompt)) // 4
+    def _parse_quiz_predictions(raw: str) -> Optional[List[Dict[str, Any]]]:
+        cleaned = re.sub(r"^```(?:json)?\s*", "", raw.strip())
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+        data = json.loads(cleaned)
+        if isinstance(data, list):
+            return _normalize_predictions(data, video_id)
+        return None
 
-    candidates = llm_router.get_candidate_models(TaskType.QUIZ, est_tokens=est_tokens)
-    for model_spec in candidates:
-        model_name = model_spec.name
-        # 1. Google Gemini via REST
-        if model_spec.provider == "gemini" and gemini_key:
-            try:
-                import requests
-                api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
-                payload = {
-                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "generationConfig": {
-                        "temperature": 0.1,
-                        "responseMimeType": "application/json",
-                        "maxOutputTokens": 2048
-                    }
-                }
-                resp = requests.post(api_url, headers={"Content-Type": "application/json"}, json=payload, timeout=45)
-                if resp.status_code == 200:
-                    cand = (resp.json().get("candidates") or [{}])[0]
-                    parts = (cand.get("content") or {}).get("parts") or []
-                    raw = "".join(p.get("text", "") for p in parts).strip()
-                    raw = re.sub(r"^```(?:json)?\s*", "", raw)
-                    raw = re.sub(r"\s*```$", "", raw)
-                    data = json.loads(raw)
-                    if isinstance(data, list):
-                        llm_router.record_success(model_name)
-                        return _normalize_predictions(data, video_id)
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                logger.warning(f"[Quiz Predictor Gemini Notice] ({model_name}) Skipped: {e}")
-
-        # 2. Groq via OpenAI-compatible endpoint
-        elif model_spec.provider == "groq" and groq_key:
-            try:
-                import requests
-                headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
-                payload = {
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ],
-                    "temperature": 0.1,
-                    "max_tokens": 2000
-                }
-                resp = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=45)
-                if resp.status_code == 200:
-                    raw = resp.json()["choices"][0]["message"]["content"].strip()
-                    raw = re.sub(r"^```(?:json)?\s*", "", raw)
-                    raw = re.sub(r"\s*```$", "", raw)
-                    data = json.loads(raw)
-                    if isinstance(data, list):
-                        llm_router.record_success(model_name)
-                        return _normalize_predictions(data, video_id)
-                llm_router.record_error(model_name, resp.status_code, resp.text[:150])
-            except Exception as e:
-                llm_router.record_error(model_name, 500, str(e))
-                logger.warning(f"[Quiz Predictor Groq Notice] ({model_name}) Skipped: {e}")
-
-    return []
+    return llm_router.invoke_chat(
+        TaskType.QUIZ,
+        system_prompt,
+        user_prompt,
+        json_mode=True,
+        groq_json_mode=False,
+        temperature=0.1,
+        max_tokens=2048,
+        groq_max_tokens=2000,
+        timeout=45,
+        groq_timeout=45,
+        validate_and_parse=lambda raw, _spec: _parse_quiz_predictions(raw),
+        log_prefix="[Quiz Predictor]",
+        log_fn=logger.warning,
+    ) or []
 
 
 def _normalize_predictions(items: List[Dict[str, Any]], video_id: str) -> List[Dict[str, Any]]:

@@ -171,5 +171,97 @@ describe('useLectureSummary hook', () => {
     );
     expect(hookResult.result.current.currentSummary.submissionSummary100).toBe(shortText);
   });
+
+  it('auto-triggers comprehensive summary generation once when fetched summaries are empty and transcript is available', async () => {
+    const generatedSummary = {
+      id: 9,
+      videoId: 'v500',
+      summaryType: 'comprehensive',
+      markdownText: '## Auto Generated Notes',
+      submissionText: 'Auto generated prose.',
+      wordCount: 40
+    };
+
+    global.fetch = vi.fn().mockImplementation((url) => {
+      if (url.includes('/api/summary/lecture')) {
+        return Promise.resolve({ ok: true, json: async () => ({ summaries: {}, generating: false }) });
+      }
+      if (url.includes('/api/summary/generate')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ status: 'success', summary: generatedSummary, cached: false })
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+
+    const activeData = {
+      videoId: 'v500',
+      title: 'Statistics 101',
+      cues: [{ time: '00:00', text: 'Bayes theorem overview.' }]
+    };
+
+    let hookResult;
+    await act(async () => {
+      hookResult = renderHook(() => useLectureSummary(activeData, 'student@example.com'));
+    });
+
+    const generateCalls = global.fetch.mock.calls.filter(([u]) => String(u).includes('/api/summary/generate'));
+    expect(generateCalls).toHaveLength(1);
+    const body = JSON.parse(generateCalls[0][1].body);
+    expect(body.bypass_cache).toBe(false);
+    expect(body.summary_type).toBe('comprehensive');
+    expect(hookResult.result.current.currentSummary).toEqual(generatedSummary);
+  });
+
+  it('re-fetches and auto-generates when transcript becomes available after Whisper transcription', async () => {
+    const generatedSummary = {
+      id: 10,
+      videoId: 'v600',
+      summaryType: 'comprehensive',
+      markdownText: '## Transcribed Summary',
+      submissionText: 'Prose after transcription.',
+      wordCount: 55
+    };
+
+    global.fetch = vi.fn().mockImplementation((url) => {
+      if (url.includes('/api/summary/lecture')) {
+        return Promise.resolve({ ok: true, json: async () => ({ summaries: {} }) });
+      }
+      if (url.includes('/api/summary/generate')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ status: 'success', summary: generatedSummary })
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+
+    const initialData = { videoId: 'v600', title: 'No Captions Yet', cues: [], transcript_available: false };
+    let hookResult;
+    await act(async () => {
+      hookResult = renderHook(({ data }) => useLectureSummary(data, 'student@example.com'), {
+        initialProps: { data: initialData }
+      });
+    });
+
+    // No generate call while transcript is unavailable
+    expect(global.fetch.mock.calls.filter(([u]) => String(u).includes('/api/summary/generate'))).toHaveLength(0);
+
+    // Whisper transcription finishes and populates cues
+    const transcribedData = {
+      videoId: 'v600',
+      title: 'No Captions Yet',
+      cues: [{ time: '00:00', text: 'Transcribed lecture text.' }],
+      transcript_available: true
+    };
+    await act(async () => {
+      hookResult.rerender({ data: transcribedData });
+    });
+
+    const generateCalls = global.fetch.mock.calls.filter(([u]) => String(u).includes('/api/summary/generate'));
+    expect(generateCalls).toHaveLength(1);
+    expect(hookResult.result.current.currentSummary).toEqual(generatedSummary);
+  });
 });
 

@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import MarkdownWithTimestamps from '../common/MarkdownWithTimestamps';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
+import DetailedExplanationAccordion from '../common/DetailedExplanationAccordion';
 import QuestionFeedback from '../quiz/QuestionFeedback';
 
 export default function LectureQuiz({
@@ -587,89 +588,27 @@ export default function LectureQuiz({
 
               {/* Detailed Explanation Accordion */}
               {isAnswered && (
-                <Accordion
+                <DetailedExplanationAccordion
                   expanded={expandedExplanation[q.id] || false}
-                  onChange={(e, isExpanded) => {
+                  onToggle={(e, isExpanded) => {
                     setExpandedExplanation(prev => ({ ...prev, [q.id]: isExpanded }));
                     if (isExpanded && !detailedExplanations[q.id] && !explanationLoading[q.id]) {
                       fetchDetailedExplanation(q.id, q);
                     }
                   }}
-                  sx={{
-                    mt: 2,
-                    bgcolor: 'rgba(99, 102, 241, 0.05)',
-                    border: `1px solid ${cardBorder}`,
-                    borderRadius: 1.5,
-                    '&:before': { display: 'none' },
-                    boxShadow: 'none'
-                  }}
-                >
-                  <AccordionSummary
-                    expandIcon={<ChevronDown size={18} />}
-                    sx={{
-                      minHeight: 48,
-                      '& .MuiAccordionSummary-content': {
-                        margin: '12px 0',
-                        alignItems: 'center'
-                      }
-                    }}
-                  >
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flex: 1 }}>
-                      <BookOpen size={18} color={primaryColor} />
-                      <Typography
-                        variant="subtitle2"
-                        sx={{
-                          fontWeight: 700,
-                          color: textPrimary,
-                          fontSize: '0.9rem'
-                        }}
-                      >
-                        Detailed Explanation
-                      </Typography>
-                      {explanationLoading[q.id] && (
-                        <CircularProgress size={14} sx={{ color: primaryColor }} />
-                      )}
-                      {detailedExplanations[q.id] && !explanationLoading[q.id] && (
-                        <>
-                          <Chip
-                            label="Ready"
-                            size="small"
-                            sx={{
-                              height: 20,
-                              fontSize: '0.65rem',
-                              fontWeight: 700,
-                              bgcolor: 'rgba(16, 185, 129, 0.15)',
-                              color: '#10b981'
-                            }}
-                          />
-                          <ResponseTimeBadge ms={explanationResponseTimes[q.id]} />
-                        </>
-                      )}
-                    </Box>
-                  </AccordionSummary>
-                  <AccordionDetails sx={{ pt: 0 }}>
-                    <Divider sx={{ mb: 2, borderColor: cardBorder }} />
-                    {explanationLoading[q.id] ? (
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, py: 2 }}>
-                        <CircularProgress size={20} sx={{ color: primaryColor }} />
-                        <Typography variant="body2" sx={{ color: textSecondary }}>
-                          Generating detailed explanation with lecture context, course materials, and web sources...
-                        </Typography>
-                      </Box>
-                    ) : detailedExplanations[q.id] ? (
-                      <Box sx={{ color: textPrimary, fontSize: '0.9rem', lineHeight: 1.7 }}>
-                        <MarkdownWithTimestamps
-                          content={detailedExplanations[q.id]}
-                          onTimestampClick={handleCueClick}
-                        />
-                      </Box>
-                    ) : (
-                      <Typography variant="body2" sx={{ color: textSecondary, fontStyle: 'italic' }}>
-                        Click to generate a comprehensive explanation using lecture transcript, course-wide context, and academic web sources.
-                      </Typography>
-                    )}
-                  </AccordionDetails>
-                </Accordion>
+                  title="Detailed Explanation"
+                  loading={explanationLoading[q.id]}
+                  explanationText={detailedExplanations[q.id]}
+                  responseTimeMs={explanationResponseTimes[q.id]}
+                  loadingMessage="Generating detailed explanation with lecture context, course materials, and web sources..."
+                  emptyMessage="Click to generate a comprehensive explanation using lecture transcript, course-wide context, and academic web sources."
+                  onTimestampClick={handleCueClick}
+                  mt={2}
+                  primaryColor={primaryColor}
+                  textPrimary={textPrimary}
+                  textSecondary={textSecondary}
+                  cardBorder={cardBorder}
+                />
               )}
 
               {/* Question Feedback & Quality Calibration */}

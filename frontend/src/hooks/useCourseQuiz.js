@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { API_BASE } from '../utils/constants';
 import { normalizeCourseSlug } from '../utils/routing';
+import { requestDetailedQuizExplanation } from '../utils/quizHelpers';
 
 export function filterAcademicQuestions(questions) {
   if (!Array.isArray(questions)) return [];
@@ -251,50 +252,26 @@ export default function useCourseQuiz(courseName, userEmail = null) {
   const fetchDetailedExplanation = useCallback(async (questionId, questionData) => {
     if (!cleanCourse || !questionData) return;
 
-    const loadingKey = `${questionId}`;
-    setExplanationLoading(prev => ({ ...prev, [loadingKey]: true }));
-
-    const t0 = performance.now();
-    try {
-      const emailParam = userEmail ? `?email=${encodeURIComponent(userEmail)}` : '';
-      const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/quiz/explanation${emailParam}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          question_id: questionId,
-          question: questionData.question,
-          options: questionData.options,
-          correct_index: questionData.correct_index,
-          explanation: questionData.explanation,
-          timestamp: questionData.timestamp,
-          lecture_id: questionData.lecture_id,
-          course_name: cleanCourse,
-          regenerate: false
-        })
-      });
-
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.detail || `Server returned ${res.status}`);
-      }
-
-      const data = await res.json();
-      const elapsedMs = data.response_time_ms ?? (!data.cached ? Math.max(1, Math.round(performance.now() - t0)) : null);
-      setDetailedExplanations(prev => ({
-        ...prev,
-        [questionId]: data.detailed_explanation
-      }));
-      if (elapsedMs) {
-        setExplanationResponseTimes(prev => ({
-          ...prev,
-          [questionId]: elapsedMs
-        }));
-      }
-    } catch (err) {
-      console.error('Failed to fetch detailed course quiz explanation:', err);
-    } finally {
-      setExplanationLoading(prev => ({ ...prev, [loadingKey]: false }));
-    }
+    const emailParam = userEmail ? `?email=${encodeURIComponent(userEmail)}` : '';
+    await requestDetailedQuizExplanation({
+      url: `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/quiz/explanation${emailParam}`,
+      payload: {
+        question_id: questionId,
+        question: questionData.question,
+        options: questionData.options,
+        correct_index: questionData.correct_index,
+        explanation: questionData.explanation,
+        timestamp: questionData.timestamp,
+        lecture_id: questionData.lecture_id,
+        course_name: cleanCourse,
+        regenerate: false
+      },
+      questionId,
+      setExplanationLoading,
+      setDetailedExplanations,
+      setExplanationResponseTimes,
+      logLabel: 'Failed to fetch detailed course quiz explanation:'
+    });
   }, [courseSlug, cleanCourse, userEmail]);
 
   const selectAnswer = useCallback((questionId, optionIndex) => {

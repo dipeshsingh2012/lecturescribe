@@ -548,6 +548,11 @@ def transcribe_lecture(
     pinecone_chunks = pinecone_rag_engine.ingest_transcript(video_id, title, cues)
     if redis_cache:
         redis_cache.invalidate_video(video_id)
+    threading.Thread(
+        target=_async_post_import_summaries,
+        args=(video_id, title, cues, email, course_name),
+        daemon=True,
+    ).start()
 
     return {
         **saved,
@@ -863,6 +868,63 @@ def get_lecture_quiz(
     }
 
 
+def _auto_ingest_caption_track(
+    clean_vid: str,
+    cfg: Dict[str, Any],
+    *,
+    title_val: str,
+    dur_str: str,
+    ref_url: str,
+    summary_sections: Optional[List[Any]] = None,
+    course_name: str = "",
+    user_email: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fetch default WebVTT track from player config, persist cues, invalidate cache, and index async."""
+    tracks = get_text_tracks(cfg)
+    if not tracks:
+        return None
+    track = next((t for t in tracks if t.get("default")), tracks[0])
+    vtt_url = track.get("url") or track.get("src")
+    if not vtt_url:
+        return None
+    vtt_content = fetch_vtt(vtt_url)
+    raw_segments = parse_vtt(vtt_content)
+    fetched_cues = [
+        {"time": format_timestamp(s["start"]), "text": s["text"]}
+        for s in raw_segments
+        if str(s.get("text") or "").strip()
+    ]
+    if not fetched_cues:
+        return None
+
+    cap_lbl = track.get("label") or "Caption track"
+    src_url = ref_url or f"https://video.lecturescribe.local/{clean_vid}"
+    db_manager.save_video_transcript(
+        video_id=clean_vid,
+        title=title_val,
+        duration=dur_str,
+        source_url=src_url,
+        caption_label=cap_lbl,
+        cues=fetched_cues,
+        summary_sections=summary_sections if summary_sections is not None else [],
+        user_email=user_email,
+        course_name=course_name,
+    )
+    if redis_cache:
+        redis_cache.invalidate_video(clean_vid)
+    threading.Thread(
+        target=_async_post_import_indexing,
+        args=(clean_vid, title_val, fetched_cues, user_email, course_name),
+        daemon=True,
+    ).start()
+    return {
+        "cues": fetched_cues,
+        "duration": dur_str,
+        "caption_label": cap_lbl,
+        "source_url": src_url,
+    }
+
+
 @app.post("/api/lecture/{video_id}/quiz")
 def generate_lecture_quiz_endpoint(
     video_id: str,
@@ -896,44 +958,24 @@ def generate_lecture_quiz_endpoint(
         try:
             ref_url = saved.get("sourceUrl") or saved.get("source_url") or ""
             cfg = fetch_player_config(clean_vid, referer=ref_url)
-            tracks = get_text_tracks(cfg)
-            if tracks:
-                track = next((t for t in tracks if t.get("default")), tracks[0])
-                vtt_url = track.get("url") or track.get("src")
-                if vtt_url:
-                    vtt_content = fetch_vtt(vtt_url)
-                    raw_segments = parse_vtt(vtt_content)
-                    fetched_cues = [
-                        {"time": format_timestamp(s["start"]), "text": s["text"]}
-                        for s in raw_segments
-                        if str(s.get("text") or "").strip()
-                    ]
-                    if fetched_cues:
-                        raw_dur = cfg.get("video", {}).get("duration") or saved.get("duration")
-                        dur_str = format_duration(raw_dur) if isinstance(raw_dur, (int, float)) else str(raw_dur or "Unknown")
-                        cap_lbl = track.get("label") or "Caption track"
-                        c_name = saved.get("course_name") or extract_course_name(title)
-                        db_manager.save_video_transcript(
-                            video_id=clean_vid,
-                            title=title,
-                            duration=dur_str,
-                            source_url=ref_url or f"https://video.lecturescribe.local/{clean_vid}",
-                            caption_label=cap_lbl,
-                            cues=fetched_cues,
-                            summary_sections=[],
-                            course_name=c_name
-                        )
-                        if redis_cache:
-                            redis_cache.invalidate_video(clean_vid)
-                        threading.Thread(
-                            target=_async_post_import_indexing,
-                            args=(clean_vid, title, fetched_cues, clean_email, c_name),
-                            daemon=True
-                        ).start()
-                        cues = fetched_cues
-                        saved["cues"] = cues
-                        saved["duration"] = dur_str
-                        saved["caption_label"] = cap_lbl
+            raw_dur = cfg.get("video", {}).get("duration") or saved.get("duration")
+            dur_str = format_duration(raw_dur) if isinstance(raw_dur, (int, float)) else str(raw_dur or "Unknown")
+            c_name = saved.get("course_name") or extract_course_name(title)
+            cap_res = _auto_ingest_caption_track(
+                clean_vid,
+                cfg,
+                title_val=title,
+                dur_str=dur_str,
+                ref_url=ref_url,
+                summary_sections=[],
+                course_name=c_name,
+                user_email=clean_email,
+            )
+            if cap_res:
+                cues = cap_res["cues"]
+                saved["cues"] = cues
+                saved["duration"] = cap_res["duration"]
+                saved["caption_label"] = cap_res["caption_label"]
         except Exception as auto_exc:
             print(f"⚠️ [Quiz Caption Auto-Fetch Notice] Could not auto-fetch captions for {clean_vid}: {auto_exc}")
 
@@ -1485,6 +1527,85 @@ def predict_and_store_quizzes(
     return []
 
 
+def _run_summary_sections_if_missing(clean_vid: str, title: str, cues: List[Dict[str, str]], force: bool = False):
+    try:
+        if not force:
+            saved = db_manager.get_saved_video(clean_vid)
+            if saved and saved.get("summarySections"):
+                return
+        sections = generate_summary_sections(cues, title)
+        if sections:
+            db_manager.update_summary_sections(clean_vid, sections)
+    except Exception as s_err:
+        logger.warning(f"[Background Summary Sections Notice] {clean_vid}: {s_err}")
+
+
+def _run_comprehensive_summary_if_missing(
+    clean_vid: str,
+    title: str,
+    cues: List[Dict[str, str]],
+    user_email: Optional[str] = None,
+    course_name: Optional[str] = None,
+):
+    try:
+        existing_summary = db_manager.get_lecture_summary(clean_vid, "comprehensive", user_email=user_email)
+        if existing_summary and existing_summary.get("markdownText"):
+            return
+        lock = _get_summary_lock(clean_vid, user_email)
+        # A user-triggered generation may already be running; don't duplicate the LLM work.
+        if lock.acquire(blocking=False):
+            try:
+                print(f"⚡ [Background Auto-Summary] Synthesizing comprehensive study guide for video '{clean_vid}'...")
+                summary_record = generate_and_store_comprehensive_summary(clean_vid, title, cues, user_email)
+                print(f"✅ [Background Auto-Summary] Successfully stored comprehensive summary for video '{clean_vid}'.")
+                if summary_record:
+                    course_title = (course_name or extract_course_name(title)).strip()
+                    if summary_record.get("markdownText"):
+                        trigger_background_podcast_generation(
+                            video_id=clean_vid,
+                            title=title,
+                            text=summary_record.get("markdownText"),
+                            mode="study",
+                            course_name=course_title
+                        )
+                    if summary_record.get("submissionText"):
+                        trigger_background_podcast_generation(
+                            video_id=clean_vid,
+                            title=title,
+                            text=summary_record.get("submissionText"),
+                            mode="submission",
+                            course_name=course_title
+                        )
+            finally:
+                lock.release()
+    except Exception as sum_err:
+        logger.warning(f"[Background Auto-Summary Notice] {clean_vid}: {sum_err}")
+
+
+def _async_post_import_summaries(
+    clean_vid: str,
+    title: str,
+    cues: List[Dict[str, str]],
+    user_email: Optional[str] = None,
+    course_name: Optional[str] = None,
+    check_existing_sections: bool = False,
+):
+    """Run summary sections, quiz prediction, and comprehensive summary concurrently in the background."""
+    if not cues:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="lecture-summary") as pool:
+        futures = [
+            pool.submit(_run_summary_sections_if_missing, clean_vid, title, cues, not check_existing_sections),
+            pool.submit(_run_comprehensive_summary_if_missing, clean_vid, title, cues, user_email, course_name),
+            pool.submit(predict_and_store_quizzes, clean_vid, title, cues, course_name),
+        ]
+        for fut in futures:
+            try:
+                fut.result()
+            except Exception as exc:
+                logger.warning(f"[Background Summary Worker Notice] {clean_vid}: {exc}")
+
+
 def _async_post_import_indexing(
     clean_vid: str,
     title: str,
@@ -1494,62 +1615,43 @@ def _async_post_import_indexing(
 ):
     """
     Background worker for offloading Algolia indexing, Pinecone vector upsert,
-    chapter summary generation, and full lecture study notes synthesis so raw
-    lecture ingestion finishes in <1 second.
+    chapter summary generation, quiz prediction, and full lecture study notes synthesis
+    concurrently so raw lecture ingestion finishes in <1 second and summaries start immediately.
     """
     if not cues:
         return
-    try:
-        algolia_service.ingest_cues(clean_vid, title, cues)
-    except Exception as a_err:
-        logger.warning(f"[Background Algolia Notice] {clean_vid}: {a_err}")
-    try:
-        pinecone_rag_engine.ingest_transcript(clean_vid, title, cues)
-    except Exception as p_err:
-        logger.warning(f"[Background Pinecone Notice] {clean_vid}: {p_err}")
-    try:
-        sections = generate_summary_sections(cues, title)
-        if sections:
-            db_manager.update_summary_sections(clean_vid, sections)
-    except Exception as s_err:
-        logger.warning(f"[Background Summary Sections Notice] {clean_vid}: {s_err}")
-    try:
-        predict_and_store_quizzes(clean_vid, title, cues, course_name=course_name)
-    except Exception as pq_err:
-        logger.warning(f"[Background Quiz Predictor Notice] {clean_vid}: {pq_err}")
-    try:
-        # Pre-synthesize comprehensive study summary if not already created
-        existing_summary = db_manager.get_lecture_summary(clean_vid, "comprehensive", user_email=user_email)
-        if not existing_summary or not existing_summary.get("markdownText"):
-            lock = _get_summary_lock(clean_vid, user_email)
-            # A user-triggered generation may already be running; don't duplicate the LLM work.
-            if lock.acquire(blocking=False):
-                try:
-                    print(f"⚡ [Background Auto-Summary] Synthesizing comprehensive study guide for video '{clean_vid}'...")
-                    summary_record = generate_and_store_comprehensive_summary(clean_vid, title, cues, user_email)
-                    print(f"✅ [Background Auto-Summary] Successfully stored comprehensive summary for video '{clean_vid}'.")
-                    if summary_record:
-                        course_title = (course_name or extract_course_name(title)).strip()
-                        if summary_record.get("markdownText"):
-                            trigger_background_podcast_generation(
-                                video_id=clean_vid,
-                                title=title,
-                                text=summary_record.get("markdownText"),
-                                mode="study",
-                                course_name=course_title
-                            )
-                        if summary_record.get("submissionText"):
-                            trigger_background_podcast_generation(
-                                video_id=clean_vid,
-                                title=title,
-                                text=summary_record.get("submissionText"),
-                                mode="submission",
-                                course_name=course_title
-                            )
-                finally:
-                    lock.release()
-    except Exception as sum_err:
-        logger.warning(f"[Background Auto-Summary Notice] {clean_vid}: {sum_err}")
+
+    def _run_algolia():
+        try:
+            algolia_service.ingest_cues(clean_vid, title, cues)
+        except Exception as a_err:
+            logger.warning(f"[Background Algolia Notice] {clean_vid}: {a_err}")
+
+    def _run_pinecone():
+        try:
+            pinecone_rag_engine.ingest_transcript(clean_vid, title, cues)
+        except Exception as p_err:
+            logger.warning(f"[Background Pinecone Notice] {clean_vid}: {p_err}")
+
+    def _run_quizzes():
+        try:
+            predict_and_store_quizzes(clean_vid, title, cues, course_name=course_name)
+        except Exception as pq_err:
+            logger.warning(f"[Background Quiz Predictor Notice] {clean_vid}: {pq_err}")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="lecture-post-import") as pool:
+        futures = [
+            pool.submit(_run_algolia),
+            pool.submit(_run_pinecone),
+            pool.submit(_run_summary_sections_if_missing, clean_vid, title, cues, True),
+            pool.submit(_run_quizzes),
+            pool.submit(_run_comprehensive_summary_if_missing, clean_vid, title, cues, user_email, course_name),
+        ]
+        for fut in futures:
+            try:
+                fut.result()
+            except Exception as exc:
+                logger.warning(f"[Background Post-Import Notice] {clean_vid}: {exc}")
 
 
 def process_lecture_import(
@@ -1578,72 +1680,50 @@ def process_lecture_import(
                 if (player_config and isinstance(player_config, dict))
                 else fetch_player_config(clean_vid, referer=_resolve_video_referer(ref_url))
             )
-            tracks = get_text_tracks(cfg)
-            if tracks:
-                track = next((t for t in tracks if t.get("default")), tracks[0])
-                vtt_url = track.get("url") or track.get("src")
-                if vtt_url:
-                    vtt_content = fetch_vtt(vtt_url)
-                    raw_segments = parse_vtt(vtt_content)
-                    fetched_cues = [
-                        {"time": format_timestamp(s["start"]), "text": s["text"]}
-                        for s in raw_segments
-                        if str(s.get("text") or "").strip()
-                    ]
-                    if fetched_cues:
-                        title_val = (
-                            (video_details or {}).get("title")
-                            or saved.get("title")
-                            or cfg.get("video", {}).get("title")
-                            or f"Video {clean_vid}"
-                        )
-                        raw_dur = (
-                            (video_details or {}).get("duration")
-                            or cfg.get("video", {}).get("duration")
-                            or saved.get("duration")
-                        )
-                        if isinstance(raw_dur, (int, float)):
-                            mins = int(raw_dur) // 60
-                            hrs = mins // 60
-                            dur_str = f"{hrs}h {mins % 60}m" if hrs > 0 else f"{mins}m"
-                        else:
-                            dur_str = str(raw_dur or "Unknown")
-                        cap_lbl = track.get("label") or "Caption track"
-                        c_name = (
-                            saved.get("course_name")
-                            or (course_name and course_name.strip())
-                            or extract_course_name(title_val)
-                        )
-                        if c_name:
-                            c_name = db_manager.resolve_course_canonical_name(c_name)
-                        src_url = ref_url or f"https://video.lecturescribe.local/{clean_vid}"
-                        db_manager.save_video_transcript(
-                            clean_vid,
-                            title_val,
-                            dur_str,
-                            src_url,
-                            cap_lbl,
-                            fetched_cues,
-                            saved.get("summarySections") or [],
-                            user_email=email,
-                            course_name=c_name,
-                        )
-                        if redis_cache:
-                            redis_cache.invalidate_video(clean_vid)
-                        threading.Thread(
-                            target=_async_post_import_indexing,
-                            args=(clean_vid, title_val, fetched_cues, email, c_name),
-                            daemon=True,
-                        ).start()
-                        saved = db_manager.get_saved_video(clean_vid) or {
-                            **saved,
-                            "title": title_val,
-                            "duration": dur_str,
-                            "sourceUrl": src_url,
-                            "captionLabel": cap_lbl,
-                            "cues": fetched_cues,
-                            "course_name": c_name,
-                        }
+            title_val = (
+                (video_details or {}).get("title")
+                or saved.get("title")
+                or cfg.get("video", {}).get("title")
+                or f"Video {clean_vid}"
+            )
+            raw_dur = (
+                (video_details or {}).get("duration")
+                or cfg.get("video", {}).get("duration")
+                or saved.get("duration")
+            )
+            if isinstance(raw_dur, (int, float)):
+                mins = int(raw_dur) // 60
+                hrs = mins // 60
+                dur_str = f"{hrs}h {mins % 60}m" if hrs > 0 else f"{mins}m"
+            else:
+                dur_str = str(raw_dur or "Unknown")
+            c_name = (
+                saved.get("course_name")
+                or (course_name and course_name.strip())
+                or extract_course_name(title_val)
+            )
+            if c_name:
+                c_name = db_manager.resolve_course_canonical_name(c_name)
+            cap_res = _auto_ingest_caption_track(
+                clean_vid,
+                cfg,
+                title_val=title_val,
+                dur_str=dur_str,
+                ref_url=ref_url,
+                summary_sections=saved.get("summarySections") or [],
+                course_name=c_name,
+                user_email=email,
+            )
+            if cap_res:
+                saved = db_manager.get_saved_video(clean_vid) or {
+                    **saved,
+                    "title": title_val,
+                    "duration": cap_res["duration"],
+                    "sourceUrl": cap_res["source_url"],
+                    "captionLabel": cap_res["caption_label"],
+                    "cues": cap_res["cues"],
+                    "course_name": c_name,
+                }
         except Exception as auto_cap_err:
             print(f"⚠️ [Transcript Auto-Fetch Notice] Could not auto-fetch captions for '{clean_vid}': {auto_cap_err}")
 
@@ -1753,6 +1833,19 @@ def process_lecture_import(
             )
             saved["is_uploading"] = is_uploading
             saved["upload_status"] = "UPLOADING" if is_uploading else "IDLE"
+        if saved_cues:
+            threading.Thread(
+                target=_async_post_import_summaries,
+                args=(
+                    clean_vid,
+                    saved.get("title", f"Lecture {clean_vid}"),
+                    saved_cues,
+                    clean_email,
+                    course_title,
+                    True,
+                ),
+                daemon=True,
+            ).start()
         return saved
 
     # 2. Ingestion of uncached video requires authenticated Google user
@@ -2899,11 +2992,13 @@ def get_lecture_summaries_endpoint(
         raise HTTPException(status_code=400, detail="video_id parameter is required.")
 
     summaries = db_manager.get_lecture_summaries(vid, user_email=user_email)
+    is_generating = _get_summary_lock(vid, user_email).locked()
     return {
         "status": "success",
         "video_id": vid,
         "count": len(summaries),
-        "summaries": summaries
+        "summaries": summaries,
+        "generating": is_generating,
     }
 
 
@@ -6800,15 +6895,30 @@ def delete_course_assignment_route(
 # ==============================================================================
 
 @app.get("/api/llm/available-models")
-def get_available_llm_models():
+def get_available_llm_models(refresh: bool = False):
     """Retrieve live LLM models discovered and cached in Redis for client selection."""
     from backend.llm_router import llm_router
-    models = llm_router.get_available_models_for_client()
-    rec = next((m["id"] for m in models if m.get("isRecommended")), "gemini-3.8-flash")
+    models = llm_router.sync_available_models_to_redis() if refresh else llm_router.get_available_models_for_client()
+    rec = next((m["id"] for m in models if m.get("isRecommended")), llm_router.get_recommended_assignment_model())
     return {
         "status": "success",
         "models": models,
-        "recommended_model": rec
+        "recommended_model": rec,
+        "refreshed": refresh,
+    }
+
+
+@app.post("/api/llm/available-models/refresh")
+def refresh_available_llm_models():
+    """Force re-probe Gemini & Groq model endpoints and refresh the Redis cache."""
+    from backend.llm_router import llm_router
+    models = llm_router.sync_available_models_to_redis()
+    rec = next((m["id"] for m in models if m.get("isRecommended")), llm_router.get_recommended_assignment_model())
+    return {
+        "status": "success",
+        "models": models,
+        "recommended_model": rec,
+        "refreshed": True,
     }
 
 
@@ -6841,6 +6951,12 @@ class StudioCompilePdfRequest(BaseModel):
     draft_markdown: Optional[str] = None
 
 
+class StudioVerifyRequest(BaseModel):
+    draft_markdown: Optional[str] = None
+    model_name: Optional[str] = None
+    include_llm_critic: bool = True
+
+
 @app.post("/api/course/{course_name}/assignments/studio/start")
 def start_assignment_studio_endpoint(course_name: str, payload: StudioStartRequest):
     """Initialize a new Interactive Assignment Studio session from free-text problem statement or prompt."""
@@ -6849,6 +6965,7 @@ def start_assignment_studio_endpoint(course_name: str, payload: StudioStartReque
     if not payload.prompt or not payload.prompt.strip():
         raise HTTPException(status_code=400, detail="Problem statement or prompt cannot be empty.")
 
+    logger.info(f"[API Studio Start] course='{clean_course}' role={payload.role or 'student'} model={payload.model_name or 'auto'}")
     res = start_studio_session(
         course_name=clean_course,
         user_email=payload.user_email,
@@ -6868,6 +6985,7 @@ def studio_chat_turn_endpoint(course_name: str, session_id: str, payload: Studio
     if not payload.message or not payload.message.strip():
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
+    logger.info(f"[API Studio Chat] session_id={session_id.strip()} course='{clean_course}' action={payload.action or 'auto'} model={payload.model_name or 'auto'}")
     try:
         res = studio_chat_turn(
             session_id=session_id.strip(),
@@ -6889,6 +7007,7 @@ def studio_chat_turn_endpoint(course_name: str, session_id: str, payload: Studio
 def update_studio_draft_endpoint(course_name: str, session_id: str, payload: StudioDraftUpdateRequest):
     """Save direct manual edits to the draft markdown."""
     from backend.assignment_studio_service import update_studio_draft
+    logger.info(f"[API Studio Draft Save] session_id={session_id.strip()} chars={len(payload.draft_markdown or '')}")
     res = update_studio_draft(session_id.strip(), payload.draft_markdown)
     return res
 
@@ -6898,6 +7017,7 @@ def compile_studio_pdf_endpoint(course_name: str, session_id: str, payload: Stud
     """Compile the current draft into an academic PDF, persist to GCS, and update status."""
     from backend.assignment_studio_service import compile_studio_pdf
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    logger.info(f"[API Studio PDF] session_id={session_id.strip()} course='{clean_course}' title='{payload.title or ''}'")
     res = compile_studio_pdf(
         session_id=session_id.strip(),
         course_name=clean_course,
@@ -6906,6 +7026,21 @@ def compile_studio_pdf_endpoint(course_name: str, session_id: str, payload: Stud
         draft_markdown=payload.draft_markdown
     )
     return res
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/verify")
+def verify_studio_draft_endpoint(course_name: str, session_id: str, payload: StudioVerifyRequest):
+    """Audit draft citations against Crossref/OpenAlex and verify claim faithfulness against course context."""
+    from backend.assignment_studio_service import verify_studio_session_draft
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    logger.info(f"[API Studio Verify] session_id={session_id.strip()} course='{clean_course}' include_llm_critic={payload.include_llm_critic}")
+    return verify_studio_session_draft(
+        session_id=session_id.strip(),
+        course_name=clean_course,
+        draft_markdown=payload.draft_markdown,
+        model_name=payload.model_name,
+        include_llm_critic=payload.include_llm_critic,
+    )
 
 
 class StudioCompileIpynbRequest(BaseModel):
@@ -6919,6 +7054,7 @@ def compile_studio_ipynb_endpoint(course_name: str, session_id: str, payload: St
     """Compile and execute the current draft into a complete .ipynb notebook, persist to GCS, and update status."""
     from backend.assignment_studio_service import compile_studio_ipynb
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    logger.info(f"[API Studio IPYNB] session_id={session_id.strip()} course='{clean_course}' execute={payload.execute}")
     res = compile_studio_ipynb(
         session_id=session_id.strip(),
         course_name=clean_course,
@@ -6944,8 +7080,10 @@ class ColabExecuteAllRequest(BaseModel):
 
 
 class ColabStateSaveRequest(BaseModel):
-    notebook_json: Dict[str, Any]
+    notebook_json: Optional[Dict[str, Any]] = None
     draft_markdown: Optional[str] = None
+    title: Optional[str] = None
+    chat_history: Optional[List[Dict[str, Any]]] = None
 
 
 class ColabCellAssistRequest(BaseModel):
@@ -6967,17 +7105,20 @@ class ColabSubmitLmsRequest(BaseModel):
 class BlankNotebookRequest(BaseModel):
     user_email: Optional[str] = None
     title: Optional[str] = None
+    force_new: bool = False
 
 
 @app.post("/api/course/{course_name}/assignments/studio/notebook/new")
 def create_blank_notebook_endpoint(course_name: str, payload: BlankNotebookRequest):
-    """Instantly create a clean, blank standalone LectureScribe Notebook (Colab) session."""
-    from backend.assignment_studio_service import create_blank_notebook_session
+    """Instantly create (or reuse an untouched empty) standalone LectureScribe Notebook session."""
+    from backend.assignment_studio_service import create_blank_notebook_session, warm_notebook_course_context
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    warm_notebook_course_context(clean_course)
     return create_blank_notebook_session(
         course_name=clean_course,
         user_email=payload.user_email,
         title=payload.title,
+        force_new=payload.force_new,
     )
 
 
@@ -6993,6 +7134,40 @@ def colab_execute_cell_endpoint(course_name: str, session_id: str, payload: Cola
         notebook_json=payload.notebook_json,
         timeout_sec=max(5, min(payload.timeout_sec, 120)),
     )
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/execute-cell-stream")
+def colab_execute_cell_stream_endpoint(course_name: str, session_id: str, payload: ColabExecuteCellRequest):
+    from backend.assignment_studio_service import stream_studio_notebook_cell
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    return StreamingResponse(
+        stream_studio_notebook_cell(
+            session_id=session_id.strip(),
+            course_name=clean_course,
+            cell_index=payload.cell_index,
+            code=payload.code,
+            notebook_json=payload.notebook_json,
+            timeout_sec=max(5, min(payload.timeout_sec, 120)),
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/import-ipynb")
+async def colab_import_ipynb_endpoint(course_name: str, session_id: str, file: UploadFile = File(...)):
+    from backend.assignment_studio_service import import_studio_notebook_ipynb
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    content = await file.read()
+    try:
+        return import_studio_notebook_ipynb(
+            session_id=session_id.strip(),
+            course_name=clean_course,
+            filename=file.filename or "Imported_Notebook.ipynb",
+            content_bytes=content,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/execute-all")
@@ -7030,13 +7205,28 @@ def colab_kernel_status_endpoint(course_name: str, session_id: str):
 @app.put("/api/course/{course_name}/assignments/studio/{session_id}/notebook/state")
 def colab_save_state_endpoint(course_name: str, session_id: str, payload: ColabStateSaveRequest):
     from backend.assignment_studio_service import notebook_json_to_markdown
-    synced_md = payload.draft_markdown if payload.draft_markdown is not None else notebook_json_to_markdown(payload.notebook_json)
+    if payload.draft_markdown is not None:
+        synced_md = payload.draft_markdown
+    elif payload.notebook_json is not None:
+        synced_md = notebook_json_to_markdown(payload.notebook_json)
+    else:
+        synced_md = None
+    clean_title = (payload.title or "").strip() or None if payload.title is not None else None
     updated = db_manager.update_studio_session(
         assignment_id=session_id.strip(),
         notebook_json=payload.notebook_json,
         draft_markdown=synced_md,
+        title=clean_title,
+        chat_history=payload.chat_history,
     )
-    return {"status": "success", "session_id": session_id.strip(), "draft_markdown": synced_md, "record": updated}
+    return {
+        "status": "success",
+        "session_id": session_id.strip(),
+        "draft_markdown": synced_md if synced_md is not None else (updated or {}).get("draft_markdown"),
+        "title": clean_title if clean_title is not None else (updated or {}).get("title"),
+        "chat_history": payload.chat_history if payload.chat_history is not None else (updated or {}).get("chat_history") or [],
+        "record": updated,
+    }
 
 
 @app.get("/api/course/{course_name}/assignments/studio/{session_id}/notebook/files")
@@ -7102,6 +7292,30 @@ def colab_cell_assist_endpoint(course_name: str, session_id: str, payload: Colab
     )
 
 
+class ColabNotebookChatRequest(BaseModel):
+    message: str
+    chat_history: Optional[List[Dict[str, Any]]] = None
+    cells: Optional[List[Dict[str, Any]]] = None
+    model_name: Optional[str] = None
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/chat")
+def colab_notebook_chat_endpoint(course_name: str, session_id: str, payload: ColabNotebookChatRequest):
+    from backend.assignment_studio_service import colab_notebook_chat
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    try:
+        return colab_notebook_chat(
+            session_id=session_id.strip(),
+            course_name=clean_course,
+            message=payload.message,
+            chat_history=payload.chat_history,
+            cells=payload.cells,
+            model_name=payload.model_name,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/submit-lms")
 def colab_submit_lms_endpoint(course_name: str, session_id: str, payload: ColabSubmitLmsRequest):
     from backend.assignment_studio_service import submit_studio_notebook_to_lms
@@ -7123,10 +7337,20 @@ def colab_submit_lms_endpoint(course_name: str, session_id: str, payload: ColabS
 @app.get("/api/course/{course_name}/assignments/studio/{session_id}")
 def get_studio_session_endpoint(course_name: str, session_id: str):
     """Retrieve existing studio session state (for resuming co-creation)."""
+    t_start = time.perf_counter()
     clean_id = session_id.strip()
+    t_db = time.perf_counter()
     record = db_manager.get_assignment_by_id(clean_id)
+    db_ms = int(round((time.perf_counter() - t_db) * 1000))
     if not record:
+        print(f"⏱️ [Notebook Load] GET studio/{clean_id} 404 db={db_ms}ms")
         raise HTTPException(status_code=404, detail=f"Studio session '{clean_id}' not found.")
+
+    try:
+        from backend.assignment_studio_service import warm_notebook_course_context
+        warm_notebook_course_context(record.get("course_name") or course_name.strip())
+    except Exception:
+        pass
 
     draft_md = record.get("draft_markdown") or ""
     if draft_md and not re.search(r"##?\s*references", draft_md, re.IGNORECASE):
@@ -7144,6 +7368,33 @@ def get_studio_session_endpoint(course_name: str, session_id: str):
             except Exception:
                 pass
 
+    notebook_json = record.get("notebook_json")
+    if isinstance(notebook_json, str):
+        try:
+            notebook_json = json.loads(notebook_json)
+        except Exception:
+            notebook_json = None
+    gcs_ms = 0
+    if not notebook_json and record.get("notebook_blob_name"):
+        blob_name = record["notebook_blob_name"]
+        t_gcs = time.perf_counter()
+        try:
+            nb_text = gcs_storage_service.get_blob_text(blob_name)
+            if not nb_text:
+                raw_nb = gcs_storage_service.get_blob_bytes(blob_name)
+                nb_text = raw_nb.decode("utf-8", errors="replace") if raw_nb else None
+            if nb_text:
+                notebook_json = json.loads(nb_text)
+        except Exception as nb_err:
+            print(f"⚠️ [Studio Session] Could not load notebook blob '{blob_name}' for '{clean_id}': {nb_err}")
+        gcs_ms = int(round((time.perf_counter() - t_gcs) * 1000))
+
+    total_ms = int(round((time.perf_counter() - t_start) * 1000))
+    print(
+        f"⏱️ [Notebook Load] GET studio/{clean_id} ok db={db_ms}ms gcs={gcs_ms}ms "
+        f"cells={len((notebook_json or {}).get('cells') or [])} total={total_ms}ms"
+    )
+
     return {
         "status": "success",
         "session_id": clean_id,
@@ -7158,7 +7409,7 @@ def get_studio_session_endpoint(course_name: str, session_id: str):
         "pdf_blob_name": record.get("pdf_blob_name"),
         "download_pdf_url": f"/api/course/assignment/{clean_id}/download/pdf" if record.get("pdf_blob_name") else None,
         "notebook_blob_name": record.get("notebook_blob_name"),
-        "notebook_json": record.get("notebook_json"),
+        "notebook_json": notebook_json,
         "download_ipynb_url": f"/api/course/assignment/{clean_id}/download/ipynb" if record.get("notebook_blob_name") else None,
         "assignment": record
     }
@@ -8382,6 +8633,125 @@ def create_course_announcement_endpoint(
         author_name=req.author_name or "",
     )
     return {"status": "success", "announcement": ann}
+
+
+# =========================================================================
+# LLM Performance Audit & Rolling Analytics Endpoints
+# =========================================================================
+
+@app.get("/api/llm-audit/dashboard")
+def get_llm_audit_dashboard_endpoint(
+    window: str = Query("7d", description="Rolling window: 1h, 6h, 24h, 7d, 30d, 90d"),
+    task_type: Optional[str] = Query(None, description="Filter by task_type"),
+    provider: Optional[str] = Query(None, description="Filter by provider (gemini, groq)"),
+    model_name: Optional[str] = Query(None, description="Filter by model_name"),
+):
+    """Return rolling LLM performance KPIs, time-series buckets, model leaderboard, and live router health."""
+    from backend.llm_router import llm_router
+
+    dashboard = db_manager.get_llm_audit_dashboard(
+        window=window,
+        task_type=task_type,
+        provider=provider,
+        model_name=model_name,
+    )
+    router_status = llm_router.get_status_overview()
+    live_by_name = {
+        m["name"]: m for m in (router_status.get("active_models") or []) if isinstance(m, dict) and m.get("name")
+    }
+    for m in dashboard.get("models") or []:
+        live = live_by_name.get(m["model_name"])
+        if live:
+            m["live_available"] = live.get("available")
+            m["cooling_down"] = live.get("cooling_down")
+            m["cooldown_remaining_sec"] = live.get("cooldown_remaining_sec", 0)
+            m["consecutive_errors"] = live.get("consecutive_errors", 0)
+    return {
+        "status": "success",
+        **dashboard,
+        "router_health": router_status,
+    }
+
+
+@app.get("/api/llm-audit/events")
+def get_llm_audit_events_endpoint(
+    window: str = Query("7d", description="Rolling window: 1h, 6h, 24h, 7d, 30d, 90d"),
+    model_name: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    task_type: Optional[str] = Query(None),
+    provider: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=1000),
+):
+    """Fetch recent raw LLM audit events with full metadata."""
+    events = db_manager.get_llm_audit_events(
+        window=window,
+        model_name=model_name,
+        status=status,
+        task_type=task_type,
+        provider=provider,
+        limit=limit,
+    )
+    return {
+        "status": "success",
+        "window": window,
+        "count": len(events),
+        "events": events,
+    }
+
+
+@app.get("/api/llm-audit/export")
+def export_llm_audit_events_endpoint(
+    window: str = Query("30d", description="Rolling window: 1h, 6h, 24h, 7d, 30d, 90d"),
+    format: str = Query("csv", description="Export format: csv or jsonl"),
+    model_name: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    task_type: Optional[str] = Query(None),
+    provider: Optional[str] = Query(None),
+):
+    """Export LLM audit events as CSV or JSONL for offline analysis."""
+    import csv
+    import io
+    from fastapi.responses import Response
+
+    events = db_manager.get_llm_audit_events(
+        window=window,
+        model_name=model_name,
+        status=status,
+        task_type=task_type,
+        provider=provider,
+        limit=10000,
+    )
+    fmt = (format or "csv").strip().lower()
+    if fmt == "jsonl":
+        body = "\n".join(json.dumps(e, default=str) for e in events)
+        return Response(
+            content=body,
+            media_type="application/x-ndjson",
+            headers={"Content-Disposition": f'attachment; filename="llm_audit_{window}.jsonl"'},
+        )
+
+    columns = [
+        "created_at", "request_id", "attempt_index", "provider", "model_name", "task_type",
+        "caller", "preferred_model", "status", "http_status_code", "error_type", "error_message",
+        "finish_reason", "latency_ms", "timeout_sec", "prompt_tokens", "completion_tokens",
+        "total_tokens", "reasoning_tokens", "cached_tokens", "estimated_input_tokens",
+        "prompt_chars", "response_chars", "tokens_per_sec", "temperature", "max_tokens",
+        "json_mode", "multimodal", "video_id", "course_name", "user_email",
+        "cooldown_triggered_sec", "extra_metadata",
+    ]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
+    writer.writeheader()
+    for e in events:
+        row = dict(e)
+        if isinstance(row.get("extra_metadata"), (dict, list)):
+            row["extra_metadata"] = json.dumps(row["extra_metadata"])
+        writer.writerow(row)
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="llm_audit_{window}.csv"'},
+    )
 
 
 # -------------------------------------------------------------

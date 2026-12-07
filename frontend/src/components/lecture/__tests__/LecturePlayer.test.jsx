@@ -174,9 +174,9 @@ describe('LecturePlayer', () => {
 
     const breadcrumbs = screen.getByRole('navigation', { name: /Breadcrumbs/i });
     expect(breadcrumbs).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Courses/i })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Courses/i })).toBeInTheDocument();
 
-    const courseBtn = screen.getByRole('button', { name: /Applied Mathematics for Data Science and AI/i });
+    const courseBtn = screen.getByRole('link', { name: /Applied Mathematics for Data Science and AI/i });
     expect(courseBtn).toBeInTheDocument();
     expect(courseBtn).toHaveAttribute('aria-label', 'Applied Mathematics for Data Science and AI');
 
@@ -221,10 +221,10 @@ describe('LecturePlayer', () => {
     const breadcrumbs = screen.getByRole('navigation', { name: /Breadcrumbs/i });
     expect(breadcrumbs).toBeInTheDocument();
 
-    // The breadcrumb course button must show the human-readable canonical title, NOT the slug
-    const courseBtn = screen.getByRole('button', { name: 'Machine Learning Paradigms' });
+    // The breadcrumb course link must show the human-readable canonical title, NOT the slug
+    const courseBtn = screen.getByRole('link', { name: 'Machine Learning Paradigms' });
     expect(courseBtn).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'machine-learning-paradigms' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'machine-learning-paradigms' })).toBeNull();
 
     // Clicking the course button should navigate using the course_slug
     fireEvent.click(courseBtn);
@@ -377,8 +377,8 @@ describe('LecturePlayer', () => {
     // Counter shows 2 of 3
     expect(screen.getByText('2 of 3')).toBeInTheDocument();
 
-    const prevBtn = screen.getByRole('button', { name: /Previous Lecture/i });
-    const nextBtn = screen.getByRole('button', { name: /Next Lecture/i });
+    const prevBtn = screen.getByRole('link', { name: /Previous Lecture/i });
+    const nextBtn = screen.getByRole('link', { name: /Next Lecture/i });
 
     expect(prevBtn).not.toBeDisabled();
     expect(nextBtn).not.toBeDisabled();
@@ -403,7 +403,7 @@ describe('LecturePlayer', () => {
     );
 
     expect(screen.getByRole('button', { name: /Previous Lecture/i })).toBeDisabled();
-    expect(screen.getByRole('button', { name: /Next Lecture/i })).not.toBeDisabled();
+    expect(screen.getByRole('link', { name: /Next Lecture/i })).toHaveAttribute('href', '/course/cs229/lecture/lec-2');
     expect(screen.getByText('1 of 3')).toBeInTheDocument();
 
     // Rerender at the last lecture: Next button should be disabled
@@ -419,7 +419,7 @@ describe('LecturePlayer', () => {
       />
     );
 
-    expect(screen.getByRole('button', { name: /Previous Lecture/i })).not.toBeDisabled();
+    expect(screen.getByRole('link', { name: /Previous Lecture/i })).toHaveAttribute('href', '/course/cs229/lecture/lec-2');
     expect(screen.getByRole('button', { name: /Next Lecture/i })).toBeDisabled();
     expect(screen.getByText('3 of 3')).toBeInTheDocument();
   });

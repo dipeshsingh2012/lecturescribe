@@ -794,6 +794,57 @@ describe('useLecturePlayer hook functionality', () => {
     expect(result.current.activeCueIdx).toBe(1);
     expect(videoEl.currentTime).toBe(260);
   });
+
+  it('does not overwrite 100% completion with 0s when video resets to 0 after ended (e.g., on src swap)', async () => {
+    const postCalls = [];
+    global.fetch = vi.fn((url, options) => {
+      if (options?.method === 'POST' && String(url).includes('/api/progress/lecture')) {
+        postCalls.push(JSON.parse(options.body));
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ status: 'success', progress: null })
+      });
+    });
+
+    const activeData = {
+      videoId: 'v_complete_guard',
+      duration: 3600,
+      cues: [{ time: '00:00', text: 'Start' }, { time: '59:00', text: 'End' }]
+    };
+
+    const videoEl = document.createElement('video');
+    Object.defineProperty(videoEl, 'readyState', { value: 2, configurable: true });
+    Object.defineProperty(videoEl, 'duration', { value: 3600, configurable: true });
+    Object.defineProperty(videoEl, 'paused', { value: false, writable: true });
+    videoEl.currentTime = 3600;
+
+    renderHook(() => {
+      const hook = useLecturePlayer(activeData, 'student@example.com');
+      hook.iframeRef.current = videoEl;
+      return hook;
+    });
+
+    await act(async () => {
+      await new Promise(r => setTimeout(r, 15));
+    });
+
+    // Video finishes -> saves 100% (3600s)
+    act(() => {
+      videoEl.dispatchEvent(new Event('ended'));
+    });
+
+    // Simulate browser resetting currentTime to 0 and firing timeupdate/pause during src switch
+    act(() => {
+      videoEl.currentTime = 0;
+      videoEl.paused = true;
+      videoEl.dispatchEvent(new Event('timeupdate'));
+      videoEl.dispatchEvent(new Event('pause'));
+    });
+
+    expect(postCalls.some(c => c.video_id === 'v_complete_guard' && c.last_seconds === 3600)).toBe(true);
+    expect(postCalls.some(c => c.video_id === 'v_complete_guard' && c.last_seconds === 0)).toBe(false);
+  });
 });
 
 

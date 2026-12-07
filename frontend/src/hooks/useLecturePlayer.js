@@ -204,6 +204,7 @@ export function useLecturePlayer(activeData, userEmail = null) {
   const iframeRef = useRef(null);
   const [mediaMounted, setMediaMounted] = useState(0);
   const fetchedProgressVidRef = useRef(null);
+  const completedVideoIdRef = useRef(null);
   const activeDataRef = useRef(activeData);
   useEffect(() => {
     activeDataRef.current = activeData;
@@ -274,10 +275,16 @@ export function useLecturePlayer(activeData, userEmail = null) {
   }, [searchQuery, activeData?.videoId]);
 
   // Centralized progress persistence helper to avoid duplicated fetch and event dispatching
-  const persistProgressToDb = useCallback(async (sec, cueIdx, force = false) => {
+  const persistProgressToDb = useCallback(async (sec, cueIdx, force = false, markCompleted = false) => {
     if (!activeData?.videoId) return;
     const safeSec = typeof sec === 'number' && !isNaN(sec) ? Math.max(0, sec) : currentSecRef.current;
-    if (!force && safeSec <= 1 && targetResumeSecRef.current > 2) return;
+    if (
+      !force &&
+      safeSec <= 1 &&
+      (targetResumeSecRef.current > 2 || lastSavedSecRef.current > 2 || completedVideoIdRef.current === activeData.videoId)
+    ) {
+      return;
+    }
     const safeIdx = typeof cueIdx === 'number' ? cueIdx : activeCueIdxRef.current;
     lastSavedSecRef.current = safeSec;
 
@@ -291,10 +298,11 @@ export function useLecturePlayer(activeData, userEmail = null) {
       durationRef.current = dur;
     }
 
-    const calculatedPct = dur > 0
-      ? (safeSec >= dur * 0.85 ? 100 : Math.min(100, Math.max(0, Math.round((safeSec / dur) * 100))))
-      : (force ? 100 : 0);
-    const isDone = calculatedPct >= 85 || force;
+    const actualPct = dur > 0
+      ? Math.min(100, Math.max(0, Math.round((safeSec / dur) * 100)))
+      : (markCompleted ? 100 : 0);
+    const isDone = markCompleted || (dur > 0 && safeSec >= dur * 0.85);
+    const persistedSec = markCompleted && dur > 0 ? dur : safeSec;
 
     try {
       const p = fetch(`${API_BASE}/api/progress/lecture`, {
@@ -305,7 +313,7 @@ export function useLecturePlayer(activeData, userEmail = null) {
           video_id: activeData.videoId,
           user_email: effectiveUserEmail || 'anonymous',
           last_timestamp: timestampStr,
-          last_seconds: isDone && dur > 0 ? dur : safeSec,
+          last_seconds: persistedSec,
           duration_seconds: dur,
           active_cue_idx: safeIdx
         })
@@ -320,9 +328,9 @@ export function useLecturePlayer(activeData, userEmail = null) {
             video_id: activeData.videoId,
             progress: {
               last_timestamp: timestampStr,
-              last_seconds: isDone && dur > 0 ? dur : safeSec,
+              last_seconds: persistedSec,
               duration_seconds: dur,
-              progress_percent: isDone ? 100 : calculatedPct,
+              progress_percent: markCompleted ? 100 : actualPct,
               active_cue_idx: safeIdx,
               is_completed: isDone,
               completed: isDone
@@ -341,6 +349,7 @@ export function useLecturePlayer(activeData, userEmail = null) {
     if (vidId && prevVideoIdRef.current !== vidId) {
       prevVideoIdRef.current = vidId;
       fetchedProgressVidRef.current = null;
+      completedVideoIdRef.current = null;
       targetResumeSecRef.current = 0;
       currentSecRef.current = 0;
       lastSavedSecRef.current = 0;
@@ -372,16 +381,20 @@ export function useLecturePlayer(activeData, userEmail = null) {
       if (prog.duration_seconds && prog.duration_seconds > 0 && !durationRef.current) {
         durationRef.current = Number(prog.duration_seconds);
       }
-      const rawSec = (typeof prog.last_seconds === 'number' && prog.last_seconds > 2)
-        ? prog.last_seconds
-        : (Number(prog.last_seconds) > 2
-          ? Number(prog.last_seconds)
-          : parseTimestampToSeconds(prog.last_timestamp));
-      if (!rawSec || rawSec <= 2) return 0;
       const dur = Number(prog.duration_seconds) || durationRef.current || 0;
-      const pct = typeof prog.progress_percent === 'number' ? prog.progress_percent : 0;
-      const isCompleted = pct >= 98 || (dur > 0 && (rawSec / dur) >= 0.98);
-      return isCompleted ? 0 : rawSec;
+      const tsSec = parseTimestampToSeconds(prog.last_timestamp);
+      let rawSec = (typeof prog.last_seconds === 'number' && prog.last_seconds > 2)
+        ? prog.last_seconds
+        : (Number(prog.last_seconds) > 2 ? Number(prog.last_seconds) : tsSec);
+      // Recover actual timestamp if legacy code snapped last_seconds to full duration while last_timestamp was earlier
+      if (dur > 0 && rawSec >= dur - 2 && tsSec > 2 && tsSec < dur - 10) {
+        rawSec = tsSec;
+      }
+      if (!rawSec || rawSec <= 2) return 0;
+      const isAtEnd = dur > 0
+        ? (rawSec >= dur - 10 || (rawSec / dur) >= 0.99)
+        : (typeof prog.progress_percent === 'number' && prog.progress_percent >= 99);
+      return isAtEnd ? 0 : rawSec;
     };
 
     const applyResumePosition = (sec, progCueIdx = null, playerInstance = null) => {
@@ -476,8 +489,8 @@ export function useLecturePlayer(activeData, userEmail = null) {
         const handleTimeChange = (data) => {
           const sec = (data && typeof data.seconds === 'number') ? data.seconds : null;
           if (sec !== null) {
-            // Ignore initial 0s timeupdate emitted when video element mounts or switches src before seek completes
-            if (sec < 1 && targetResumeSecRef.current > 2) {
+            // Ignore spurious 0s timeupdate emitted when video mounts, ends, or switches src before cleanup
+            if (sec < 1 && (targetResumeSecRef.current > 2 || lastSavedSecRef.current > 2 || completedVideoIdRef.current === vidId)) {
               return;
             }
             const isVideoPlaying = currentMediaEl?.tagName === 'VIDEO' ? !currentMediaEl.paused : false;
@@ -517,7 +530,7 @@ export function useLecturePlayer(activeData, userEmail = null) {
             clearTimeout(saveDebounceTimerRef.current);
           }
           const sec = (data && typeof data.seconds === 'number') ? data.seconds : currentSecRef.current;
-          if (sec < 1 && targetResumeSecRef.current > 2) {
+          if (sec < 1 && (targetResumeSecRef.current > 2 || lastSavedSecRef.current > 2 || completedVideoIdRef.current === vidId)) {
             return;
           }
           if (sec > 0) {
@@ -532,13 +545,19 @@ export function useLecturePlayer(activeData, userEmail = null) {
         };
 
         const handleEnded = () => {
+          completedVideoIdRef.current = vidId;
           const dur = durationRef.current || (currentMediaEl?.duration > 0 ? currentMediaEl.duration : currentSecRef.current);
           if (dur > 0) {
             currentSecRef.current = dur;
             updateCueFromSeconds(dur);
-            persistProgressToDb(dur, activeCueIdxRef.current, true);
+            persistProgressToDb(dur, activeCueIdxRef.current, true, true);
           }
           setIsPlaying(false);
+          if (typeof window !== 'undefined' && typeof CustomEvent === 'function' && currentMediaEl?.tagName === 'IFRAME') {
+            window.dispatchEvent(new CustomEvent('lecturescribe:video-ended', {
+              detail: { videoId: vidId, source: 'IFRAME' }
+            }));
+          }
         };
 
         player.on('timeupdate', handleTimeChange);
@@ -665,6 +684,7 @@ export function useLecturePlayer(activeData, userEmail = null) {
             player.off('seeked', handlePauseOrSeeked);
             player.off('play', handleTimeChange);
             player.off('pause', handlePauseOrSeeked);
+            player.off('ended', handleEnded);
           }
           if (typeof player.destroy === 'function') {
             player.destroy();
@@ -688,7 +708,7 @@ export function useLecturePlayer(activeData, userEmail = null) {
       const dur = el.duration && !isNaN(el.duration) && el.duration > 0 ? el.duration : currentSecRef.current;
       if (dur > 0) {
         currentSecRef.current = dur;
-        persistProgressToDb(dur, activeCueIdxRef.current, true);
+        persistProgressToDb(dur, activeCueIdxRef.current, true, true);
       }
     };
     el.addEventListener('play', onPlay);
@@ -808,9 +828,9 @@ export function useLecturePlayer(activeData, userEmail = null) {
       } catch (_) {}
     }
 
-    // Persist progress immediately on manual cue click
+    // Persist progress immediately on manual cue click (without marking the lecture completed)
     if (activeData?.videoId) {
-      persistProgressToDb(secs, targetIdx, true);
+      persistProgressToDb(secs, targetIdx, true, false);
     }
   };
 

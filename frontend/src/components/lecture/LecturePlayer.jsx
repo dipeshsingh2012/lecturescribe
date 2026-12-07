@@ -42,11 +42,40 @@ import { formatSecondsToTimestamp, parseTimestampToSeconds, isGcsSignedUrlFresh 
 import { sortLectures, getLectureTitle } from '../../utils/lectureSort';
 import { getVideoSourceInfo } from '../../utils/publisherDetect';
 import GoogleDriveIcon from '../common/GoogleDriveIcon';
+import LinkBehavior from '../common/LinkBehavior';
 import LectureResourcesShelf from './LectureResourcesShelf';
 import LectureRenameDialog from './LectureRenameDialog';
 import VideoCueOverlay from './VideoCueOverlay';
+import UpNextOverlay from './UpNextOverlay';
 
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+const PLAYBACK_RATE_STORAGE_KEY = 'lecturescribe_playback_rate';
+const AUTOPLAY_STORAGE_KEY = 'lecturescribe_autoplay_next';
+const PENDING_AUTOPLAY_KEY = 'lecturescribe_pending_autoplay';
+const UP_NEXT_COUNTDOWN_SECONDS = 5;
+
+const readPlaybackRatePreference = () => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 1;
+    const raw = window.localStorage.getItem(PLAYBACK_RATE_STORAGE_KEY);
+    if (!raw) return 1;
+    const parsed = parseFloat(raw);
+    return PLAYBACK_RATES.includes(parsed) ? parsed : 1;
+  } catch (_) {
+    return 1;
+  }
+};
+
+const readAutoPlayPreference = () => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return true;
+    const stored = window.localStorage.getItem(AUTOPLAY_STORAGE_KEY);
+    if (stored === null) return true;
+    return stored !== 'false';
+  } catch (_) {
+    return true;
+  }
+};
 
 export default function LecturePlayer({
   activeData,
@@ -96,12 +125,16 @@ export default function LecturePlayer({
   const [videoError, setVideoError] = useState(false);
   const [copiedTitle, setCopiedTitle] = useState(false);
   const [isRenameDialogOpen, setIsRenameDialogOpen] = useState(false);
+  const [autoPlayNext, setAutoPlayNext] = useState(readAutoPlayPreference);
+  const [upNextSeconds, setUpNextSeconds] = useState(null);
+  const pendingAutoPlayRef = useRef(null);
   const failedUrlsRef = useRef(new Set());
   const fallbackAttemptedRef = useRef({});
 
   useEffect(() => {
     setVideoError(false);
     setCopiedTitle(false);
+    setUpNextSeconds(null);
     failedUrlsRef.current.clear();
   }, [activeData?.videoId]);
 
@@ -178,6 +211,18 @@ export default function LecturePlayer({
     }
   };
 
+  const getLecturePath = (targetLecture) => {
+    if (!targetLecture) return null;
+    const targetId = targetLecture.video_id || targetLecture.videoId;
+    if (!targetId) return null;
+    const targetCourse = targetLecture.course_name || courseName;
+    const courseSlug = targetCourse ? normalizeCourseSlug(targetCourse) : '';
+    return courseSlug ? `/course/${courseSlug}/lecture/${targetId}` : `/lecture/${targetId}`;
+  };
+
+  const prevLectureHref = getLecturePath(prevLecture);
+  const nextLectureHref = getLecturePath(nextLecture);
+
   const handleNavigateLecture = (targetLecture) => {
     if (!targetLecture) return;
     const targetId = targetLecture.video_id || targetLecture.videoId;
@@ -193,6 +238,114 @@ export default function LecturePlayer({
       navigateTo(path);
     }
   };
+
+  const toggleAutoPlayNext = () => {
+    setAutoPlayNext((prev) => {
+      const next = !prev;
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+          window.localStorage.setItem(AUTOPLAY_STORAGE_KEY, String(next));
+        }
+      } catch (_) {}
+      if (!next) {
+        setUpNextSeconds(null);
+      }
+      return next;
+    });
+  };
+
+  const cancelUpNext = () => {
+    setUpNextSeconds(null);
+  };
+
+  const startUpNextCountdown = () => {
+    if (!autoPlayNext || !nextLecture) return;
+    setShowControls(true);
+    setUpNextSeconds((prev) => (prev !== null ? prev : UP_NEXT_COUNTDOWN_SECONDS));
+  };
+
+  const triggerPlayNextNow = () => {
+    if (!nextLecture) return;
+    const targetId = String(nextLecture.video_id || nextLecture.videoId || '');
+    setUpNextSeconds(null);
+    if (targetId) {
+      pendingAutoPlayRef.current = targetId;
+      try {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          window.sessionStorage.setItem(PENDING_AUTOPLAY_KEY, targetId);
+        }
+      } catch (_) {}
+    }
+    handleNavigateLecture(nextLecture);
+  };
+
+  const consumePendingAutoPlayTarget = (videoId) => {
+    const cleanId = String(videoId || '');
+    if (!cleanId) return false;
+    let matched = false;
+    if (pendingAutoPlayRef.current === cleanId) {
+      pendingAutoPlayRef.current = null;
+      matched = true;
+    }
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        if (window.sessionStorage.getItem(PENDING_AUTOPLAY_KEY) === cleanId) {
+          window.sessionStorage.removeItem(PENDING_AUTOPLAY_KEY);
+          matched = true;
+        }
+      }
+    } catch (_) {}
+    return matched;
+  };
+
+  const attemptPendingAutoPlay = (videoEl) => {
+    if (!videoEl || !consumePendingAutoPlayTarget(activeVid)) return false;
+    try {
+      if (typeof videoEl.duration === 'number' && videoEl.duration > 3 && videoEl.currentTime >= videoEl.duration - 3) {
+        videoEl.currentTime = 0;
+      }
+    } catch (_) {}
+    wantPlayRef.current = true;
+    const playPromise = typeof videoEl.play === 'function' ? videoEl.play() : null;
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {
+        // Respect browser autoplay policy: stay paused with Play button (never surprise-mute).
+        wantPlayRef.current = false;
+        handlePlayStateChange(false);
+      });
+    }
+    return true;
+  };
+
+  // Drive 5-second Up Next countdown timer
+  useEffect(() => {
+    if (upNextSeconds === null) return undefined;
+    if (!autoPlayNext || !nextLecture) {
+      setUpNextSeconds(null);
+      return undefined;
+    }
+    if (upNextSeconds <= 0) {
+      triggerPlayNextNow();
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setUpNextSeconds((prev) => (prev !== null ? prev - 1 : null));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [upNextSeconds, autoPlayNext, nextLecture]);
+
+  // Listen for iframe/Vimeo ended events dispatched by useLecturePlayer
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onIframeVideoEnded = (event) => {
+      const endedVid = String(event?.detail?.videoId || '');
+      if (endedVid && endedVid === activeVid) {
+        startUpNextCountdown();
+      }
+    };
+    window.addEventListener('lecturescribe:video-ended', onIframeVideoEnded);
+    return () => window.removeEventListener('lecturescribe:video-ended', onIframeVideoEnded);
+  }, [activeVid, autoPlayNext, nextLecture]);
 
   const [gcsUploadState, setGcsUploadState] = useState({
     isUploading: Boolean(activeData.is_uploading),
@@ -386,7 +539,7 @@ export default function LecturePlayer({
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
-  const [playbackRate, setPlaybackRate] = useState(1);
+  const [playbackRate, setPlaybackRate] = useState(readPlaybackRatePreference);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [isScrubbing, setIsScrubbing] = useState(false);
@@ -526,7 +679,10 @@ export default function LecturePlayer({
     }
     setVolume(video.volume);
     setIsMuted(video.muted);
-    setPlaybackRate(video.playbackRate || 1);
+    try {
+      video.defaultPlaybackRate = playbackRate;
+      video.playbackRate = playbackRate;
+    } catch (_) {}
     if (wantPlayRef.current && video.paused) {
       const p = video.play();
       if (p && typeof p.catch === 'function') p.catch(() => {});
@@ -621,13 +777,31 @@ export default function LecturePlayer({
   };
 
   const handleSpeedSelect = (rate) => {
+    setPlaybackRate(rate);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(PLAYBACK_RATE_STORAGE_KEY, String(rate));
+      }
+    } catch (_) {}
     const video = iframeRef?.current;
     if (video) {
-      video.playbackRate = rate;
-      setPlaybackRate(rate);
+      try {
+        video.defaultPlaybackRate = rate;
+        video.playbackRate = rate;
+      } catch (_) {}
     }
     setSpeedMenuAnchor(null);
   };
+
+  // Re-apply persisted playback speed whenever video element mounts or lecture switches
+  useEffect(() => {
+    const video = iframeRef?.current;
+    if (!video) return;
+    try {
+      video.defaultPlaybackRate = playbackRate;
+      video.playbackRate = playbackRate;
+    } catch (_) {}
+  }, [playbackRate, activeData?.videoId, freshGcsVideoUrl]);
 
   const toggleSubtitles = () => {
     const nextVal = !showSubtitles;
@@ -714,6 +888,9 @@ export default function LecturePlayer({
     } else if (key === 'arrowdown') {
       e.preventDefault();
       handleVolumeChange(Math.max(0, volume - 0.1));
+    } else if (key === 'escape' && upNextSeconds !== null) {
+      e.preventDefault();
+      cancelUpNext();
     } else if (e.shiftKey && key === 'n') {
       if (nextLecture) {
         e.preventDefault();
@@ -727,26 +904,53 @@ export default function LecturePlayer({
     }
   };
 
-  // Hover inactivity timeout to auto-hide controls while playing
-  const triggerUserActivity = () => {
-    setShowControls(true);
+  // Auto-hide controls & progress bar while playing (on inactivity or mouse leave)
+  const scheduleHideControls = (delayMs = 2500) => {
     if (hideControlsTimerRef.current) {
       clearTimeout(hideControlsTimerRef.current);
+      hideControlsTimerRef.current = null;
     }
-    if (isPlaying) {
+    if (isPlaying && !isScrubbing && !speedMenuAnchor && upNextSeconds === null) {
       hideControlsTimerRef.current = setTimeout(() => {
         setShowControls(false);
-      }, 3000);
+      }, delayMs);
     }
   };
 
+  const triggerUserActivity = () => {
+    setShowControls(true);
+    scheduleHideControls(2500);
+  };
+
+  const handleVideoMouseLeave = () => {
+    if (hideControlsTimerRef.current) {
+      clearTimeout(hideControlsTimerRef.current);
+      hideControlsTimerRef.current = null;
+    }
+    if (isPlaying && !isScrubbing && !speedMenuAnchor && upNextSeconds === null) {
+      setShowControls(false);
+    }
+  };
+
+  // Start auto-hide timer whenever playback starts (including Spacebar, cue click, or Auto-Play),
+  // and immediately restore controls when paused or interacting with scrubber/menu.
   useEffect(() => {
+    if (!isPlaying || isScrubbing || speedMenuAnchor || upNextSeconds !== null) {
+      if (hideControlsTimerRef.current) {
+        clearTimeout(hideControlsTimerRef.current);
+        hideControlsTimerRef.current = null;
+      }
+      setShowControls(true);
+      return;
+    }
+    scheduleHideControls(2500);
     return () => {
       if (hideControlsTimerRef.current) {
         clearTimeout(hideControlsTimerRef.current);
+        hideControlsTimerRef.current = null;
       }
     };
-  }, []);
+  }, [isPlaying, isScrubbing, speedMenuAnchor, upNextSeconds]);
 
   return (
     <div className="lecture-player-panel">
@@ -780,6 +984,8 @@ export default function LecturePlayer({
         >
           <Tooltip title="All Courses" arrow placement="top" enterDelay={200}>
             <Button
+              component={LinkBehavior}
+              href="/"
               variant="text"
               size="small"
               onClick={() => {
@@ -820,6 +1026,8 @@ export default function LecturePlayer({
             return (
               <Tooltip title={displayCourseName} arrow placement="top" enterDelay={150}>
                 <Button
+                  component={LinkBehavior}
+                  href={`/course/${courseSlug}`}
                   variant="text"
                   size="small"
                   onClick={() => {
@@ -920,6 +1128,7 @@ export default function LecturePlayer({
             >
               <span>
                 <IconButton
+                  {...(prevLectureHref ? { component: LinkBehavior, href: prevLectureHref } : {})}
                   size="small"
                   aria-label="Previous Lecture"
                   disabled={!prevLecture}
@@ -966,6 +1175,7 @@ export default function LecturePlayer({
             >
               <span>
                 <IconButton
+                  {...(nextLectureHref ? { component: LinkBehavior, href: nextLectureHref } : {})}
                   size="small"
                   aria-label="Next Lecture"
                   disabled={!nextLecture}
@@ -999,6 +1209,7 @@ export default function LecturePlayer({
         onKeyDown={handleKeyDown}
         onMouseMove={triggerUserActivity}
         onMouseEnter={triggerUserActivity}
+        onMouseLeave={handleVideoMouseLeave}
         sx={{
           display: { xs: videoCollapsed ? 'none' : 'block', md: 'block' },
           width: '100%',
@@ -1282,18 +1493,29 @@ export default function LecturePlayer({
           return (
             <>
               <video
+                key={activeData.videoId}
                 ref={iframeRef}
                 src={streamUrl}
                 playsInline
                 preload="metadata"
                 onLoadedData={() => setVideoError(false)}
                 onTimeUpdate={handleTimeUpdate}
-                onSeeked={handleTimeUpdate}
+                onSeeked={() => {
+                  if (upNextSeconds !== null) cancelUpNext();
+                  handleTimeUpdate();
+                }}
                 onSeeking={handleTimeUpdate}
                 onLoadedMetadata={handleLoadedMetadata}
                 onCanPlay={() => {
                   setVideoError(false);
                   const v = iframeRef?.current;
+                  if (v) {
+                    try {
+                      v.defaultPlaybackRate = playbackRate;
+                      v.playbackRate = playbackRate;
+                    } catch (_) {}
+                  }
+                  if (v && attemptPendingAutoPlay(v)) return;
                   if (v && wantPlayRef.current && v.paused) {
                     const p = v.play();
                     if (p && typeof p.catch === 'function') p.catch(() => {});
@@ -1316,11 +1538,15 @@ export default function LecturePlayer({
                     setVideoError(true);
                   }
                 }}
-                onPlay={() => handlePlayStateChange(true)}
+                onPlay={() => {
+                  if (upNextSeconds !== null) cancelUpNext();
+                  handlePlayStateChange(true);
+                }}
                 onPause={() => handlePlayStateChange(false)}
                 onEnded={() => {
                   wantPlayRef.current = false;
                   handlePlayStateChange(false);
+                  startUpNextCountdown();
                 }}
                 onClick={togglePlay}
                 style={{ width: '100%', height: '100%', position: 'absolute', top: 0, left: 0, objectFit: 'contain', cursor: 'pointer' }}
@@ -1455,6 +1681,7 @@ export default function LecturePlayer({
 
               {/* Custom Player Controls Bar (Docked at bottom) */}
               <Box
+                data-testid="lecture-player-controls"
                 sx={{
                   position: 'absolute',
                   bottom: 0,
@@ -1467,7 +1694,8 @@ export default function LecturePlayer({
                   gap: 0.5,
                   opacity: (showControls || !isPlaying) && !gcsUploadState.isUploading ? 1 : 0,
                   pointerEvents: (showControls || !isPlaying) && !gcsUploadState.isUploading ? 'auto' : 'none',
-                  transition: 'opacity 0.25s ease',
+                  transform: (showControls || !isPlaying) && !gcsUploadState.isUploading ? 'translateY(0)' : 'translateY(8px)',
+                  transition: 'opacity 0.25s ease, transform 0.25s ease',
                   zIndex: 10
                 }}
               >
@@ -1625,8 +1853,68 @@ export default function LecturePlayer({
                     </Typography>
                   </Box>
 
-                  {/* Right Controls: Speed, CC, PiP, Fullscreen */}
+                  {/* Right Controls: Auto-Play, Speed, CC, PiP, Fullscreen */}
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: { xs: 0.25, sm: 0.75 } }}>
+                    {/* Auto-Play Next Lecture Toggle (YouTube-style pill switch) */}
+                    <Tooltip
+                      title={autoPlayNext ? 'Auto-play is on' : 'Auto-play is off'}
+                      arrow
+                      placement="top"
+                    >
+                      <Box
+                        component="button"
+                        type="button"
+                        role="switch"
+                        aria-checked={autoPlayNext}
+                        aria-label="Auto-play next lecture"
+                        onClick={toggleAutoPlayNext}
+                        sx={{
+                          position: 'relative',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          width: 34,
+                          height: 18,
+                          p: 0,
+                          mx: 0.35,
+                          border: 'none',
+                          borderRadius: '999px',
+                          cursor: 'pointer',
+                          bgcolor: autoPlayNext
+                            ? (currentTheme?.palette?.primary || '#0075ed')
+                            : 'rgba(255, 255, 255, 0.28)',
+                          transition: 'background-color 0.2s ease',
+                          '&:hover': {
+                            filter: 'brightness(1.12)'
+                          },
+                          '&:focus-visible': {
+                            outline: '2px solid #fff',
+                            outlineOffset: '2px'
+                          }
+                        }}
+                      >
+                        <Box
+                          component="span"
+                          sx={{
+                            position: 'absolute',
+                            top: 2,
+                            left: autoPlayNext ? 18 : 2,
+                            width: 14,
+                            height: 14,
+                            borderRadius: '50%',
+                            bgcolor: '#fff',
+                            color: '#111827',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            boxShadow: '0 1px 3px rgba(0, 0, 0, 0.45)',
+                            transition: 'left 0.2s ease'
+                          }}
+                        >
+                          {autoPlayNext ? <Play size={8} fill="currentColor" /> : <Pause size={8} fill="currentColor" />}
+                        </Box>
+                      </Box>
+                    </Tooltip>
+
                     {/* Playback Speed selector */}
                     <Tooltip title="Playback Speed" arrow placement="top">
                       <Button
@@ -1738,6 +2026,19 @@ export default function LecturePlayer({
             </>
           );
         })()}
+
+        {/* Up Next 5-Second Auto-Play Countdown Overlay */}
+        {upNextSeconds !== null && nextLecture && (
+          <UpNextOverlay
+            secondsRemaining={upNextSeconds}
+            totalSeconds={UP_NEXT_COUNTDOWN_SECONDS}
+            nextTitle={getLectureTitle(nextLecture)}
+            positionLabel={totalLectures > 1 ? `Lecture ${currentIndex + 2} of ${totalLectures}` : ''}
+            onPlayNow={triggerPlayNextNow}
+            onCancel={cancelUpNext}
+            accentColor={currentTheme?.palette?.primary || '#0075ed'}
+          />
+        )}
       </Box>
 
       {/* Minimized Video Bar on Mobile */}

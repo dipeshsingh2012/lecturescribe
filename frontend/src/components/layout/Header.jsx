@@ -9,7 +9,8 @@ import {
   MenuItem,
   ListItemIcon,
   Typography,
-  Divider
+  Divider,
+  Link
 } from '@mui/material';
 import {
   Search,
@@ -29,6 +30,7 @@ import { ProtonThemeSelector } from '@dipesh.singh/proton';
 import { LMS_THEMES } from '../../store/themeStore';
 import GoogleIcon from '../common/GoogleIcon';
 import GoogleDriveIcon from '../common/GoogleDriveIcon';
+import LinkBehavior from '../common/LinkBehavior';
 
 export default function Header({
   activeData,
@@ -70,21 +72,28 @@ export default function Header({
       paddingTop: 'var(--safe-top, 0px)'
     }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: '10px', fontWeight: 700, minWidth: 0, flexShrink: 1 }}>
-        <span
+        <Link
+          component={LinkBehavior}
+          href="/"
+          underline="none"
+          color="inherit"
           className="app-brand-title"
           onClick={onHomeClick}
-          role="button"
-          tabIndex={0}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
+            if (e.key === 'Enter') {
               e.preventDefault();
               onHomeClick?.();
             }
           }}
-          style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+          sx={{
+            whiteSpace: 'nowrap',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            cursor: 'pointer'
+          }}
         >
           Personal AI-Assisted LMS
-        </span>
+        </Link>
       </div>
 
       <Box sx={{ display: 'flex', alignItems: 'center', gap: { xs: 0.5, sm: 0.75 }, flexShrink: 0 }}>
@@ -262,6 +271,8 @@ export default function Header({
         {googleUser && !activeData && typeof onNavigateCalendar === 'function' && (
           <Tooltip title="Open Full Academic Calendar & AI Exam Schedule" arrow>
             <Button
+              component={LinkBehavior}
+              href="/calendar"
               size="small"
               onClick={onNavigateCalendar}
               startIcon={<CalendarIcon size={15} />}
@@ -290,6 +301,8 @@ export default function Header({
         {googleUser && !activeData && typeof onNavigateLlmAudit === 'function' && (
           <Tooltip title="Open LLM Performance Audit & Rolling Analytics" arrow>
             <Button
+              component={LinkBehavior}
+              href="/llm-audit"
               size="small"
               onClick={onNavigateLlmAudit}
               sx={{

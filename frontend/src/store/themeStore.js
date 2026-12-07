@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { createTheme } from '@mui/material/styles';
+import LinkBehavior from '../components/common/LinkBehavior';
 
 export const createAppMuiTheme = (currentTheme) => createTheme({
   palette: {
@@ -12,7 +13,19 @@ export const createAppMuiTheme = (currentTheme) => createTheme({
     divider: currentTheme.palette.cardBorder,
   },
   shape: { borderRadius: 8 },
-  typography: { fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif' }
+  typography: { fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif' },
+  components: {
+    MuiLink: {
+      defaultProps: {
+        component: LinkBehavior,
+      },
+    },
+    MuiButtonBase: {
+      defaultProps: {
+        LinkComponent: LinkBehavior,
+      },
+    },
+  },
 });
 
 export const LMS_THEMES = {

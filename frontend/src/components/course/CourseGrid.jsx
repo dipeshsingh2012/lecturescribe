@@ -12,7 +12,8 @@ import {
   DialogTitle,
   DialogContent,
   DialogActions,
-  CircularProgress
+  CircularProgress,
+  Link
 } from '@mui/material';
 import {
   BookOpen,
@@ -26,6 +27,8 @@ import {
 } from 'lucide-react';
 import { formatRelativeTime } from '../../utils/formatters';
 import { isLectureCompleted, getLectureProgress } from '../../utils/lectureSort';
+import { normalizeCourseSlug } from '../../utils/routing';
+import LinkBehavior from '../common/LinkBehavior';
 import CourseRenameDialog from './CourseRenameDialog';
 
 export default function CourseGrid({
@@ -102,11 +105,18 @@ export default function CourseGrid({
           const isCourseCompleted = totalLecs > 0 && completedLecs >= totalLecs;
           const courseProgressPct = totalLecs > 0 ? Math.round((completedLecs / totalLecs) * 100) : 0;
 
+          const courseHref = `/course/${normalizeCourseSlug(course.course_slug || course.course_name)}`;
+
           return (
           <Card
             key={course.course_name}
-            onClick={() => handleSelectCourse(course.course_name)}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              if (e.target.closest('a, button')) return;
+              handleSelectCourse(course.course_name);
+            }}
             sx={{
+              position: 'relative',
               width: '100%',
               height: '100%',
               minWidth: 0,
@@ -148,7 +158,7 @@ export default function CourseGrid({
                   <BookOpen size={22} color={currentTheme.palette.primary} />
                 )}
               </Box>
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.8 }}>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.8, position: 'relative', zIndex: 2 }}>
                 {isCourseCompleted ? (
                   <Chip
                     icon={<CheckCircle2 size={13} color="#10b981" />}
@@ -299,7 +309,23 @@ export default function CourseGrid({
                 overflow: 'hidden'
               }}
             >
-              {course.course_name}
+              <Link
+                component={LinkBehavior}
+                href={courseHref}
+                underline="none"
+                color="inherit"
+                onClick={() => handleSelectCourse(course.course_name)}
+                sx={{
+                  '&::after': {
+                    content: '""',
+                    position: 'absolute',
+                    inset: 0,
+                    zIndex: 1
+                  }
+                }}
+              >
+                {course.course_name}
+              </Link>
             </Typography>
 
             <Typography variant="caption" sx={{ color: '#64748b', mb: 1.5, display: 'flex', alignItems: 'center', gap: 0.6 }}>
@@ -414,10 +440,15 @@ export default function CourseGrid({
             </Box>
 
             <Button
+              component={LinkBehavior}
+              href={courseHref}
+              onClick={() => handleSelectCourse(course.course_name)}
               variant="contained"
               fullWidth
               endIcon={<Play size={14} />}
               sx={{
+                position: 'relative',
+                zIndex: 2,
                 mt: 'auto',
                 bgcolor: isCourseCompleted ? '#10b981' : currentTheme.palette.primary,
                 color: '#ffffff',

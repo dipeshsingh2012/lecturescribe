@@ -75,7 +75,7 @@ describe('CourseLectures', () => {
 
     expect(screen.getByText('Classical Mechanics Lecture 1')).toBeInTheDocument();
 
-    const lectureCard = screen.getByRole('button', { name: /Study Classical Mechanics Lecture 1/i });
+    const lectureCard = screen.getByRole('link', { name: /Study Classical Mechanics Lecture 1/i });
     fireEvent.click(lectureCard);
     expect(handleTranscribe).toHaveBeenCalledWith('https://video.lecturescribe.local/998877', true, 'Physics 101');
 
@@ -137,7 +137,7 @@ describe('CourseLectures', () => {
       />
     );
 
-    const lectureCard = screen.getByRole('button', { name: /Study Classical Mechanics Lecture 1/i });
+    const lectureCard = screen.getByRole('link', { name: /Study Classical Mechanics Lecture 1/i });
     expect(lectureCard).toBeInTheDocument();
     fireEvent.click(lectureCard);
     expect(handleTranscribe).toHaveBeenCalledWith('https://video.lecturescribe.local/998877', true, 'Physics 101');

@@ -61,7 +61,7 @@ describe('CourseGrid', () => {
     expect(screen.getByText('Machine Learning')).toBeInTheDocument();
     expect(screen.getByText('2 lectures')).toBeInTheDocument();
 
-    const openCourseBtn = screen.getByRole('button', { name: /View Lectures/i });
+    const openCourseBtn = screen.getByRole('link', { name: /View Lectures/i });
     fireEvent.click(openCourseBtn);
     expect(handleSelectCourse).toHaveBeenCalledWith('Machine Learning');
   });

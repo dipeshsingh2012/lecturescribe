@@ -14,7 +14,8 @@ import {
   CircularProgress,
   FormControl,
   Select,
-  MenuItem
+  MenuItem,
+  Link
 } from '@mui/material';
 import {
   Video,
@@ -37,6 +38,8 @@ import GoogleDriveIcon from '../common/GoogleDriveIcon';
 import LectureRenameDialog from '../lecture/LectureRenameDialog';
 import { API_BASE } from '../../utils/constants';
 import { extractVideoId } from '../../utils/formatters';
+import { normalizeCourseSlug } from '../../utils/routing';
+import LinkBehavior from '../common/LinkBehavior';
 import { filterCourseUpcomingEvents, getEventBadgeDate } from '../calendar/CalendarAlertCard';
 import {
   SORT_OPTIONS,
@@ -895,20 +898,23 @@ export default function CourseLectures({
               ? item.video_url
               : (item.video_id || item.video_url);
 
+            const lectureCourse = selectedCourse || item.course_name || '';
+            const lectureSlug = lectureCourse ? normalizeCourseSlug(lectureCourse) : '';
+            const lectureHref = lectureSlug
+              ? `/course/${lectureSlug}/lecture/${item.video_id}`
+              : `/lecture/${item.video_id}`;
+            const lectureAriaLabel = `Study ${item.video_title || item.title || `Lecture ${item.video_id}`}`;
+
             return (
               <Card
                 key={item.video_id}
-                role="button"
-                tabIndex={0}
-                aria-label={`Study ${item.video_title || item.title || `Lecture ${item.video_id}`}`}
-                onClick={() => handleTranscribe(targetLectureParam, true, selectedCourse || item.course_name)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    handleTranscribe(targetLectureParam, true, selectedCourse || item.course_name);
-                  }
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                  if (e.target.closest('a, button')) return;
+                  handleTranscribe(targetLectureParam, true, selectedCourse || item.course_name);
                 }}
                 sx={{
+                  position: 'relative',
                   width: '100%',
                   height: '100%',
                   minWidth: 0,
@@ -963,7 +969,7 @@ export default function CourseLectures({
                         />
                       )}
                     </Box>
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, position: 'relative', zIndex: 2 }}>
                       {typeof handleToggleLectureCompletion === 'function' && (
                         <Tooltip title={isCompleted ? "Mark as Incomplete" : "Mark as Completed"}>
                           <IconButton
@@ -1079,7 +1085,24 @@ export default function CourseLectures({
                       overflow: 'hidden'
                     }}
                   >
-                    {item.video_title || item.title || `Lecture ${item.video_id}`}
+                    <Link
+                      component={LinkBehavior}
+                      href={lectureHref}
+                      underline="none"
+                      color="inherit"
+                      aria-label={lectureAriaLabel}
+                      onClick={() => handleTranscribe(targetLectureParam, true, selectedCourse || item.course_name)}
+                      sx={{
+                        '&::after': {
+                          content: '""',
+                          position: 'absolute',
+                          inset: 0,
+                          zIndex: 1
+                        }
+                      }}
+                    >
+                      {item.video_title || item.title || `Lecture ${item.video_id}`}
+                    </Link>
                   </Typography>
 
                   {lectureTopics.length > 0 && (

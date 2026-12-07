@@ -7,15 +7,22 @@ description: Workspace rules and pair-programming workflow for LectureScribe (pl
 Follow these rules in every conversation inside `/home/dipes/projects/lecturescribe`.
 
 ## 1. Workflow & Live-Study Safety (Critical)
-- **Plan-first for new features**: For any non-trivial feature or multi-file addition, create a concise implementation plan artifact (`RequestFeedback: true`) covering architecture, reused components, and verification—wait for user approval before writing code.
+- **Tech doc & plan-first prerequisite for new features**: Before implementing any new feature or multi-file addition, create a committed technical design doc in `docs/<feature-slug>-design.md` (goals, reused components, data/API contracts, edge cases, Mermaid diagram, verification) and a concise implementation plan artifact (`RequestFeedback: true`)—wait for user approval before writing production code.
 - **Do NOT restart running servers**: Never restart FastAPI/Uvicorn or Vite dev servers unless the user explicitly asks.
 - **Avoid unnecessary hot-reload disruption**:
   - Batch all edits to a given file into **one single atomic `edit_file` call** (using `Edits`) instead of multiple incremental writes.
   - Do **not** run `npm run build` or modify `vite.config.js` unless explicitly requested.
 - **Ask when intent is ambiguous**: Clarify product/UX decisions briefly before assuming.
 
-## 2. Architecture Reuse & Codebase Conventions
+## 2. Code Craftsmanship, Reuse & Codebase Conventions
 Always inspect and reuse existing patterns before introducing new tables, libraries, or endpoints:
+
+### Clean-Code Standards (All Languages)
+- **DRY & Reuse**: Extract repeated logic into shared helpers/hooks/components instead of duplicating code across routes or views.
+- **Idiomatic Naming**: Use descriptive, domain-accurate names (`snake_case` in Python, `camelCase`/`PascalCase` in React/JS; boolean predicates prefixed with `is`/`has`/`can`/`should`). Avoid cryptic abbreviations.
+- **High-Signal Comments**: Add concise docstrings on public functions/modules and explain *why* (invariants, edge cases, regex rules, external quirks)—never restate obvious syntax.
+- **Good Practices**: Keep functions small and single-responsibility, replace magic numbers with named constants, validate/guard edge cases early, and handle errors explicitly.
+- **Minimal Regex & No Manual NLP**: Prefer structured parsers (`urllib.parse`, `html.parser`, `json`, `pypdf`/`python-pptx` metadata) for syntax and `llm_router` structured outputs for semantic extraction/classification—avoid brittle regex chains and hand-rolled NLP heuristics.
 
 ### Backend (`backend/`)
 - **Python environment**: Always use `/home/dipes/projects/lecturescribe/.venv/bin/python` and `/home/dipes/projects/lecturescribe/.venv/bin/pytest`.

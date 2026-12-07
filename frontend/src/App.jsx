@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { ThemeProvider } from '@mui/material/styles';
 import CssBaseline from '@mui/material/CssBaseline';
+import useMediaQuery from '@mui/material/useMediaQuery';
 
 import { useThemeStore, LMS_THEMES, applyThemeCssVariables, createAppMuiTheme } from './store/themeStore';
 import { parsePathRoute, getLectureTabFromPath, getCourseTabFromPath, normalizeCourseSlug, isCalendarPath, isLlmAuditPath } from './utils/routing';
@@ -31,6 +32,7 @@ import ResourcePreviewModal from './components/modals/ResourcePreviewModal';
 import QuickSnapModal from './components/modals/QuickSnapModal';
 
 export default function App() {
+  const isNonDesktop = useMediaQuery('(max-width:899px)');
   const [activeTab, setActiveTabState] = useState(() => getLectureTabFromPath());
   const [activeNoteId, setActiveNoteId] = useState(() => {
     if (typeof window !== 'undefined') {
@@ -549,12 +551,14 @@ export default function App() {
           resource={resources.previewResource}
         />
 
-        <QuickSnapModal
-          courseContext={effectiveCourse || ''}
-          userEmail={auth.googleUser?.email || ''}
-          currentTheme={currentTheme}
-          hideFloatingButton={resources.courseViewTab === 'solves' || resources.courseViewTab === 'quick-solves'}
-        />
+        {isNonDesktop && (
+          <QuickSnapModal
+            courseContext={effectiveCourse || ''}
+            userEmail={auth.googleUser?.email || ''}
+            currentTheme={currentTheme}
+            hideFloatingButton={resources.courseViewTab === 'solves' || resources.courseViewTab === 'quick-solves'}
+          />
+        )}
 
         {/* Global Mobile Bottom Navigation Bar (Hidden when watching lecture) */}
         {auth.googleUser && !activeData && (

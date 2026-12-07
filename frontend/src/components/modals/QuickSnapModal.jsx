@@ -64,6 +64,115 @@ export default function QuickSnapModal({
   const galleryInputRef = useRef(null);
   const timerRef = useRef(null);
 
+  // Draggable Quick Solver FAB position (persisted in localStorage, clamped to viewport)
+  const FAB_POS_STORAGE_KEY = 'lecturescribe_quick_solver_fab_pos';
+  const FAB_SIZE = 44;
+  const FAB_MARGIN = 8;
+
+  const clampFabPosition = useCallback((x, y) => {
+    if (typeof window === 'undefined') return { x, y };
+    const maxX = Math.max(FAB_MARGIN, window.innerWidth - FAB_SIZE - FAB_MARGIN);
+    const maxY = Math.max(FAB_MARGIN, window.innerHeight - FAB_SIZE - FAB_MARGIN);
+    return {
+      x: Math.min(maxX, Math.max(FAB_MARGIN, Math.round(x))),
+      y: Math.min(maxY, Math.max(FAB_MARGIN, Math.round(y)))
+    };
+  }, []);
+
+  const [fabPos, setFabPos] = useState(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = window.localStorage.getItem(FAB_POS_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+        const maxX = Math.max(FAB_MARGIN, window.innerWidth - FAB_SIZE - FAB_MARGIN);
+        const maxY = Math.max(FAB_MARGIN, window.innerHeight - FAB_SIZE - FAB_MARGIN);
+        return {
+          x: Math.min(maxX, Math.max(FAB_MARGIN, Math.round(parsed.x))),
+          y: Math.min(maxY, Math.max(FAB_MARGIN, Math.round(parsed.y)))
+        };
+      }
+    } catch (_) {}
+    return null;
+  });
+  const [isDraggingFab, setIsDraggingFab] = useState(false);
+  const fabDragStateRef = useRef(null);
+  const suppressFabClickRef = useRef(false);
+
+  // Keep custom FAB position inside viewport when window resizes
+  useEffect(() => {
+    if (!fabPos || typeof window === 'undefined') return undefined;
+    const handleResize = () => {
+      setFabPos((prev) => (prev ? clampFabPosition(prev.x, prev.y) : prev));
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [fabPos, clampFabPosition]);
+
+  const handleFabPointerDown = useCallback((e) => {
+    // Only drag with primary button / touch
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    fabDragStateRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      originX: rect.left,
+      originY: rect.top,
+      moved: false,
+      lastX: rect.left,
+      lastY: rect.top
+    };
+
+    const handlePointerMove = (moveEvent) => {
+      const drag = fabDragStateRef.current;
+      if (!drag || moveEvent.pointerId !== drag.pointerId) return;
+      const dx = moveEvent.clientX - drag.startClientX;
+      const dy = moveEvent.clientY - drag.startClientY;
+      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+      if (!drag.moved) {
+        drag.moved = true;
+        setIsDraggingFab(true);
+      }
+      const next = clampFabPosition(drag.originX + dx, drag.originY + dy);
+      drag.lastX = next.x;
+      drag.lastY = next.y;
+      setFabPos(next);
+    };
+
+    const finishDrag = (endEvent) => {
+      const drag = fabDragStateRef.current;
+      if (!drag || endEvent.pointerId !== drag.pointerId) return;
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+      fabDragStateRef.current = null;
+      setIsDraggingFab(false);
+      if (drag.moved) {
+        suppressFabClickRef.current = true;
+        try {
+          window.localStorage.setItem(
+            FAB_POS_STORAGE_KEY,
+            JSON.stringify({ x: drag.lastX, y: drag.lastY })
+          );
+        } catch (_) {}
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+  }, [clampFabPosition]);
+
+  const handleFabClick = useCallback(() => {
+    if (suppressFabClickRef.current) {
+      suppressFabClickRef.current = false;
+      return;
+    }
+    setIsOpen(true);
+  }, []);
+
   // Detect active course from current window path or props
   const getWindowCourse = useCallback(() => {
     if (typeof window !== 'undefined') {
@@ -379,15 +488,18 @@ export default function QuickSnapModal({
 
   return (
     <>
-      {/* Floating Action Trigger Button (Bottom-Right) */}
+      {/* Floating Action Trigger Button (Draggable, defaults to Bottom-Right) */}
       {!isOpen && !shouldHideFloatingButton && (
         <button
-          onClick={() => setIsOpen(true)}
+          type="button"
+          onPointerDown={handleFabPointerDown}
+          onClick={handleFabClick}
           className="quick-solver-fab"
-          title="⚡ Quick Snap & Solve (Ctrl+Shift+V)"
+          title="⚡ Quick Snap & Solve (Ctrl+Shift+V) · Drag to move"
           aria-label="Quick Snap & Solve"
           style={{
             position: 'fixed',
+            ...(fabPos ? { left: `${fabPos.x}px`, top: `${fabPos.y}px`, right: 'auto', bottom: 'auto' } : {}),
             zIndex: 9999,
             display: 'flex',
             alignItems: 'center',
@@ -395,21 +507,28 @@ export default function QuickSnapModal({
             background: 'linear-gradient(135deg, var(--theme-primary, #0075ed) 0%, #3b82f6 100%)',
             color: '#ffffff',
             border: '1.5px solid rgba(255, 215, 0, 0.6)',
-            boxShadow: '0 8px 24px rgba(0, 117, 237, 0.4), 0 0 12px rgba(255, 215, 0, 0.3)',
-            cursor: 'pointer',
-            transition: 'all 0.2s cubic-bezier(0.16, 1, 0.3, 1)',
+            boxShadow: isDraggingFab
+              ? '0 14px 32px rgba(0, 117, 237, 0.55), 0 0 18px rgba(255, 215, 0, 0.55)'
+              : '0 8px 24px rgba(0, 117, 237, 0.4), 0 0 12px rgba(255, 215, 0, 0.3)',
+            cursor: isDraggingFab ? 'grabbing' : 'grab',
+            touchAction: 'none',
+            userSelect: 'none',
+            WebkitUserSelect: 'none',
+            transition: isDraggingFab ? 'none' : 'transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s cubic-bezier(0.16, 1, 0.3, 1)',
             outline: 'none'
           }}
           onMouseEnter={(e) => {
+            if (isDraggingFab) return;
             e.currentTarget.style.transform = 'translateY(-2px) scale(1.06)';
             e.currentTarget.style.boxShadow = '0 12px 28px rgba(0, 117, 237, 0.5), 0 0 16px rgba(255, 215, 0, 0.5)';
           }}
           onMouseLeave={(e) => {
+            if (isDraggingFab) return;
             e.currentTarget.style.transform = 'translateY(0) scale(1)';
             e.currentTarget.style.boxShadow = '0 8px 24px rgba(0, 117, 237, 0.4), 0 0 12px rgba(255, 215, 0, 0.3)';
           }}
         >
-          <Zap size={20} style={{ fill: '#ffd700', stroke: '#ffd700' }} />
+          <Zap size={20} style={{ fill: '#ffd700', stroke: '#ffd700', pointerEvents: 'none' }} />
         </button>
       )}
 
@@ -1541,8 +1660,8 @@ export default function QuickSnapModal({
             font-size: 16px !important; /* Critical: Stops iOS Safari from auto-zooming input */
           }
           .quick-solver-fab {
-            bottom: calc(var(--mobile-bottom-nav-height, 48px) + var(--safe-bottom, 0px) + 16px) !important;
-            right: 14px !important;
+            bottom: calc(var(--mobile-bottom-nav-height, 48px) + var(--safe-bottom, 0px) + 16px);
+            right: 14px;
             width: 42px !important;
             height: 42px !important;
             padding: 0 !important;

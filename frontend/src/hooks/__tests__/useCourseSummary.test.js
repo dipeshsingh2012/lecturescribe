@@ -120,5 +120,46 @@ describe('useCourseSummary hook', () => {
     expect(result.current.summaryData).toEqual(directSummary);
     expect(result.current.error).toBe(null);
   });
+
+  it('streams live thinkingSteps and final summary from SSE text/event-stream response', async () => {
+    const encoder = new TextEncoder();
+    const ssePayload = [
+      `data: ${JSON.stringify({ type: 'step', step: { id: 'load_course', stage: 'load', title: 'Found 3 lectures', status: 'done', duration_ms: 42 } })}\n\n`,
+      `data: ${JSON.stringify({ type: 'step', step: { id: 'llm_groq', stage: 'llm', title: 'Synthesizing with Groq', status: 'running' } })}\n\n`,
+      `data: ${JSON.stringify({
+        type: 'result',
+        data: {
+          summary: { course_name: 'AI in Healthcare', executive_summary: 'Streamed executive summary.' },
+          generation_trace: [
+            { id: 'load_course', stage: 'load', title: 'Found 3 lectures', status: 'done', duration_ms: 42 },
+            { id: 'llm_groq', stage: 'llm', title: 'Synthesized with Groq', status: 'done', duration_ms: 1200 }
+          ]
+        }
+      })}\n\n`
+    ].join('');
+
+    const chunks = [encoder.encode(ssePayload)];
+    let idx = 0;
+    global.fetch.mockResolvedValueOnce({
+      ok: true,
+      headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/event-stream' : null) },
+      body: {
+        getReader: () => ({
+          read: async () => (idx < chunks.length ? { value: chunks[idx++], done: false } : { value: undefined, done: true })
+        })
+      }
+    });
+
+    const { result } = renderHook(() => useCourseSummary('AI in Healthcare'));
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    expect(result.current.loading).toBe(false);
+    expect(result.current.summaryData?.executive_summary).toBe('Streamed executive summary.');
+    expect(result.current.thinkingSteps).toHaveLength(2);
+    expect(result.current.thinkingSteps[1].title).toBe('Synthesized with Groq');
+  });
 });
 

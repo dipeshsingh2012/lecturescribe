@@ -28,7 +28,11 @@ import {
   Layers,
   Calculator,
   CheckSquare,
-  ListOrdered
+  ListOrdered,
+  AlertTriangle,
+  XCircle,
+  Brain,
+  ChevronRight
 } from 'lucide-react';
 import MarkdownWithTimestamps from '../common/MarkdownWithTimestamps';
 import MathRenderer from '../common/MathRenderer';
@@ -40,6 +44,8 @@ export default function CourseSummary({
   summaryData,
   loading = false,
   error = null,
+  thinkingSteps = [],
+  elapsedMs = 0,
   fetchSummary,
   regenerateSummary,
   isTutor = true,
@@ -48,6 +54,7 @@ export default function CourseSummary({
 }) {
   const [copied, setCopied] = useState(false);
   const [checkedItems, setCheckedItems] = useState({});
+  const [traceExpanded, setTraceExpanded] = useState(false);
 
   const primaryColor = currentTheme?.palette?.primary || '#6366f1';
   const cardBg = currentTheme?.palette?.cardBg || '#1e293b';
@@ -217,6 +224,199 @@ export default function CourseSummary({
     </Alert>
   );
 
+  const formatStepDuration = (ms) => {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '';
+    return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
+  };
+
+  const renderThinkingStepIcon = (status) => {
+    if (status === 'done') {
+      return <CheckCircle2 size={14} color="#22c55e" style={{ flexShrink: 0, marginTop: 2 }} />;
+    }
+    if (status === 'warn') {
+      return <AlertTriangle size={14} color="#f59e0b" style={{ flexShrink: 0, marginTop: 2 }} />;
+    }
+    if (status === 'error') {
+      return <XCircle size={14} color="#ef4444" style={{ flexShrink: 0, marginTop: 2 }} />;
+    }
+    return <CircularProgress size={13} thickness={5} sx={{ color: primaryColor, flexShrink: 0, mt: '3px' }} />;
+  };
+
+  const renderThinkingPanel = ({ live = false } = {}) => {
+    const stepsToShow = live && thinkingSteps.length === 0
+      ? [{ id: 'init', title: `Connecting to synthesis pipeline for ${courseName}...`, detail: 'Checking cache & course lectures', status: 'running' }]
+      : thinkingSteps;
+
+    if (!live && stepsToShow.length === 0) return null;
+
+    const isExpanded = live || Boolean(error) || traceExpanded;
+    const totalMs = elapsedMs || summaryData?.response_time_ms || stepsToShow.reduce((acc, s) => acc + (Number(s.duration_ms) || 0), 0);
+    const totalLabel = totalMs > 0 ? formatStepDuration(totalMs) : '';
+    const activeRunningStep = [...stepsToShow].reverse().find((s) => s.status === 'running');
+    const headerSummaryText = live
+      ? (activeRunningStep?.title || 'Thinking...')
+      : (error
+        ? `Stopped after ${stepsToShow.length} step${stepsToShow.length === 1 ? '' : 's'}${totalLabel ? ` · ${totalLabel}` : ''}`
+        : `Thought${totalLabel ? ` for ${totalLabel}` : ''} · ${stepsToShow.length} step${stepsToShow.length === 1 ? '' : 's'}`);
+
+    return (
+      <Paper
+        elevation={0}
+        data-testid="course-summary-thinking-panel"
+        sx={{
+          width: '100%',
+          maxWidth: live ? 640 : '100%',
+          mb: live ? 0 : 2.5,
+          borderRadius: 2.5,
+          bgcolor: cardBg,
+          border: `1px solid ${error && !live ? 'rgba(239, 68, 68, 0.35)' : cardBorder}`,
+          overflow: 'hidden',
+          textAlign: 'left',
+          transition: 'border-color 0.2s ease'
+        }}
+      >
+        <Box
+          component={live ? 'div' : 'button'}
+          type={live ? undefined : 'button'}
+          onClick={live ? undefined : () => setTraceExpanded((prev) => !prev)}
+          aria-expanded={isExpanded}
+          sx={{
+            width: '100%',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 1.5,
+            px: 2,
+            py: live ? 1.5 : 1.1,
+            bgcolor: 'transparent',
+            border: 'none',
+            cursor: live ? 'default' : 'pointer',
+            color: textPrimary,
+            textAlign: 'left',
+            '&:hover': live ? undefined : { bgcolor: 'rgba(99, 102, 241, 0.05)' }
+          }}
+        >
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
+            {live ? (
+              <CircularProgress size={15} thickness={5} sx={{ color: primaryColor, flexShrink: 0 }} />
+            ) : (
+              <Brain size={15} color={primaryColor} style={{ flexShrink: 0 }} />
+            )}
+            <Typography
+              variant="body2"
+              sx={{
+                fontWeight: 600,
+                fontSize: '0.82rem',
+                color: live ? textPrimary : textSecondary,
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis'
+              }}
+            >
+              {headerSummaryText}
+            </Typography>
+          </Box>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexShrink: 0 }}>
+            {live && totalLabel && (
+              <Typography
+                variant="caption"
+                sx={{
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                  fontSize: '0.72rem',
+                  color: textSecondary
+                }}
+              >
+                {totalLabel}
+              </Typography>
+            )}
+            {!live && (
+              isExpanded
+                ? <ChevronDown size={15} color={textSecondary} />
+                : <ChevronRight size={15} color={textSecondary} />
+            )}
+          </Box>
+        </Box>
+
+        {isExpanded && (
+          <Box
+            sx={{
+              px: 2,
+              pb: 1.75,
+              pt: 0.75,
+              borderTop: `1px solid ${cardBorder}`,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 1.1
+            }}
+          >
+            {stepsToShow.map((step, idx) => (
+              <Box
+                key={step.id || idx}
+                sx={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 1.25,
+                  position: 'relative',
+                  pl: 0.25
+                }}
+              >
+                {renderThinkingStepIcon(step.status)}
+                <Box sx={{ flex: 1, minWidth: 0 }}>
+                  <Box sx={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 1 }}>
+                    <Typography
+                      variant="body2"
+                      sx={{
+                        fontSize: '0.8rem',
+                        fontWeight: step.status === 'running' ? 700 : 500,
+                        color: step.status === 'error'
+                          ? '#ef4444'
+                          : step.status === 'warn'
+                            ? '#f59e0b'
+                            : textPrimary,
+                        lineHeight: 1.4
+                      }}
+                    >
+                      {step.title}
+                    </Typography>
+                    {step.duration_ms ? (
+                      <Typography
+                        variant="caption"
+                        sx={{
+                          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                          fontSize: '0.7rem',
+                          color: textSecondary,
+                          flexShrink: 0
+                        }}
+                      >
+                        {formatStepDuration(step.duration_ms)}
+                      </Typography>
+                    ) : null}
+                  </Box>
+                  {step.detail && (
+                    <Typography
+                      variant="caption"
+                      sx={{
+                        display: 'block',
+                        color: textSecondary,
+                        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                        fontSize: '0.72rem',
+                        lineHeight: 1.45,
+                        mt: 0.2,
+                        wordBreak: 'break-word'
+                      }}
+                    >
+                      {step.detail}
+                    </Typography>
+                  )}
+                </Box>
+              </Box>
+            ))}
+          </Box>
+        )}
+      </Paper>
+    );
+  };
+
   // 1. Initial State: No summary yet
   if (!summaryData && !loading) {
     return (
@@ -272,6 +472,11 @@ export default function CourseSummary({
           </Typography>
 
           {renderErrorAlert({ textAlign: 'left' })}
+          {error && thinkingSteps.length > 0 && (
+            <Box sx={{ mb: 2.5 }}>
+              {renderThinkingPanel({ live: false })}
+            </Box>
+          )}
 
           <Button
             variant="contained"
@@ -306,7 +511,8 @@ export default function CourseSummary({
         sx={{
           flex: 1,
           width: '100%',
-          py: 10,
+          py: 6,
+          px: 2,
           display: 'flex',
           flexDirection: 'column',
           alignItems: 'center',
@@ -314,13 +520,15 @@ export default function CourseSummary({
           gap: 2.5
         }}
       >
-        <CircularProgress size={44} sx={{ color: primaryColor }} />
-        <Typography variant="h6" sx={{ fontWeight: 700, color: textPrimary }}>
-          Synthesizing Course-Level Summary...
-        </Typography>
-        <Typography variant="body2" sx={{ color: textSecondary, maxWidth: 440, textAlign: 'center', lineHeight: 1.5 }}>
-          Condensing lecture notes, key formulas, and thematic modules across <strong>{courseName}</strong> into a structured study guide.
-        </Typography>
+        <Box sx={{ textAlign: 'center', mb: 0.5 }}>
+          <Typography variant="h6" sx={{ fontWeight: 700, color: textPrimary, mb: 0.5 }}>
+            Synthesizing Course-Level Summary...
+          </Typography>
+          <Typography variant="body2" sx={{ color: textSecondary, maxWidth: 480, mx: 'auto', lineHeight: 1.5 }}>
+            Condensing lecture notes, key formulas, and thematic modules across <strong>{courseName}</strong>.
+          </Typography>
+        </Box>
+        {renderThinkingPanel({ live: true })}
       </Box>
     );
   }
@@ -416,6 +624,7 @@ export default function CourseSummary({
       </Box>
 
       {renderErrorAlert()}
+      {renderThinkingPanel({ live: false })}
 
       {/* 1. Executive Summary Card */}
       {executive_summary && (

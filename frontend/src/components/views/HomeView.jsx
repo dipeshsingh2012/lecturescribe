@@ -1055,6 +1055,8 @@ export default function HomeView({
           summaryData={courseSummary.summaryData}
           loading={courseSummary.loading}
           error={courseSummary.error}
+          thinkingSteps={courseSummary.thinkingSteps}
+          elapsedMs={courseSummary.elapsedMs}
           fetchSummary={courseSummary.fetchSummary}
           regenerateSummary={courseSummary.regenerateSummary}
           isTutor={isTutor}

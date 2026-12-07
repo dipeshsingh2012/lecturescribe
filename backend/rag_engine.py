@@ -3721,13 +3721,39 @@ class Llama3PineconeRAGStore:
     def generate_course_summary(
         self,
         course_name: str,
-        lectures_data: List[Dict[str, Any]]
+        lectures_data: List[Dict[str, Any]],
+        progress_callback: Optional[Any] = None
     ) -> Dict[str, Any]:
         """
         Synthesize comprehensive course-level summary across all lectures in the course
         using saved lecture summaries (token-efficient, avoiding raw cue exhaustion).
         """
+        import logging
         import requests
+
+        cs_logger = logging.getLogger("lecturescribe.course_summary")
+
+        def _emit(step_id: str, stage: str, title: str, detail: str = "", status: str = "running", duration_ms: Optional[int] = None) -> None:
+            log_msg = f"[CourseSummary] [{stage}] {title}" + (f" — {detail}" if detail else "")
+            if status in ("warn", "error"):
+                cs_logger.warning(log_msg)
+            else:
+                cs_logger.info(log_msg)
+            if callable(progress_callback):
+                try:
+                    progress_callback({
+                        "id": step_id,
+                        "stage": stage,
+                        "title": title,
+                        "detail": detail,
+                        "status": status,
+                        "duration_ms": duration_ms,
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    })
+                except Exception:
+                    pass
+
+        t_prep = time.perf_counter()
 
         clean_course = str(course_name or "").strip()
         course_slug = re.sub(r'[^a-z0-9]+', '-', clean_course.lower()).strip('-')
@@ -3764,11 +3790,16 @@ class Llama3PineconeRAGStore:
 
         # Build token-efficient summary syllabus
         syllabus_blocks = []
+        from_saved_summary = 0
+        from_cue_fallback = 0
         for l_idx, lect in enumerate(valid_lectures):
             ltitle = lect["title"]
             vid = lect["video_id"]
             lsum = lect.get("summary") or ""
-            if not lsum and lect.get("cues"):
+            if lsum:
+                from_saved_summary += 1
+            elif lect.get("cues"):
+                from_cue_fallback += 1
                 substantive = self._filter_substantive_cues(lect["cues"])
                 lsum = " ".join([c.get("text", "").strip() for c in substantive[:20]])
             if not lsum:
@@ -3780,6 +3811,16 @@ class Llama3PineconeRAGStore:
             )
 
         course_syllabus = "\n\n".join(syllabus_blocks)[:24000]
+        est_tokens = max(1, len(course_syllabus) // 4)
+        prep_ms = max(1, int(round((time.perf_counter() - t_prep) * 1000)))
+        _emit(
+            "prepare_syllabus",
+            "prepare",
+            f"Assembled syllabus across {num_lectures} lecture{'s' if num_lectures != 1 else ''}",
+            f"{from_saved_summary} saved summaries, {from_cue_fallback} cue fallbacks · {len(course_syllabus):,} chars (~{est_tokens:,} tokens)",
+            status="done",
+            duration_ms=prep_ms,
+        )
 
         system_prompt = (
             "You are a distinguished university professor and academic curriculum chair.\n"
@@ -3923,6 +3964,15 @@ class Llama3PineconeRAGStore:
         # 1. Groq
         if groq_key:
             for model_name in self.DEFAULT_GROQ_MODELS:
+                step_id = f"llm_groq_{model_name}"
+                t_model = time.perf_counter()
+                _emit(
+                    step_id,
+                    "llm",
+                    f"Synthesizing with Groq {model_name}",
+                    "Generating executive overview, thematic modules, formulas, and exam checklist...",
+                    status="running",
+                )
                 try:
                     payload = {
                         "model": model_name,
@@ -3940,19 +3990,64 @@ class Llama3PineconeRAGStore:
                         json=payload,
                         timeout=90
                     )
+                    m_ms = max(1, int(round((time.perf_counter() - t_model) * 1000)))
                     if r.status_code == 200:
                         content = r.json()["choices"][0]["message"]["content"]
                         parsed = _clean_and_parse_course_summary_json(content)
                         if parsed:
                             parsed["model"] = f"Groq {model_name}"
                             parsed["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                            _emit(
+                                step_id,
+                                "llm",
+                                f"Synthesized with Groq {model_name}",
+                                f"{len(parsed['thematic_modules'])} modules · {len(parsed['core_formulas_and_definitions'])} formulas · {len(parsed['lecture_summaries'])} lectures · {len(parsed['master_exam_checklist'])} exam items",
+                                status="done",
+                                duration_ms=m_ms,
+                            )
                             return parsed
+                        _emit(
+                            step_id,
+                            "llm",
+                            f"Groq {model_name} returned invalid JSON",
+                            "Trying next fallback model...",
+                            status="warn",
+                            duration_ms=m_ms,
+                        )
+                    else:
+                        err_snippet = (r.text or "")[:140].replace("\n", " ")
+                        _emit(
+                            step_id,
+                            "llm",
+                            f"Groq {model_name} failed (HTTP {r.status_code})",
+                            err_snippet or "Falling back to next model...",
+                            status="warn",
+                            duration_ms=m_ms,
+                        )
                 except Exception as e:
+                    m_ms = max(1, int(round((time.perf_counter() - t_model) * 1000)))
+                    _emit(
+                        step_id,
+                        "llm",
+                        f"Groq {model_name} error",
+                        str(e)[:160],
+                        status="warn",
+                        duration_ms=m_ms,
+                    )
                     print(f"⚠️ [Groq Course Summary Warning] {e}")
 
         # 2. Gemini
         if gemini_key:
             for model_name in self.DEFAULT_GEMINI_MODELS:
+                step_id = f"llm_gemini_{model_name}"
+                t_model = time.perf_counter()
+                _emit(
+                    step_id,
+                    "llm",
+                    f"Synthesizing with Gemini {model_name}",
+                    "Generating executive overview, thematic modules, formulas, and exam checklist...",
+                    status="running",
+                )
                 try:
                     payload = {
                         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -3961,16 +4056,59 @@ class Llama3PineconeRAGStore:
                     }
                     api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
                     resp = requests.post(api_url, headers={"Content-Type": "application/json"}, json=payload, timeout=90)
+                    m_ms = max(1, int(round((time.perf_counter() - t_model) * 1000)))
                     if resp.status_code == 200:
                         content = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
                         parsed = _clean_and_parse_course_summary_json(content)
                         if parsed:
                             parsed["model"] = f"Gemini {model_name}"
                             parsed["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                            _emit(
+                                step_id,
+                                "llm",
+                                f"Synthesized with Gemini {model_name}",
+                                f"{len(parsed['thematic_modules'])} modules · {len(parsed['core_formulas_and_definitions'])} formulas · {len(parsed['lecture_summaries'])} lectures · {len(parsed['master_exam_checklist'])} exam items",
+                                status="done",
+                                duration_ms=m_ms,
+                            )
                             return parsed
+                        _emit(
+                            step_id,
+                            "llm",
+                            f"Gemini {model_name} returned invalid JSON",
+                            "Trying next fallback model...",
+                            status="warn",
+                            duration_ms=m_ms,
+                        )
+                    else:
+                        err_snippet = (resp.text or "")[:140].replace("\n", " ")
+                        _emit(
+                            step_id,
+                            "llm",
+                            f"Gemini {model_name} failed (HTTP {resp.status_code})",
+                            err_snippet or "Falling back to next model...",
+                            status="warn",
+                            duration_ms=m_ms,
+                        )
                 except Exception as e:
+                    m_ms = max(1, int(round((time.perf_counter() - t_model) * 1000)))
+                    _emit(
+                        step_id,
+                        "llm",
+                        f"Gemini {model_name} error",
+                        str(e)[:160],
+                        status="warn",
+                        duration_ms=m_ms,
+                    )
                     print(f"⚠️ [Gemini Course Summary Warning] {e}")
 
+        _emit(
+            "llm_exhausted",
+            "error",
+            "All AI models failed to generate course summary",
+            f"Tried Groq ({len(self.DEFAULT_GROQ_MODELS) if groq_key else 0}) and Gemini ({len(self.DEFAULT_GEMINI_MODELS) if gemini_key else 0}) models",
+            status="error",
+        )
         raise RuntimeError(
             f"Unable to generate course summary for '{clean_course}'. All configured AI models failed or returned invalid responses."
         )

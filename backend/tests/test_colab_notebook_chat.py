@@ -174,3 +174,73 @@ def test_colab_notebook_chat_caches_course_context_across_turns(monkeypatch):
     # gather_course_knowledge should be called only ONCE and served from cache on subsequent turns
     assert len(calls) == 1
 
+
+def test_colab_notebook_chat_preserves_all_actions_for_multi_task_solutions(monkeypatch):
+    # 7 tasks x 2 actions (markdown + code) + 2 extra = 16 actions (previously truncated at 12)
+    many_actions = []
+    for t in range(1, 9):
+        many_actions.append({"type": "insert_markdown", "title": f"Task {t}", "content": f"### Task {t}"})
+        many_actions.append({"type": "insert_code", "title": f"Task {t} Code", "content": f"print('Task {t}')"})
+
+    monkeypatch.setattr(
+        studio_svc,
+        "_call_studio_llm",
+        lambda *a, **kw: json.dumps({"reply": "All tasks ready.", "actions": many_actions}),
+    )
+    monkeypatch.setattr(studio_svc, "gather_course_knowledge", lambda c, q: {})
+    import backend.colab_kernel_service as kernel_svc
+    monkeypatch.setattr(kernel_svc, "get_dataset_schema_context", lambda sid: "No datasets.")
+
+    res = studio_svc.colab_notebook_chat(
+        session_id="s_multi_task",
+        course_name="ML",
+        message="Solve all 7 tasks",
+        chat_history=[],
+        cells=[],
+    )
+    assert res["status"] == "success"
+    assert len(res["actions"]) == 16
+    assert res["actions"][-1]["content"] == "print('Task 8')"
+
+
+def test_colab_notebook_chat_marks_active_cell_and_preserves_insert_after(monkeypatch):
+    seen_prompt = {}
+
+    def fake_llm(system_prompt, user_prompt, **kwargs):
+        seen_prompt["user"] = user_prompt
+        return json.dumps({
+            "reply": "Inserted imports at top, plot after cell 0, and clamped out-of-range anchor.",
+            "actions": [
+                {"type": "insert_code", "insert_after": -1, "title": "Top imports", "content": "import numpy as np"},
+                {"type": "insert_markdown", "insert_after": 0, "title": "Plot heading", "content": "### Plot"},
+                {"type": "insert_code", "insert_after": 99, "title": "Append fallback", "content": "print('end')"},
+            ],
+        })
+
+    monkeypatch.setattr(studio_svc, "_call_studio_llm", fake_llm)
+    monkeypatch.setattr(studio_svc, "gather_course_knowledge", lambda c, q: {})
+    import backend.colab_kernel_service as kernel_svc
+    monkeypatch.setattr(kernel_svc, "get_dataset_schema_context", lambda sid: "No datasets.")
+
+    cells = [
+        {"cell_type": "code", "source": "x = 1"},
+        {"cell_type": "code", "source": "y = 2"},
+    ]
+    res = main_mod.colab_notebook_chat_endpoint(
+        course_name="1-2-ml",
+        session_id="s_cell_aware",
+        payload=main_mod.ColabNotebookChatRequest(
+            message="Add imports at top and a plot after cell 0",
+            chat_history=[],
+            cells=cells,
+            active_cell_index=1,
+        ),
+    )
+
+    assert "--- Cell 1 (code) (CURRENTLY SELECTED) ---" in seen_prompt["user"]
+    assert res["actions"][0]["insert_after"] == -1
+    assert res["actions"][1]["insert_after"] == 0
+    assert res["actions"][2]["insert_after"] is None
+
+
+

@@ -8,7 +8,12 @@ import {
   Chip,
   Tooltip,
   CircularProgress,
-  Alert
+  Alert,
+  Dialog,
+  DialogTitle,
+  DialogContent,
+  DialogContentText,
+  DialogActions
 } from '@mui/material';
 import {
   Play,
@@ -123,6 +128,8 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   onSubmittedToLms
 }, ref) {
   const [cells, setCells] = useState(() => normalizeCells(notebookJson, draftMarkdown));
+  const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
+  const [activeCellIdx, setActiveCellIdx] = useState(null);
   const [runningCellIdx, setRunningCellIdx] = useState(null);
   const [runningAll, setRunningAll] = useState(false);
   const [kernelState, setKernelState] = useState('idle');
@@ -288,6 +295,18 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
       c.cell_type === 'code' ? { ...c, execution_count: null, outputs: [] } : c
     );
     commitCells(next, true);
+  };
+
+  const handleRequestClearAllCells = () => {
+    if (cells.length === 0) return;
+    setConfirmClearAllOpen(true);
+  };
+
+  const handleConfirmClearAllCells = () => {
+    setConfirmClearAllOpen(false);
+    setEditingMdIdx(null);
+    setColabError(null);
+    commitCells([], true);
   };
 
   const handleRunCell = async (idx, overrideCells = null) => {
@@ -497,17 +516,35 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     }
   };
 
-  const handleApplySuggestion = (idx) => {
+  const clearCellErrorOutputs = (cell) => {
+    const existing = Array.isArray(cell?.outputs) ? cell.outputs : [];
+    const remaining = existing.filter((o) => o?.output_type !== 'error');
+    const hadError = remaining.length !== existing.length;
+    if (!hadError) return cell;
+    return {
+      ...cell,
+      outputs: remaining,
+      execution_count: remaining.length === 0 ? null : cell.execution_count
+    };
+  };
+
+  const handleApplySuggestion = (idx, runAfter = false) => {
     const sug = cellSuggestions[idx];
     if (!sug) return;
     setUndoHistory((prev) => ({ ...prev, [idx]: cells[idx]?.source || '' }));
-    const next = cells.map((c, i) => (i === idx ? { ...c, source: sug.updated_source } : c));
+    const next = cells.map((c, i) => (
+      i === idx ? clearCellErrorOutputs({ ...c, source: sug.updated_source }) : c
+    ));
+    setColabError(null);
     commitCells(next, true);
     setCellSuggestions((prev) => {
       const copy = { ...prev };
       delete copy[idx];
       return copy;
     });
+    if (runAfter && next[idx]?.cell_type === 'code') {
+      void handleRunCell(idx, next);
+    }
   };
 
   const handleUndoCell = (idx) => {
@@ -555,31 +592,67 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     }
   };
 
+  const resolveInsertAfterIndex = (listLen, insertAfterIdx) => {
+    if (insertAfterIdx === -1) return -1;
+    if (typeof insertAfterIdx === 'number' && insertAfterIdx >= 0 && insertAfterIdx < listLen) {
+      return insertAfterIdx;
+    }
+    return listLen - 1;
+  };
+
   useImperativeHandle(ref, () => ({
     runAll: () => handleRunAll(),
-    addCell: (type, initialSource = null) => handleAddCell(type, cells.length - 1, initialSource),
-    addAndRunCell: (type, initialSource = '') => {
+    addCell: (type, initialSource = null, insertAfterIdx = undefined) => {
+      const afterIdx = resolveInsertAfterIndex(cells.length, insertAfterIdx);
+      handleAddCell(type, afterIdx, initialSource);
+    },
+    addAndRunCell: (type, initialSource = '', insertAfterIdx = undefined) => {
+      const cType = type || 'code';
       const newCell = {
-        cell_type: type || 'code',
+        cell_type: cType,
         source: initialSource ?? '',
         execution_count: null,
         outputs: [],
         metadata: {}
       };
-      const next = [...cells, newCell];
+      const isSingleEmptyCodeCell =
+        cells.length === 1 &&
+        cells[0]?.cell_type === 'code' &&
+        !(cells[0]?.source || '').trim() &&
+        (insertAfterIdx === null || insertAfterIdx === undefined) &&
+        cType === 'code';
+
+      let next;
+      let targetIdx;
+      if (isSingleEmptyCodeCell) {
+        next = [newCell];
+        targetIdx = 0;
+      } else {
+        const afterIdx = resolveInsertAfterIndex(cells.length, insertAfterIdx);
+        targetIdx = afterIdx + 1;
+        next = [...cells];
+        next.splice(targetIdx, 0, newCell);
+      }
+      setActiveCellIdx(targetIdx);
       commitCells(next, true);
-      if ((type || 'code') === 'code') {
-        void handleRunCell(next.length - 1, next);
+      if (cType === 'code') {
+        void handleRunCell(targetIdx, next);
       }
     },
     replaceCell: (idx, newSource) => {
       if (idx < 0 || idx >= cells.length) return;
-      const next = cells.map((c, i) => (i === idx ? { ...c, source: newSource } : c));
+      const next = cells.map((c, i) => (
+        i === idx ? clearCellErrorOutputs({ ...c, source: newSource }) : c
+      ));
+      setColabError(null);
       commitCells(next, true);
     },
     replaceAndRunCell: (idx, newSource) => {
       if (idx < 0 || idx >= cells.length) return;
-      const next = cells.map((c, i) => (i === idx ? { ...c, source: newSource } : c));
+      const next = cells.map((c, i) => (
+        i === idx ? clearCellErrorOutputs({ ...c, source: newSource }) : c
+      ));
+      setColabError(null);
       commitCells(next, true);
       if (next[idx]?.cell_type === 'code') {
         void handleRunCell(idx, next);
@@ -587,44 +660,91 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     },
     applyActionsBatch: async (actionsList = [], runCodeCells = false) => {
       if (!Array.isArray(actionsList) || actionsList.length === 0) return;
-      let next = [...cells];
-      const codeIndicesToRun = [];
+      const working = cells.map((c, i) => ({ origIdx: i, cell: c }));
+      const insertedAfterCount = new Map();
+      const codeCellsToRun = [];
+
       for (const act of actionsList) {
         if (!act || !act.content) continue;
-        if (act.type === 'replace_cell' && typeof act.cell_index === 'number' && act.cell_index >= 0 && act.cell_index < next.length) {
-          next = next.map((c, i) => (i === act.cell_index ? { ...c, source: act.content } : c));
-          if (next[act.cell_index]?.cell_type === 'code') {
-            codeIndicesToRun.push(act.cell_index);
-          }
-        } else {
-          const cType = act.type === 'insert_markdown' ? 'markdown' : 'code';
-          next.push({
-            cell_type: cType,
-            source: act.content,
-            execution_count: null,
-            outputs: [],
-            metadata: {}
-          });
-          if (cType === 'code') {
-            codeIndicesToRun.push(next.length - 1);
+        if (act.type === 'replace_cell' && typeof act.cell_index === 'number') {
+          const targetPos = working.findIndex((entry) => entry.origIdx === act.cell_index);
+          if (targetPos !== -1) {
+            const updatedCell = clearCellErrorOutputs({ ...working[targetPos].cell, source: act.content });
+            working[targetPos] = { ...working[targetPos], cell: updatedCell };
+            if (updatedCell.cell_type === 'code') {
+              codeCellsToRun.push(updatedCell);
+            }
+            continue;
           }
         }
+
+        const cType = act.type === 'insert_markdown' ? 'markdown' : 'code';
+        const newCell = {
+          cell_type: cType,
+          source: act.content,
+          execution_count: null,
+          outputs: [],
+          metadata: {}
+        };
+        const anchor = typeof act.insert_after === 'number' ? act.insert_after : null;
+
+        // Smart blank-cell replacement when notebook only has one empty starter code cell
+        const isSingleEmptyStarter =
+          working.length === 1 &&
+          working[0].origIdx === 0 &&
+          working[0].cell?.cell_type === 'code' &&
+          !(working[0].cell?.source || '').trim() &&
+          anchor === null &&
+          cType === 'code';
+
+        if (isSingleEmptyStarter) {
+          working[0] = { origIdx: 0, cell: newCell };
+        } else if (anchor === -1) {
+          const offset = insertedAfterCount.get(-1) || 0;
+          working.splice(offset, 0, { origIdx: null, cell: newCell });
+          insertedAfterCount.set(-1, offset + 1);
+        } else if (anchor !== null && anchor >= 0) {
+          const anchorPos = working.findIndex((entry) => entry.origIdx === anchor);
+          if (anchorPos !== -1) {
+            const offset = insertedAfterCount.get(anchor) || 0;
+            working.splice(anchorPos + 1 + offset, 0, { origIdx: null, cell: newCell });
+            insertedAfterCount.set(anchor, offset + 1);
+          } else {
+            working.push({ origIdx: null, cell: newCell });
+          }
+        } else {
+          working.push({ origIdx: null, cell: newCell });
+        }
+
+        if (cType === 'code') {
+          codeCellsToRun.push(newCell);
+        }
       }
+
+      const next = working.map((entry) => entry.cell);
+      setColabError(null);
       commitCells(next, true);
-      if (runCodeCells && codeIndicesToRun.length > 0) {
-        for (const cIdx of codeIndicesToRun) {
-          await handleRunCell(cIdx, next);
+      if (runCodeCells && codeCellsToRun.length > 0) {
+        const seen = new Set();
+        for (const targetCell of codeCellsToRun) {
+          const finalIdx = next.indexOf(targetCell);
+          if (finalIdx !== -1 && !seen.has(finalIdx)) {
+            seen.add(finalIdx);
+            await handleRunCell(finalIdx, next);
+          }
         }
       }
     },
     clearOutputs: () => handleClearOutputs(),
+    clearAllCells: () => handleRequestClearAllCells(),
     restartKernel: () => handleRestartKernel(),
     interruptKernel: () => handleInterruptKernel(),
     toggleFiles: () => setFilesOpen((v) => !v),
     flushSave: () => flushPendingSave(false),
     getNotebookJson: () => buildNbPayload(cells),
     getMarkdown: () => notebookCellsToMarkdown(cells),
-    getCells: () => cells
+    getCells: () => cells,
+    getActiveCellIndex: () => activeCellIdx
   }));
 
   const renderCellOutputs = (cell, idx) => {
@@ -856,6 +976,19 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
               <Eraser size={14} />
             </IconButton>
           </Tooltip>
+          <Tooltip title="Clear All Cells">
+            <span>
+              <IconButton
+                size="small"
+                disabled={cells.length === 0 || runningAll || runningCellIdx !== null}
+                onClick={handleRequestClearAllCells}
+                aria-label="Clear All Cells"
+                sx={{ color: palette.textSecondary, '&:hover': { color: '#ef4444' } }}
+              >
+                <Trash2 size={14} />
+              </IconButton>
+            </span>
+          </Tooltip>
         </Box>
 
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
@@ -995,6 +1128,8 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
             <Box
               key={`code-${idx}`}
               data-testid="notebook-code-cell"
+              onClick={() => setActiveCellIdx(idx)}
+              onFocus={() => setActiveCellIdx(idx)}
               sx={{
                 position: 'relative',
                 display: 'flex',
@@ -1272,14 +1407,26 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                       </Box>
                       <Box sx={{ display: 'flex', gap: 0.75 }}>
                         {suggestion.action !== 'explain' && (
-                          <Button
-                            size="small"
-                            variant="contained"
-                            onClick={() => handleApplySuggestion(idx)}
-                            sx={{ textTransform: 'none', fontSize: '0.7rem', py: 0.2, bgcolor: '#4f46e5' }}
-                          >
-                            Apply Code
-                          </Button>
+                          <>
+                            <Button
+                              size="small"
+                              variant="contained"
+                              disabled={runningAll || runningCellIdx !== null || !baseStudioUrl}
+                              startIcon={<Play size={11} />}
+                              onClick={() => handleApplySuggestion(idx, true)}
+                              sx={{ textTransform: 'none', fontSize: '0.7rem', py: 0.2, bgcolor: '#059669', '&:hover': { bgcolor: '#047857' } }}
+                            >
+                              Apply &amp; Run
+                            </Button>
+                            <Button
+                              size="small"
+                              variant="contained"
+                              onClick={() => handleApplySuggestion(idx, false)}
+                              sx={{ textTransform: 'none', fontSize: '0.7rem', py: 0.2, bgcolor: '#4f46e5' }}
+                            >
+                              Apply Code
+                            </Button>
+                          </>
                         )}
                         <Button
                           size="small"
@@ -1465,6 +1612,48 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
           + Text
         </Button>
       </Box>
+
+      {/* Clear All Cells Confirmation Dialog */}
+      <Dialog
+        open={confirmClearAllOpen}
+        onClose={() => setConfirmClearAllOpen(false)}
+        aria-labelledby="clear-all-cells-dialog-title"
+        PaperProps={{
+          sx: {
+            bgcolor: colabDark ? '#202124' : '#ffffff',
+            color: colabDark ? '#e8eaed' : '#0f172a',
+            border: colabDark ? '1px solid #3c4043' : '1px solid #e2e8f0',
+            borderRadius: '12px'
+          }
+        }}
+      >
+        <DialogTitle id="clear-all-cells-dialog-title" sx={{ fontWeight: 700, fontSize: '1rem' }}>
+          Clear all cells?
+        </DialogTitle>
+        <DialogContent>
+          <DialogContentText sx={{ color: colabDark ? '#9aa0a6' : '#475569', fontSize: '0.88rem' }}>
+            This will remove all {cells.length} {cells.length === 1 ? 'cell' : 'cells'} and their outputs from this notebook. You can add new Code or Text cells afterward.
+          </DialogContentText>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button
+            size="small"
+            onClick={() => setConfirmClearAllOpen(false)}
+            sx={{ textTransform: 'none', color: colabDark ? '#e8eaed' : '#475569' }}
+          >
+            Cancel
+          </Button>
+          <Button
+            size="small"
+            variant="contained"
+            color="error"
+            onClick={handleConfirmClearAllCells}
+            sx={{ textTransform: 'none', fontWeight: 700 }}
+          >
+            Clear All Cells
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 });

@@ -7807,6 +7807,7 @@ class ColabNotebookChatRequest(BaseModel):
     chat_history: Optional[List[Dict[str, Any]]] = None
     cells: Optional[List[Dict[str, Any]]] = None
     model_name: Optional[str] = None
+    active_cell_index: Optional[int] = None
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/chat")
@@ -7821,6 +7822,7 @@ def colab_notebook_chat_endpoint(course_name: str, session_id: str, payload: Col
             chat_history=payload.chat_history,
             cells=payload.cells,
             model_name=payload.model_name,
+            active_cell_index=payload.active_cell_index,
         )
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))

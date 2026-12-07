@@ -23,6 +23,7 @@ import {
   RotateCcw,
   Square,
   Eraser,
+  Trash2,
   CheckCircle2,
   Code2,
   FilePlus2,
@@ -424,7 +425,8 @@ export default function LectureScribeNotebook({
             message: promptText,
             chat_history: priorHistory.slice(-12),
             cells: allCells,
-            model_name: selectedModel || undefined
+            model_name: selectedModel || undefined,
+            active_cell_index: editorRef.current?.getActiveCellIndex?.() ?? null
           })
         }
       );
@@ -475,12 +477,12 @@ export default function LectureScribeNotebook({
         editorRef.current.addCell('code', action.content);
       }
     } else if (action.type === 'insert_markdown') {
-      editorRef.current.addCell('markdown', action.content);
+      editorRef.current.addCell('markdown', action.content, action.insert_after);
     } else {
       if (runAfter && typeof editorRef.current.addAndRunCell === 'function') {
-        editorRef.current.addAndRunCell('code', action.content);
+        editorRef.current.addAndRunCell('code', action.content, action.insert_after);
       } else {
-        editorRef.current.addCell('code', action.content);
+        editorRef.current.addCell('code', action.content, action.insert_after);
       }
     }
     setAppliedActions((prev) => ({ ...prev, [actionKey]: true }));
@@ -730,6 +732,12 @@ export default function LectureScribeNotebook({
                 <MenuItem onClick={() => { setEditMenuAnchor(null); editorRef.current?.clearOutputs(); }}>
                   <Eraser size={14} style={{ marginRight: 8 }} /> Clear all outputs
                 </MenuItem>
+                <MenuItem
+                  onClick={() => { setEditMenuAnchor(null); editorRef.current?.clearAllCells(); }}
+                  sx={{ color: '#ef4444' }}
+                >
+                  <Trash2 size={14} style={{ marginRight: 8 }} /> Clear all cells
+                </MenuItem>
               </Menu>
 
               <Button size="small" onClick={(e) => setInsertMenuAnchor(e.currentTarget)} sx={{ minWidth: 0, px: 0.9, py: 0.1, textTransform: 'none', fontSize: '0.76rem', color: '#e8eaed', '&:hover': { bgcolor: '#2d2f31' } }}>
@@ -880,6 +888,15 @@ export default function LectureScribeNotebook({
             sx={{ textTransform: 'none', fontSize: '0.78rem', fontWeight: 600, color: '#e8eaed', px: 1.2, '&:hover': { bgcolor: '#2d2f31' } }}
           >
             Run all
+          </Button>
+          <Button
+            size="small"
+            startIcon={<Trash2 size={13} />}
+            onClick={() => editorRef.current?.clearAllCells()}
+            aria-label="Clear All Cells"
+            sx={{ textTransform: 'none', fontSize: '0.78rem', fontWeight: 600, color: '#e8eaed', px: 1.2, '&:hover': { bgcolor: '#2d2f31', color: '#f87171' } }}
+          >
+            Clear cells
           </Button>
         </Box>
 
@@ -1266,6 +1283,14 @@ export default function LectureScribeNotebook({
                       const isApplied = !!appliedActions[actionKey];
                       const isReplace = act.type === 'replace_cell' && typeof act.cell_index === 'number';
                       const isMd = act.type === 'insert_markdown';
+                      const insertAfter = typeof act.insert_after === 'number' ? act.insert_after : null;
+                      const placementBadge = isReplace
+                        ? `Replace Cell #${act.cell_index + 1}`
+                        : insertAfter === -1
+                          ? 'Insert at Top'
+                          : insertAfter !== null && insertAfter >= 0
+                            ? `After Cell #${insertAfter + 1}`
+                            : 'Append at End';
                       const primaryLabel = isApplied
                         ? 'Applied'
                         : isReplace
@@ -1275,11 +1300,25 @@ export default function LectureScribeNotebook({
                             : 'Insert into Notebook';
                       return (
                         <Box key={aIdx} sx={{ mt: 1 }}>
-                          {act.title && (
-                            <Typography variant="caption" sx={{ display: 'block', color: '#9aa0a6', fontWeight: 700, mb: 0.4, fontSize: '0.72rem' }}>
-                              {act.title}
-                            </Typography>
-                          )}
+                          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 0.4 }}>
+                            {act.title ? (
+                              <Typography variant="caption" sx={{ color: '#9aa0a6', fontWeight: 700, fontSize: '0.72rem' }}>
+                                {act.title}
+                              </Typography>
+                            ) : <span />}
+                            <Chip
+                              size="small"
+                              label={placementBadge}
+                              sx={{
+                                height: 18,
+                                fontSize: '0.65rem',
+                                fontWeight: 700,
+                                bgcolor: isReplace ? 'rgba(245, 158, 11, 0.14)' : 'rgba(138, 180, 248, 0.14)',
+                                color: isReplace ? '#fbbf24' : '#8ab4f8',
+                                '& .MuiChip-label': { px: 0.75 }
+                              }}
+                            />
+                          </Box>
                           <Box
                             component="pre"
                             sx={{

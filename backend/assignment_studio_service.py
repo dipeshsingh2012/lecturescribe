@@ -2397,6 +2397,7 @@ def colab_notebook_chat(
     chat_history: Optional[List[Dict[str, Any]]] = None,
     cells: Optional[List[Dict[str, Any]]] = None,
     model_name: Optional[str] = None,
+    active_cell_index: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Google Colab-style multi-turn Notebook AI Co-Pilot.
@@ -2419,13 +2420,23 @@ def colab_notebook_chat(
     # Full notebook cells with 0-based index, source, and execution outputs/errors
     cell_blocks: List[str] = []
     safe_cells = cells if isinstance(cells, list) else []
+    valid_active_idx: Optional[int] = None
+    if active_cell_index is not None:
+        try:
+            parsed_active = int(active_cell_index)
+            if 0 <= parsed_active < len(safe_cells):
+                valid_active_idx = parsed_active
+        except (TypeError, ValueError):
+            valid_active_idx = None
+
     for idx, c in enumerate(safe_cells[:40]):
         if not isinstance(c, dict):
             continue
         ctype = (c.get("cell_type") or "code").lower()
         src = _source_to_str(c.get("source"))[:900]
         out_summary = _summarize_cell_outputs(c.get("outputs")) if ctype == "code" else ""
-        block = f"--- Cell {idx} ({ctype}) ---\n{src}"
+        active_marker = " (CURRENTLY SELECTED)" if valid_active_idx == idx else ""
+        block = f"--- Cell {idx} ({ctype}){active_marker} ---\n{src}"
         if out_summary:
             block += f"\n[Execution Output]\n{out_summary}"
         cell_blocks.append(block)
@@ -2458,9 +2469,10 @@ def colab_notebook_chat(
         "1. Answer conceptual questions, explain existing cells/outputs/errors, and debug tracebacks conversationally using the full notebook context and conversation history.\n"
         "2. When the user ONLY asks a question or explanation, return an empty 'actions' list and give a clear Markdown answer in 'reply'.\n"
         "3. When the user asks to write code, add analysis/plots, add notes, or fix/modify an existing cell, include one or more structured items in 'actions':\n"
-        "   - type='insert_code': append a new runnable Python code cell (plain Python, no ``` fences).\n"
-        "   - type='insert_markdown': append a new Markdown explanation/heading cell.\n"
+        "   - type='insert_code': insert a new runnable Python code cell (plain Python, no ``` fences). Set 'insert_after' to place it logically: -1 for top of notebook (before Cell 0, e.g. imports), integer k (0-based) to insert immediately after original Cell k (e.g. after the cell that defines the DataFrame or after the CURRENTLY SELECTED cell), or null to append at the end.\n"
+        "   - type='insert_markdown': insert a new Markdown explanation/heading cell. Supports the same 'insert_after' (-1, 0-based cell index k, or null).\n"
         "   - type='replace_cell': replace the source of an existing cell; MUST include integer 'cell_index' (0-based, matching 'Cell N' above).\n"
+        "   - For consecutive inserts targeting the same anchor (e.g. a Markdown heading followed by its Code cell after Cell 4), use the same 'insert_after': 4 on both in order.\n"
         "4. Multi-step lab & ML presentation standards:\n"
         "   - For multi-step assignments, alternate clean `insert_markdown` section headers with `insert_code` cells (one logical step per pair).\n"
         "   - Plot generated/loaded data early (Step 1/2) and use `display(pd.DataFrame(...))` for clean model comparison tables alongside labeled Matplotlib charts.\n"
@@ -2469,7 +2481,7 @@ def colab_notebook_chat(
         "Respond strictly as valid JSON with keys:\n"
         '- "reply": Markdown string explaining your answer or the proposed cell changes.\n'
         '- "actions": array of objects (empty [] if no cell edits are needed), each with keys:\n'
-        '    {"type": "insert_code" | "insert_markdown" | "replace_cell", "cell_index": int or null, "title": "short action label", "content": "cell source"}'
+        '    {"type": "insert_code" | "insert_markdown" | "replace_cell", "cell_index": int or null, "insert_after": int or null, "title": "short action label", "content": "cell source"}'
     )
 
     user_prompt = (
@@ -2495,8 +2507,8 @@ def colab_notebook_chat(
         max_tokens=16384,
         preferred_model=pinned_model,
         model_out=used_models,
-        timeout=25,
-        groq_timeout=20,
+        timeout=60,
+        groq_timeout=45,
         request_id=req_id,
         course_name=course_name,
     )
@@ -2534,7 +2546,13 @@ def colab_notebook_chat(
         reply = str(parsed.get("reply") or parsed.get("explanation") or "").strip()
         raw_actions = parsed.get("actions")
         if isinstance(raw_actions, list):
-            for act in raw_actions[:12]:
+            max_actions = 40
+            if len(raw_actions) > max_actions:
+                logger.warning(
+                    f"[Notebook Chat] Truncating actions from {len(raw_actions)} to {max_actions} "
+                    f"for session={session_id} req_id={req_id}"
+                )
+            for act in raw_actions[:max_actions]:
                 if not isinstance(act, dict):
                     continue
                 atype = str(act.get("type") or "").strip().lower()
@@ -2547,6 +2565,7 @@ def colab_notebook_chat(
                 if not content:
                     continue
                 c_idx = act.get("cell_index")
+                insert_after: Optional[int] = None
                 if atype == "replace_cell":
                     try:
                         c_idx = int(c_idx)
@@ -2558,10 +2577,21 @@ def colab_notebook_chat(
                             atype = "insert_code"
                             c_idx = None
                 else:
+                    raw_anchor = act.get("insert_after")
+                    if raw_anchor is None and c_idx is not None:
+                        raw_anchor = c_idx
                     c_idx = None
+                    if raw_anchor is not None:
+                        try:
+                            parsed_anchor = int(raw_anchor)
+                            if parsed_anchor == -1 or (0 <= parsed_anchor < len(safe_cells)):
+                                insert_after = parsed_anchor
+                        except (TypeError, ValueError):
+                            insert_after = None
                 actions.append({
                     "type": atype,
                     "cell_index": c_idx,
+                    "insert_after": insert_after,
                     "title": str(act.get("title") or (
                         f"Replace Cell #{c_idx + 1}" if atype == "replace_cell" and c_idx is not None
                         else ("Add Markdown Cell" if atype == "insert_markdown" else "Insert Python Cell")

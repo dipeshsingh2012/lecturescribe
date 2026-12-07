@@ -127,6 +127,7 @@ describe('ColabNotebookEditor Component', () => {
     await waitFor(() => {
       const textarea = screen.getByDisplayValue(/undefined_var = 42/i);
       expect(textarea).toBeInTheDocument();
+      expect(screen.queryByTestId('notebook-cell-outputs')).not.toBeInTheDocument();
     });
   });
 
@@ -844,5 +845,134 @@ describe('ColabNotebookEditor Component', () => {
     textarea.selectionEnd = 15;
     fireEvent.keyDown(textarea, { key: '/', code: 'Slash', ctrlKey: true });
     expect(multiCode).toBe('x = 1\ny = 2\nz = 3');
+  });
+
+  it('supports Clear All Cells with confirmation dialog (cancel preserves, confirm removes all)', async () => {
+    const onNotebookChange = vi.fn();
+    global.fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ status: 'success' }) });
+
+    render(
+      <ColabNotebookEditor
+        courseSlug="data-science-lab"
+        sessionId="sess_clear_all"
+        draftMarkdown={'# Intro\n\n```python\nx = 1\n```'}
+        onNotebookChange={onNotebookChange}
+      />
+    );
+
+    expect(screen.getAllByTestId('notebook-code-cell')).toHaveLength(1);
+    expect(screen.getAllByTestId('notebook-markdown-cell')).toHaveLength(1);
+
+    // Open confirmation dialog and cancel
+    fireEvent.click(screen.getByRole('button', { name: /Clear All Cells/i }));
+    expect(screen.getByText(/Clear all cells\?/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }));
+    expect(screen.getAllByTestId('notebook-code-cell')).toHaveLength(1);
+
+    // Re-open and confirm
+    fireEvent.click(screen.getByRole('button', { name: /Clear All Cells/i }));
+    const confirmButtons = screen.getAllByRole('button', { name: /Clear All Cells/i });
+    fireEvent.click(confirmButtons[confirmButtons.length - 1]);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('notebook-code-cell')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('notebook-markdown-cell')).not.toBeInTheDocument();
+    });
+    expect(onNotebookChange).toHaveBeenCalledWith(
+      expect.objectContaining({ cells: [] }),
+      ''
+    );
+  });
+
+  it('applies cell-aware batch inserts without index drift and runs Apply & Run on Co-Pilot fix', async () => {
+    const executedCodes = [];
+    global.fetch = vi.fn().mockImplementation(async (url, opts) => {
+      if (url.includes('/notebook/cell-assist')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'success',
+            action: 'fix',
+            explanation: 'Fixed typo in variable name.',
+            updated_source: 'fixed_var = 99\nprint(fixed_var)',
+            model: 'gemini-3.8-flash'
+          })
+        };
+      }
+      if (url.includes('/notebook/execute-cell')) {
+        const body = JSON.parse(opts.body);
+        executedCodes.push(body.code);
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'ok',
+            execution_count: executedCodes.length,
+            outputs: [{ output_type: 'stream', name: 'stdout', text: '99\n' }],
+            kernel: { state: 'idle' }
+          })
+        };
+      }
+      return { ok: true, json: async () => ({ status: 'success' }) };
+    });
+
+    const editorRef = React.createRef();
+    const initialNb = {
+      nbformat: 4,
+      nbformat_minor: 5,
+      metadata: {},
+      cells: [
+        { cell_type: 'code', execution_count: null, source: ['a = 1'], outputs: [] },
+        {
+          cell_type: 'code',
+          execution_count: 1,
+          source: ['print(broken_var)'],
+          outputs: [{ output_type: 'error', ename: 'NameError', evalue: 'broken_var', traceback: ['NameError: broken_var'] }]
+        }
+      ]
+    };
+
+    render(
+      <ColabNotebookEditor
+        ref={editorRef}
+        courseSlug="data-science-lab"
+        sessionId="sess_cell_aware"
+        notebookJson={initialNb}
+        draftMarkdown={'```python\na = 1\n```\n```python\nprint(broken_var)\n```'}
+      />
+    );
+
+    // 1. Test Apply & Run on Cell 1 Co-Pilot fix
+    fireEvent.click(screen.getByRole('button', { name: /Fix with Co-Pilot/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Apply & Run/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Apply & Run/i }));
+
+    await waitFor(() => {
+      expect(executedCodes).toContain('fixed_var = 99\nprint(fixed_var)');
+      expect(screen.queryByText(/NameError: broken_var/i)).not.toBeInTheDocument();
+    });
+
+    // 2. Test cell-aware batch: insert at top (-1), two consecutive inserts after Cell 0, and replace original Cell 1
+    await editorRef.current.applyActionsBatch(
+      [
+        { type: 'insert_code', insert_after: -1, content: 'import numpy as np' },
+        { type: 'insert_markdown', insert_after: 0, content: '### Mid Note' },
+        { type: 'insert_code', insert_after: 0, content: 'b = a + 1' },
+        { type: 'replace_cell', cell_index: 1, content: 'print("replaced original cell 1")' }
+      ],
+      false
+    );
+
+    await waitFor(() => {
+      const finalSources = editorRef.current.getCells().map((c) => c.source);
+      expect(finalSources).toEqual([
+        'import numpy as np',
+        'a = 1',
+        '### Mid Note',
+        'b = a + 1',
+        'print("replaced original cell 1")'
+      ]);
+    });
   });
 });

@@ -684,6 +684,8 @@ class QuizGenerateRequest(BaseModel):
     timed: Optional[bool] = True
     time_limit_minutes: Optional[int] = None
     generate: bool = True
+    generation_mode: Optional[str] = "ai_curated"
+    reference_quiz_id: Optional[str] = None
 
 
 class CourseSummaryRequest(BaseModel):
@@ -3790,6 +3792,8 @@ def get_or_generate_course_quiz(
     time_limit_minutes: Optional[int] = Query(None, description="Time limit in minutes"),
     email: Optional[str] = Query(None, description="Signed-in user email"),
     generate: bool = Query(True, description="Whether to generate new quiz if not found in cache/DB"),
+    generation_mode: Optional[str] = Query(None, description="Generation path: ai_curated | lms_pattern"),
+    reference_quiz_id: Optional[str] = Query(None, description="Original LMS quiz_id to use as pattern reference"),
     body: Optional[QuizGenerateRequest] = None
 ):
     """Retrieve or generate course-wide practice quiz covering all lectures in the course."""
@@ -3811,8 +3815,22 @@ def get_or_generate_course_quiz(
     is_timed = (body.timed if body and body.timed is not None else None) if (body and body.timed is not None) else (timed if timed is not None else True)
     req_time_limit = (body.time_limit_minutes if body and body.time_limit_minutes is not None else None) or time_limit_minutes or (req_count or 20)
     is_generate = generate and (body.generate if body and body.generate is not None else True)
+    req_gen_mode = str(
+        (body.generation_mode if body and body.generation_mode else None)
+        or generation_mode
+        or "ai_curated"
+    ).lower().strip()
+    if req_gen_mode not in ("ai_curated", "lms_pattern"):
+        req_gen_mode = "ai_curated"
+    req_ref_quiz_id = (
+        (body.reference_quiz_id if body and body.reference_quiz_id else None)
+        or reference_quiz_id
+        or None
+    )
+    if req_ref_quiz_id:
+        req_ref_quiz_id = str(req_ref_quiz_id).strip()
 
-    settings_key = f"{req_difficulty}_{req_count or 'all'}_{req_types}"
+    settings_key = f"{req_difficulty}_{req_count or 'all'}_{req_types}_{req_gen_mode}_{req_ref_quiz_id or 'none'}"
 
     # 1. Check Redis Cache
     min_questions = req_count if req_count is not None else 10
@@ -3929,8 +3947,34 @@ def get_or_generate_course_quiz(
             detail=f"No lectures in course '{canonical_title}' have materials or summaries available to generate a quiz."
         )
 
-    # 5. Generate Course Quiz (No Fallbacks) with continuous feedback guidance
+    # 5. Generate Course Quiz (No Fallbacks) with continuous feedback guidance + optional Original LMS style blueprint
     feedback_guidance = db_manager.get_learned_generation_guidance("course", course_slug)
+    lms_blueprint = None
+    if req_gen_mode == "lms_pattern":
+        from backend.lms_quiz_parser import build_lms_style_blueprint
+
+        ref_quizzes: List[Dict[str, Any]] = []
+        if req_ref_quiz_id and req_ref_quiz_id.lower() != "all":
+            specific = db_manager.get_course_quiz_history_by_id(req_ref_quiz_id)
+            if specific:
+                ref_quizzes.append(specific)
+        if not ref_quizzes:
+            hist_rows = db_manager.get_course_quiz_history(canonical_title, user_email=email) or []
+            for hrow in hist_rows:
+                if hrow.get("is_original_lms") or hrow.get("source") == "original_lms":
+                    full_h = db_manager.get_course_quiz_history_by_id(hrow["quiz_id"])
+                    if full_h:
+                        ref_quizzes.append(full_h)
+        if ref_quizzes:
+            lms_blueprint = build_lms_style_blueprint(ref_quizzes)
+            logger.info(
+                f"[CourseQuiz] [{course_slug}] Using Original LMS style blueprint from "
+                f"{lms_blueprint.get('reference_label')} ({lms_blueprint.get('total_reference_questions')} ref Qs)"
+            )
+        else:
+            logger.warning(f"[CourseQuiz] [{course_slug}] lms_pattern requested but no Original LMS quizzes found; falling back to ai_curated.")
+            req_gen_mode = "ai_curated"
+
     t_cquiz = time.perf_counter()
     try:
         quiz_data = pinecone_rag_engine.generate_course_quiz(
@@ -3940,15 +3984,31 @@ def get_or_generate_course_quiz(
             feedback_guidance=feedback_guidance,
             difficulty=req_difficulty,
             question_types=req_types,
-            time_limit_minutes=req_time_limit
+            time_limit_minutes=req_time_limit,
+            lms_blueprint=lms_blueprint
         )
         quiz_data = dict(quiz_data)
-        quiz_id = f"cquiz_{course_slug}_{req_difficulty}_{int(time.time())}"
+        mode_tag = "lmspattern" if req_gen_mode == "lms_pattern" and lms_blueprint else req_difficulty
+        quiz_id = f"cquiz_{course_slug}_{mode_tag}_{int(time.time())}"
         quiz_data["quiz_id"] = quiz_id
         quiz_data["difficulty"] = req_difficulty
         quiz_data["question_types"] = req_types
         quiz_data["timed"] = is_timed
         quiz_data["time_limit_minutes"] = req_time_limit
+        quiz_data["generation_mode"] = req_gen_mode
+        if req_gen_mode == "lms_pattern" and lms_blueprint:
+            ref_label = lms_blueprint.get("reference_label") or "Original LMS"
+            ref_ids = lms_blueprint.get("reference_quiz_ids") or []
+            quiz_data["source"] = "ai_lms_pattern"
+            quiz_data["source_label"] = "LMS Pattern"
+            quiz_data["is_original_lms"] = False
+            quiz_data["reference_quiz_id"] = req_ref_quiz_id or (ref_ids[0] if len(ref_ids) == 1 else "all")
+            quiz_data["reference_quiz_title"] = ref_label
+            quiz_data["quiz_title"] = f"Practice Quiz ({ref_label} Pattern)"
+        else:
+            quiz_data["source"] = "ai_generated"
+            quiz_data["source_label"] = "AI Curated"
+            quiz_data["is_original_lms"] = False
         quiz_data["response_time_ms"] = max(1, int(round((time.perf_counter() - t_cquiz) * 1000)))
     except Exception as e:
         raise HTTPException(
@@ -4033,6 +4093,89 @@ def save_course_quiz_answers(course_name: str, req: QuizAnswersRequest):
             completed=req.completed or False
         )
     return {"status": "success", "success": True}
+
+
+class ImportLmsQuizHtmlRequest(BaseModel):
+    html_content: str
+    quiz_title: Optional[str] = None
+    user_email: Optional[str] = None
+    save: bool = True
+    import_answers: bool = True
+
+
+@app.post("/api/course/{course_name}/quiz/import-html")
+def import_course_lms_quiz_html(course_name: str, req: ImportLmsQuizHtmlRequest):
+    """
+    Parse a pasted/uploaded Moodle LMS quiz review HTML page and optionally save it
+    into `lecturescribe_course_quiz_history` tagged as `source: 'original_lms'`.
+    """
+    from backend.lms_quiz_parser import parse_moodle_quiz_html
+
+    clean_course = db_manager.resolve_course_canonical_name((course_name or "").strip())
+    course_slug = to_course_slug(clean_course)
+    if not clean_course or not course_slug:
+        raise HTTPException(status_code=400, detail="course_name parameter is required.")
+
+    raw_html = req.html_content or ""
+    if not raw_html.strip():
+        raise HTTPException(status_code=400, detail="html_content is required.")
+    if len(raw_html) > 2_500_000:
+        raise HTTPException(status_code=413, detail="HTML payload exceeds 2.5 MB limit.")
+
+    try:
+        parsed = parse_moodle_quiz_html(
+            html_content=raw_html,
+            course_name_override=clean_course,
+            quiz_title_override=req.quiz_title,
+        )
+    except ValueError as ve:
+        logger.warning(f"[LmsQuizImport] [{course_slug}] Parse error: {ve}")
+        raise HTTPException(status_code=422, detail=str(ve))
+    except Exception as exc:
+        logger.error(f"[LmsQuizImport] [{course_slug}] Unexpected parse failure: {exc}\n{traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail=f"Failed to parse LMS quiz HTML: {exc}")
+
+    quiz_id = parsed["quiz_id"]
+    quiz_data = parsed["quiz_data"]
+    imported_answers = parsed["imported_answers"] if req.import_answers else {}
+    score = parsed["score"] if req.import_answers else 0
+    is_completed = bool(req.import_answers and len(imported_answers) > 0)
+
+    logger.info(
+        f"[LmsQuizImport] [{course_slug}] Parsed '{parsed['quiz_title']}' "
+        f"(quiz_id={quiz_id}, questions={parsed['question_count']}, score={score}/{parsed['question_count']}, save={req.save})"
+    )
+
+    saved = False
+    if req.save:
+        email = (req.user_email or "anonymous").strip().lower() or "anonymous"
+        saved = db_manager.save_course_quiz_history(
+            course_name=clean_course,
+            quiz_id=quiz_id,
+            quiz_data=quiz_data,
+            user_email=email,
+            answers=imported_answers,
+            score=score,
+            total_questions=parsed["question_count"],
+            completed=is_completed,
+        )
+
+    return {
+        "status": "success",
+        "saved": saved,
+        "quiz_id": quiz_id,
+        "quiz_title": parsed["quiz_title"],
+        "course_name": clean_course,
+        "source": "original_lms",
+        "is_original_lms": True,
+        "source_label": "Original LMS",
+        "question_count": parsed["question_count"],
+        "score": score,
+        "completed": is_completed,
+        "lms_meta": parsed["lms_meta"],
+        "imported_answers": imported_answers,
+        "quiz_data": quiz_data,
+    }
 
 
 def _execute_course_summary_pipeline(

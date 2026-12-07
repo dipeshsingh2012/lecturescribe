@@ -2926,6 +2926,12 @@ class RelationalDBManager:
                     "score": item["score"],
                     "total_questions": item["total_questions"],
                     "completed": item["completed"],
+                    "quiz_title": (item.get("quiz_json") or {}).get("quiz_title", ""),
+                    "source": (item.get("quiz_json") or {}).get("source", "ai_generated"),
+                    "is_original_lms": bool((item.get("quiz_json") or {}).get("is_original_lms", False) or (item.get("quiz_json") or {}).get("source") == "original_lms"),
+                    "source_label": (item.get("quiz_json") or {}).get("source_label", ""),
+                    "reference_quiz_id": (item.get("quiz_json") or {}).get("reference_quiz_id", ""),
+                    "reference_quiz_title": (item.get("quiz_json") or {}).get("reference_quiz_title", ""),
                     "difficulty": (item.get("quiz_json") or {}).get("difficulty", "medium"),
                     "question_types": (item.get("quiz_json") or {}).get("question_types", "mixed"),
                     "timed": (item.get("quiz_json") or {}).get("timed", True),
@@ -2946,6 +2952,12 @@ class RelationalDBManager:
                     if clean_email:
                         cursor.execute("""
                             SELECT quiz_id, course_slug, course_name, score, total_questions, completed, created_at, updated_at,
+                                   COALESCE(quiz_json->>'quiz_title', '') AS quiz_title,
+                                   COALESCE(quiz_json->>'source', 'ai_generated') AS source,
+                                   COALESCE((quiz_json->>'is_original_lms')::boolean, false) AS is_original_lms,
+                                   COALESCE(quiz_json->>'source_label', '') AS source_label,
+                                   COALESCE(quiz_json->>'reference_quiz_id', '') AS reference_quiz_id,
+                                   COALESCE(quiz_json->>'reference_quiz_title', '') AS reference_quiz_title,
                                    COALESCE(quiz_json->>'difficulty', 'medium') AS difficulty,
                                    COALESCE(quiz_json->>'question_types', 'mixed') AS question_types,
                                    COALESCE((quiz_json->>'timed')::boolean, true) AS timed,
@@ -2958,6 +2970,12 @@ class RelationalDBManager:
                     else:
                         cursor.execute("""
                             SELECT quiz_id, course_slug, course_name, score, total_questions, completed, created_at, updated_at,
+                                   COALESCE(quiz_json->>'quiz_title', '') AS quiz_title,
+                                   COALESCE(quiz_json->>'source', 'ai_generated') AS source,
+                                   COALESCE((quiz_json->>'is_original_lms')::boolean, false) AS is_original_lms,
+                                   COALESCE(quiz_json->>'source_label', '') AS source_label,
+                                   COALESCE(quiz_json->>'reference_quiz_id', '') AS reference_quiz_id,
+                                   COALESCE(quiz_json->>'reference_quiz_title', '') AS reference_quiz_title,
                                    COALESCE(quiz_json->>'difficulty', 'medium') AS difficulty,
                                    COALESCE(quiz_json->>'question_types', 'mixed') AS question_types,
                                    COALESCE((quiz_json->>'timed')::boolean, true) AS timed,
@@ -2970,6 +2988,8 @@ class RelationalDBManager:
                     rows = cursor.fetchall() or []
                     results = []
                     for r in rows:
+                        src = r.get("source") or "ai_generated"
+                        is_orig = bool(r.get("is_original_lms", False) or src == "original_lms")
                         results.append({
                             "quiz_id": r["quiz_id"],
                             "course_slug": r["course_slug"],
@@ -2977,6 +2997,12 @@ class RelationalDBManager:
                             "score": r["score"],
                             "total_questions": r["total_questions"],
                             "completed": bool(r["completed"]),
+                            "quiz_title": r.get("quiz_title") or "",
+                            "source": src,
+                            "is_original_lms": is_orig,
+                            "source_label": r.get("source_label") or ("Original LMS" if is_orig else ""),
+                            "reference_quiz_id": r.get("reference_quiz_id") or "",
+                            "reference_quiz_title": r.get("reference_quiz_title") or "",
                             "difficulty": r.get("difficulty") or "medium",
                             "question_types": r.get("question_types") or "mixed",
                             "timed": bool(r.get("timed", True)),
@@ -2995,6 +3021,12 @@ class RelationalDBManager:
                     "score": item["score"],
                     "total_questions": item["total_questions"],
                     "completed": item["completed"],
+                    "quiz_title": (item.get("quiz_json") or {}).get("quiz_title", ""),
+                    "source": (item.get("quiz_json") or {}).get("source", "ai_generated"),
+                    "is_original_lms": bool((item.get("quiz_json") or {}).get("is_original_lms", False) or (item.get("quiz_json") or {}).get("source") == "original_lms"),
+                    "source_label": (item.get("quiz_json") or {}).get("source_label", ""),
+                    "reference_quiz_id": (item.get("quiz_json") or {}).get("reference_quiz_id", ""),
+                    "reference_quiz_title": (item.get("quiz_json") or {}).get("reference_quiz_title", ""),
                     "difficulty": (item.get("quiz_json") or {}).get("difficulty", "medium"),
                     "question_types": (item.get("quiz_json") or {}).get("question_types", "mixed"),
                     "timed": (item.get("quiz_json") or {}).get("timed", True),

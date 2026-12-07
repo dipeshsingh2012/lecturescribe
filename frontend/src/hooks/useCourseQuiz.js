@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { API_BASE } from '../utils/constants';
-import { normalizeCourseSlug } from '../utils/routing';
+import { normalizeCourseSlug, getCourseTabFromPath, getCourseQuizIdFromPath } from '../utils/routing';
 import { requestDetailedQuizExplanation } from '../utils/quizHelpers';
 
 export function filterAcademicQuestions(questions) {
@@ -68,7 +68,9 @@ export default function useCourseQuiz(courseName, userEmail = null) {
     numQuestions: 30,     // 10 | 20 | 30
     questionTypes: 'mixed', // 'mixed' | 'mcq' | 'fill_in_the_blank'
     timed: true,
-    timeLimitMinutes: 30
+    timeLimitMinutes: 30,
+    generationMode: 'ai_curated', // 'ai_curated' | 'lms_pattern'
+    referenceQuizId: 'all'
   });
 
   const updateQuizSettings = useCallback((newSettings) => {
@@ -142,7 +144,13 @@ export default function useCourseQuiz(courseName, userEmail = null) {
             difficulty: appliedSettings.difficulty,
             question_types: appliedSettings.questionTypes,
             timed: isTimed,
-            time_limit_minutes: appliedSettings.timeLimitMinutes
+            time_limit_minutes: appliedSettings.timeLimitMinutes,
+            ...(appliedSettings.generationMode === 'lms_pattern'
+              ? {
+                  generation_mode: 'lms_pattern',
+                  reference_quiz_id: appliedSettings.referenceQuizId || 'all'
+                }
+              : {})
           };
       const emailParam = userEmail ? `?email=${encodeURIComponent(userEmail)}` : '';
       const generateQuery = `generate=${generate}`;
@@ -458,6 +466,43 @@ export default function useCourseQuiz(courseName, userEmail = null) {
     }
   }, [courseSlug]);
 
+  // Sync active quiz_id into the URL query string (?tab=quiz&quiz=<quiz_id>)
+  const activeQuizId = replayingQuizId || quizData?.quiz_id || null;
+  useEffect(() => {
+    if (typeof window === 'undefined' || !courseSlug) return;
+    if (getCourseTabFromPath() !== 'quiz') return;
+    try {
+      const url = new URL(window.location.href);
+      const currentParam = url.searchParams.get('quiz');
+      if (activeQuizId) {
+        if (currentParam !== activeQuizId) {
+          url.searchParams.set('quiz', activeQuizId);
+          window.history.replaceState({}, '', url.pathname + (url.search || ''));
+        }
+      } else if (currentParam && hasFetched) {
+        url.searchParams.delete('quiz');
+        window.history.replaceState({}, '', url.pathname + (url.search || ''));
+      }
+    } catch (_) {}
+  }, [activeQuizId, courseSlug, hasFetched]);
+
+  // Deep-link: auto-load a specific quiz if ?quiz=<quiz_id> is present in the URL
+  const deepLinkedQuizRef = useRef('');
+  useEffect(() => {
+    if (typeof window === 'undefined' || !courseSlug) return;
+    if (getCourseTabFromPath() !== 'quiz') return;
+    const urlQuizId = getCourseQuizIdFromPath();
+    if (!urlQuizId) return;
+    const key = `${courseSlug}:${urlQuizId}`;
+    if (deepLinkedQuizRef.current === key) return;
+    if (quizData?.quiz_id === urlQuizId || replayingQuizId === urlQuizId) {
+      deepLinkedQuizRef.current = key;
+      return;
+    }
+    deepLinkedQuizRef.current = key;
+    loadPastQuiz(urlQuizId, false);
+  }, [courseSlug, quizData?.quiz_id, replayingQuizId, loadPastQuiz]);
+
   const totalQuestions = quizData?.questions?.length || 0;
   const answeredCount = Object.keys(selectedAnswers).length;
   const isCompleted = totalQuestions > 0 && (answeredCount === totalQuestions || reviewMode || quizSubmitted || autoSubmitted);
@@ -546,16 +591,20 @@ export default function useCourseQuiz(courseName, userEmail = null) {
     loadPastQuiz,
     deleteQuizHistory,
     reviewMode,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never destructured by callers (used internally only).
     setReviewMode,
     replayingQuizId,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Computed hook return flag never consumed by any component.
     isReplaying: Boolean(replayingQuizId),
     exitReplay,
     timeLeft,
     setTimeLeft,
     autoSubmitted,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never destructured by callers (used internally only).
     quizSubmitted,
     examStarted,
     startExam,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never destructured by callers (used internally only).
     setExamStarted,
     marksPerQuestion,
     totalMarks,

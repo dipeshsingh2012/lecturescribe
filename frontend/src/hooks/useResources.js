@@ -26,6 +26,9 @@ export function useResources(activeVideoId, selectedCourse, googleUser) {
         }
         url.searchParams.delete('notebook');
         url.searchParams.delete('studio');
+        if (validTab !== 'quiz') {
+          url.searchParams.delete('quiz');
+        }
         window.history.replaceState({}, '', url.pathname + (url.search || ''));
       } catch (e) {
         console.warn("Course tab URL update warning:", e);

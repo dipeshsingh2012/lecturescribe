@@ -3278,6 +3278,12 @@ class Llama3PineconeRAGStore:
                     "difficulty": diff
                 })
 
+            if ref_questions_for_dedup and cleaned_qs:
+                from backend.lms_quiz_parser import filter_duplicate_lms_questions
+                cleaned_qs = filter_duplicate_lms_questions(cleaned_qs, ref_questions_for_dedup)
+                for idx_re, item_re in enumerate(cleaned_qs, start=1):
+                    item_re["id"] = idx_re
+
             return cleaned_qs[:target_count] if len(cleaned_qs) > 0 else None
 
         # 1. Groq
@@ -3353,7 +3359,8 @@ class Llama3PineconeRAGStore:
         feedback_guidance: Optional[List[str]] = None,
         difficulty: str = "medium",
         question_types: str = "mixed",
-        time_limit_minutes: Optional[int] = None
+        time_limit_minutes: Optional[int] = None,
+        lms_blueprint: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
         Generate comprehensive, multi-lecture practice quiz testing concepts
@@ -3581,7 +3588,17 @@ class Llama3PineconeRAGStore:
             '  ]\n'
             "}"
         )
-        user_prompt = f"Course: {clean_course}\nTotal Lectures: {num_lectures}\n\nCourse Lecture Materials (Summaries & Tested Concepts):\n{course_context}"
+        blueprint_block = ""
+        ref_questions_for_dedup: List[Dict[str, Any]] = []
+        if isinstance(lms_blueprint, dict) and lms_blueprint.get("prompt_instructions"):
+            blueprint_block = "\n" + str(lms_blueprint["prompt_instructions"])
+            ref_questions_for_dedup = lms_blueprint.get("reference_questions") or []
+
+        user_prompt = (
+            f"Course: {clean_course}\nTotal Lectures: {num_lectures}\n"
+            f"{blueprint_block}\n"
+            f"Course Lecture Materials (Summaries & Tested Concepts):\n{course_context}"
+        )
 
         def _clean_and_parse_course_json(raw_text: str) -> Optional[List[Dict[str, Any]]]:
             if not raw_text:
@@ -3638,6 +3655,12 @@ class Llama3PineconeRAGStore:
                     "timestamp": ts,
                     "difficulty": diff
                 })
+
+            if ref_questions_for_dedup and cleaned_qs:
+                from backend.lms_quiz_parser import filter_duplicate_lms_questions
+                cleaned_qs = filter_duplicate_lms_questions(cleaned_qs, ref_questions_for_dedup)
+                for idx_re, item_re in enumerate(cleaned_qs, start=1):
+                    item_re["id"] = idx_re
 
             return cleaned_qs[:target_count] if len(cleaned_qs) > 0 else None
 

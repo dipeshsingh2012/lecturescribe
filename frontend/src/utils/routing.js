@@ -94,6 +94,13 @@ export const getCourseTabFromPath = (path = (typeof window !== 'undefined' ? `${
   return tab && VALID_COURSE_TABS.has(tab) ? tab : 'lectures';
 };
 
+export const getCourseQuizIdFromPath = (path = (typeof window !== 'undefined' ? `${window.location.pathname}${window.location.search}` : '/')) => {
+  if (!path) return null;
+  const query = path.includes('?') ? path.slice(path.indexOf('?') + 1).split('#')[0] : '';
+  const qid = new URLSearchParams(query).get('quiz');
+  return qid && qid.trim() ? qid.trim() : null;
+};
+
 export const normalizeCourseSlug = (str) => {
   if (!str) return '';
   return str.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');

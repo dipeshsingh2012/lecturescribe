@@ -4,7 +4,11 @@ import {
   Typography,
   Button,
   Chip,
-  Alert
+  Alert,
+  MenuItem,
+  Select,
+  FormControl,
+  InputLabel
 } from '@mui/material';
 import {
   Award,
@@ -14,7 +18,8 @@ import {
   AlertTriangle,
   Play,
   RotateCcw,
-  Sliders
+  Sliders,
+  ShieldCheck
 } from 'lucide-react';
 import QuizSettingsSelector from './QuizSettingsSelector';
 import ResponseTimeBadge from '../../common/ResponseTimeBadge';
@@ -29,12 +34,15 @@ export default function QuizBriefingCard({
   handleStartExam,
   isInitialEmptyState = false,
   hasPastQuizzes = false,
+  originalLmsQuizzes = [],
   quizSettings = {
     difficulty: 'medium',
     numQuestions: 20,
     questionTypes: 'mixed',
     timed: true,
-    timeLimitMinutes: 20
+    timeLimitMinutes: 20,
+    generationMode: 'ai_curated',
+    referenceQuizId: 'all'
   },
   onUpdateSettings,
   handleBackToOverview,
@@ -88,6 +96,97 @@ export default function QuizBriefingCard({
           Configure the complexity, volume, and time limit to match your study goals.
         </Typography>
 
+        {/* Dual-Path Generation Mode Selector (shown when Original LMS quizzes exist) */}
+        {originalLmsQuizzes.length > 0 && (
+          <Box
+            data-testid="quiz-generation-mode-selector"
+            sx={{
+              mb: 2.5,
+              p: 2,
+              borderRadius: 2.5,
+              bgcolor: 'rgba(99, 102, 241, 0.05)',
+              border: `1px solid ${cardBorder}`,
+              textAlign: 'left'
+            }}
+          >
+            <Typography variant="caption" sx={{ fontWeight: 800, color: textSecondary, letterSpacing: '0.5px', textTransform: 'uppercase', display: 'block', mb: 1.25 }}>
+              Generation Path
+            </Typography>
+            <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 1.25 }}>
+              <Button
+                variant={quizSettings?.generationMode === 'lms_pattern' ? 'contained' : 'outlined'}
+                onClick={() => onUpdateSettings && onUpdateSettings({
+                  generationMode: 'lms_pattern',
+                  referenceQuizId: quizSettings?.referenceQuizId || originalLmsQuizzes[0]?.quiz_id || 'all'
+                })}
+                startIcon={<ShieldCheck size={15} />}
+                sx={{
+                  justifyContent: 'flex-start',
+                  textTransform: 'none',
+                  fontWeight: 700,
+                  fontSize: '0.8rem',
+                  py: 1.1,
+                  px: 1.5,
+                  borderRadius: 2,
+                  bgcolor: quizSettings?.generationMode === 'lms_pattern' ? '#10b981' : 'transparent',
+                  borderColor: quizSettings?.generationMode === 'lms_pattern' ? '#10b981' : cardBorder,
+                  color: quizSettings?.generationMode === 'lms_pattern' ? '#fff' : textPrimary,
+                  '&:hover': {
+                    bgcolor: quizSettings?.generationMode === 'lms_pattern' ? '#059669' : 'rgba(16, 185, 129, 0.08)',
+                    borderColor: '#10b981'
+                  }
+                }}
+              >
+                Match Original LMS Pattern
+              </Button>
+              <Button
+                variant={quizSettings?.generationMode !== 'lms_pattern' ? 'contained' : 'outlined'}
+                onClick={() => onUpdateSettings && onUpdateSettings({ generationMode: 'ai_curated' })}
+                startIcon={<Sparkles size={15} />}
+                sx={{
+                  justifyContent: 'flex-start',
+                  textTransform: 'none',
+                  fontWeight: 700,
+                  fontSize: '0.8rem',
+                  py: 1.1,
+                  px: 1.5,
+                  borderRadius: 2,
+                  bgcolor: quizSettings?.generationMode !== 'lms_pattern' ? primaryColor : 'transparent',
+                  borderColor: quizSettings?.generationMode !== 'lms_pattern' ? primaryColor : cardBorder,
+                  color: quizSettings?.generationMode !== 'lms_pattern' ? '#fff' : textPrimary,
+                  '&:hover': {
+                    bgcolor: quizSettings?.generationMode !== 'lms_pattern' ? primaryColor : 'rgba(99, 102, 241, 0.08)',
+                    borderColor: primaryColor
+                  }
+                }}
+              >
+                Standard AI Curated
+              </Button>
+            </Box>
+
+            {quizSettings?.generationMode === 'lms_pattern' && (
+              <FormControl size="small" fullWidth sx={{ mt: 1.75 }}>
+                <InputLabel sx={{ color: textSecondary }}>Reference Original LMS Quiz</InputLabel>
+                <Select
+                  label="Reference Original LMS Quiz"
+                  value={quizSettings?.referenceQuizId || 'all'}
+                  onChange={(e) => onUpdateSettings && onUpdateSettings({ referenceQuizId: e.target.value })}
+                  sx={{ color: textPrimary, borderRadius: 1.5 }}
+                >
+                  <MenuItem value="all">
+                    All Original LMS Quizzes ({originalLmsQuizzes.length})
+                  </MenuItem>
+                  {originalLmsQuizzes.map((lq) => (
+                    <MenuItem key={lq.quiz_id} value={lq.quiz_id}>
+                      {lq.quiz_title || lq.quiz_id} ({lq.total_questions || 0} Qs)
+                    </MenuItem>
+                  ))}
+                </Select>
+              </FormControl>
+            )}
+          </Box>
+        )}
+
         {/* Interactive Complexity & Quiz Settings Controls */}
         <QuizSettingsSelector
           settings={quizSettings}
@@ -105,9 +204,9 @@ export default function QuizBriefingCard({
           variant="contained"
           size="large"
           onClick={() => fetchOrGenerateQuiz && fetchOrGenerateQuiz(true, quizSettings)}
-          startIcon={<Sparkles size={18} />}
+          startIcon={quizSettings?.generationMode === 'lms_pattern' ? <ShieldCheck size={18} /> : <Sparkles size={18} />}
           sx={{
-            bgcolor: primaryColor,
+            bgcolor: quizSettings?.generationMode === 'lms_pattern' ? '#10b981' : primaryColor,
             color: '#fff',
             fontWeight: 700,
             textTransform: 'none',
@@ -115,11 +214,18 @@ export default function QuizBriefingCard({
             py: 1.4,
             borderRadius: 2.5,
             fontSize: '0.95rem',
-            boxShadow: '0 4px 14px rgba(99, 102, 241, 0.4)',
-            '&:hover': { bgcolor: primaryColor, opacity: 0.9 }
+            boxShadow: quizSettings?.generationMode === 'lms_pattern'
+              ? '0 4px 14px rgba(16, 185, 129, 0.35)'
+              : '0 4px 14px rgba(99, 102, 241, 0.4)',
+            '&:hover': {
+              bgcolor: quizSettings?.generationMode === 'lms_pattern' ? '#059669' : primaryColor,
+              opacity: 0.92
+            }
           }}
         >
-          {hasPastQuizzes ? 'Generate New Quiz' : 'Generate Course Quiz'}
+          {quizSettings?.generationMode === 'lms_pattern'
+            ? 'Generate LMS-Pattern Quiz'
+            : (hasPastQuizzes ? 'Generate New Quiz' : 'Generate Course Quiz')}
         </Button>
       </Box>
     );

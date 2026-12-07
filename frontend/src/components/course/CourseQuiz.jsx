@@ -29,13 +29,15 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Folder,
-  X
+  X,
+  Upload
 } from 'lucide-react';
 import MarkdownWithTimestamps from '../common/MarkdownWithTimestamps';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
 import DetailedExplanationAccordion from '../common/DetailedExplanationAccordion';
 import { formatSecondsToTimestamp } from '../../utils/formatters';
 import PastQuizzesAccordion from './quiz/PastQuizzesAccordion';
+import ImportLmsQuizModal from './quiz/ImportLmsQuizModal';
 import QuizBriefingCard from './quiz/QuizBriefingCard';
 import QuizResultsSummary from './quiz/QuizResultsSummary';
 import QuizQuestionPalette from './quiz/QuizQuestionPalette';
@@ -100,6 +102,7 @@ export default function CourseQuiz({
   const [pastQuizzesOpen, setPastQuizzesOpen] = useState(!quizData || !quizData.questions?.length);
   const [deletingQuizId, setDeletingQuizId] = useState(null);
   const [replayBannerDismissed, setReplayBannerDismissed] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
 
   const handleBackToOverview = () => {
     setShowSummaryView(false);
@@ -304,23 +307,95 @@ export default function CourseQuiz({
     </Box>
   );
 
-  // Helper: render past quizzes accordion
+  const originalLmsQuizzes = (quizHistory || []).filter(
+    (q) => q && (q.is_original_lms || q.source === 'original_lms')
+  );
+
+  // Helper: render past quizzes accordion (plus standalone Import LMS Quiz trigger when history is empty)
   const renderPastQuizzes = () => (
-    <PastQuizzesAccordion
-      quizHistory={quizHistory}
-      historyLoading={historyLoading}
-      pastQuizzesOpen={pastQuizzesOpen}
-      setPastQuizzesOpen={setPastQuizzesOpen}
-      fetchQuizHistory={fetchQuizHistory}
-      loadPastQuiz={loadPastQuiz}
-      handleDeleteQuiz={handleDeleteQuiz}
-      deletingQuizId={deletingQuizId}
-      totalQuestions={totalQuestions}
-      setReviewingQuestions={setReviewingQuestions}
-      setShowSummaryView={setShowSummaryView}
-      setCurrentIdx={setCurrentIdx}
-      themeStyles={themeStyles}
-    />
+    <>
+      {(!quizHistory || quizHistory.length === 0) && (
+        <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 2 }}>
+          <Button
+            size="small"
+            variant="outlined"
+            startIcon={<Upload size={14} />}
+            onClick={() => setImportModalOpen(true)}
+            sx={{
+              textTransform: 'none',
+              fontWeight: 700,
+              fontSize: '0.78rem',
+              borderRadius: 2,
+              borderColor: cardBorder,
+              color: textPrimary,
+              '&:hover': { borderColor: primaryColor, color: primaryColor }
+            }}
+          >
+            Import Original LMS Quiz
+          </Button>
+        </Box>
+      )}
+      <PastQuizzesAccordion
+        quizHistory={quizHistory}
+        historyLoading={historyLoading}
+        pastQuizzesOpen={pastQuizzesOpen}
+        setPastQuizzesOpen={setPastQuizzesOpen}
+        fetchQuizHistory={fetchQuizHistory}
+        loadPastQuiz={loadPastQuiz}
+        handleDeleteQuiz={handleDeleteQuiz}
+        deletingQuizId={deletingQuizId}
+        totalQuestions={totalQuestions}
+        setReviewingQuestions={setReviewingQuestions}
+        setShowSummaryView={setShowSummaryView}
+        setCurrentIdx={setCurrentIdx}
+        onOpenImportModal={() => setImportModalOpen(true)}
+        onGenerateSimilar={(refQuizId) => {
+          if (typeof fetchOrGenerateQuiz === 'function') {
+            const patternSettings = {
+              ...quizSettings,
+              generationMode: 'lms_pattern',
+              referenceQuizId: refQuizId
+            };
+            if (typeof updateQuizSettings === 'function') {
+              updateQuizSettings({ generationMode: 'lms_pattern', referenceQuizId: refQuizId });
+            }
+            setShowSummaryView(false);
+            setReviewingQuestions(false);
+            setLocalExamStarted(false);
+            fetchOrGenerateQuiz(true, patternSettings);
+          }
+        }}
+        themeStyles={themeStyles}
+      />
+      <ImportLmsQuizModal
+        open={importModalOpen}
+        onClose={() => setImportModalOpen(false)}
+        courseName={courseName}
+        userEmail={userEmail}
+        onImported={async () => {
+          setPastQuizzesOpen(true);
+          if (typeof fetchQuizHistory === 'function') {
+            await fetchQuizHistory();
+          }
+        }}
+        onReviewImported={(qid) => {
+          if (typeof loadPastQuiz === 'function' && qid) {
+            loadPastQuiz(qid, false);
+            setReviewingQuestions(true);
+            setShowSummaryView(false);
+            setCurrentIdx(0);
+          }
+        }}
+        onRetakeImported={(qid) => {
+          if (typeof loadPastQuiz === 'function' && qid) {
+            loadPastQuiz(qid, true);
+            setShowSummaryView(false);
+            setCurrentIdx(0);
+          }
+        }}
+        themeStyles={themeStyles}
+      />
+    </>
   );
 
   // 1. Initial State: No quiz generated yet
@@ -348,6 +423,7 @@ export default function CourseQuiz({
           handleStartExam={handleStartExam}
           isInitialEmptyState={true}
           hasPastQuizzes={Boolean(quizHistory && quizHistory.length > 0)}
+          originalLmsQuizzes={originalLmsQuizzes}
           quizSettings={quizSettings}
           onUpdateSettings={updateQuizSettings || setQuizSettings}
           handleBackToOverview={handleBackToOverview}
@@ -431,6 +507,7 @@ export default function CourseQuiz({
           handleStartExam={handleStartExam}
           isInitialEmptyState={false}
           hasPastQuizzes={Boolean(quizHistory && quizHistory.length > 0)}
+          originalLmsQuizzes={originalLmsQuizzes}
           quizSettings={quizSettings}
           onUpdateSettings={updateQuizSettings || setQuizSettings}
           handleBackToOverview={handleBackToOverview}

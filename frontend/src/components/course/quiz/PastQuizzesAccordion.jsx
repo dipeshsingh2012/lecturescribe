@@ -16,7 +16,10 @@ import {
   ChevronDown,
   RotateCcw,
   BookOpen,
-  Trash2
+  Trash2,
+  ShieldCheck,
+  Upload,
+  Sparkles
 } from 'lucide-react';
 
 export default function PastQuizzesAccordion({
@@ -32,6 +35,8 @@ export default function PastQuizzesAccordion({
   setReviewingQuestions,
   setShowSummaryView,
   setCurrentIdx,
+  onOpenImportModal,
+  onGenerateSimilar,
   themeStyles = {}
 }) {
   if (!quizHistory || quizHistory.length === 0) return null;
@@ -88,20 +93,46 @@ export default function PastQuizzesAccordion({
               }}
             />
           </Box>
-          {typeof fetchQuizHistory === 'function' && (
-            <IconButton
-              size="small"
-              onClick={(e) => {
-                e.stopPropagation();
-                fetchQuizHistory();
-              }}
-              disabled={historyLoading}
-              sx={{ color: textSecondary, mr: 0.5 }}
-              title="Refresh history"
-            >
-              {historyLoading ? <CircularProgress size={13} color="inherit" /> : <RotateCcw size={13} />}
-            </IconButton>
-          )}
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            {typeof onOpenImportModal === 'function' && (
+              <Button
+                size="small"
+                variant="outlined"
+                startIcon={<Upload size={13} />}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenImportModal();
+                }}
+                sx={{
+                  textTransform: 'none',
+                  fontSize: '0.72rem',
+                  fontWeight: 700,
+                  py: 0.35,
+                  px: 1.25,
+                  borderRadius: 1.5,
+                  borderColor: cardBorder,
+                  color: textPrimary,
+                  '&:hover': { borderColor: primaryColor, color: primaryColor }
+                }}
+              >
+                Import LMS Quiz
+              </Button>
+            )}
+            {typeof fetchQuizHistory === 'function' && (
+              <IconButton
+                size="small"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  fetchQuizHistory();
+                }}
+                disabled={historyLoading}
+                sx={{ color: textSecondary, mr: 0.5 }}
+                title="Refresh history"
+              >
+                {historyLoading ? <CircularProgress size={13} color="inherit" /> : <RotateCcw size={13} />}
+              </IconButton>
+            )}
+          </Box>
         </Box>
       </AccordionSummary>
 
@@ -133,11 +164,41 @@ export default function PastQuizzesAccordion({
                 }}
               >
                 <Box>
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 0.25 }}>
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 0.25, flexWrap: 'wrap' }}>
                     <Typography variant="body2" sx={{ fontWeight: 700, color: textPrimary }}>
-                      {dateStr}
+                      {run.quiz_title ? `${run.quiz_title}` : dateStr}
                     </Typography>
-                    {run.difficulty && (
+                    {(run.is_original_lms || run.source === 'original_lms') ? (
+                      <Chip
+                        icon={<ShieldCheck size={11} />}
+                        label={run.source_label || 'Original LMS'}
+                        size="small"
+                        sx={{
+                          height: 19,
+                          fontSize: '0.64rem',
+                          fontWeight: 800,
+                          letterSpacing: '0.3px',
+                          bgcolor: 'rgba(16, 185, 129, 0.15)',
+                          color: '#10b981',
+                          '& .MuiChip-icon': { color: '#10b981', ml: '4px' }
+                        }}
+                      />
+                    ) : run.source === 'ai_lms_pattern' ? (
+                      <Chip
+                        icon={<Sparkles size={11} />}
+                        label={run.source_label || 'LMS Pattern'}
+                        size="small"
+                        sx={{
+                          height: 19,
+                          fontSize: '0.64rem',
+                          fontWeight: 800,
+                          letterSpacing: '0.3px',
+                          bgcolor: 'rgba(99, 102, 241, 0.15)',
+                          color: primaryColor,
+                          '& .MuiChip-icon': { color: primaryColor, ml: '4px' }
+                        }}
+                      />
+                    ) : run.difficulty && (
                       <Chip
                         label={run.difficulty.toUpperCase()}
                         size="small"
@@ -161,6 +222,11 @@ export default function PastQuizzesAccordion({
                         }}
                       />
                     )}
+                    {run.quiz_title && (
+                      <Typography variant="caption" sx={{ color: textSecondary }}>
+                        • {dateStr}
+                      </Typography>
+                    )}
                   </Box>
                   <Typography variant="caption" sx={{ color: textSecondary }}>
                     {run.total_questions || totalQuestions} Questions • {run.completed ? 'Completed' : 'In Progress'}
@@ -179,7 +245,29 @@ export default function PastQuizzesAccordion({
                     }}
                   />
 
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                    {(run.is_original_lms || run.source === 'original_lms') && typeof onGenerateSimilar === 'function' && (
+                      <Tooltip title="Generate a fresh AI quiz modeled on this Original LMS quiz's style and difficulty">
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          aria-label="Generate Similar"
+                          onClick={() => onGenerateSimilar(run.quiz_id)}
+                          startIcon={<Sparkles size={13} />}
+                          sx={{
+                            textTransform: 'none',
+                            fontSize: '0.74rem',
+                            fontWeight: 700,
+                            borderRadius: 1.5,
+                            borderColor: 'rgba(16, 185, 129, 0.45)',
+                            color: '#10b981',
+                            '&:hover': { borderColor: '#10b981', bgcolor: 'rgba(16, 185, 129, 0.08)' }
+                          }}
+                        >
+                          Generate Similar
+                        </Button>
+                      </Tooltip>
+                    )}
                     {typeof loadPastQuiz === 'function' && (
                       <Button
                         size="small"

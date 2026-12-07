@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { CircularProgress, Tooltip } from '@mui/material';
 import {
   Paperclip,
@@ -10,10 +10,21 @@ import {
   Edit2,
   Check,
   X,
-  ArrowUpDown
+  ArrowUpDown,
+  Globe,
+  ChevronDown,
+  ChevronRight,
+  Sparkles
 } from 'lucide-react';
 import { formatRelativeTime, formatBytes, getFileTypeBadge } from '../../utils/formatters';
 import { sortResources, RESOURCE_SORT_OPTIONS } from '../../utils/lectureSort';
+import { API_BASE } from '../../utils/constants';
+import {
+  getLinkTypeMeta,
+  getCleanDomain,
+  formatLinkProvenance,
+  filterAndGroupLinks
+} from '../../utils/linkCategories';
 import useResourceRename from '../../hooks/useResourceRename';
 
 export default function LectureResourcesShelf({
@@ -29,6 +40,10 @@ export default function LectureResourcesShelf({
   openUploadModal
 }) {
   const [sortBy, setSortBy] = useState('title_desc');
+  const [lectureLinks, setLectureLinks] = useState([]);
+  const [lectureLinksLoading, setLectureLinksLoading] = useState(false);
+  const [isScanningLectureLinks, setIsScanningLectureLinks] = useState(false);
+  const [isLinksExpanded, setIsLinksExpanded] = useState(true);
   const {
     editingResourceId,
     renameTitleInput,
@@ -38,6 +53,57 @@ export default function LectureResourcesShelf({
     cancelRenaming,
     saveRename
   } = useResourceRename(handleRenameResource);
+
+  const resolvedCourseName = activeCourseData?.course_name || selectedCourse || activeData?.course_name || '';
+  const activeVideoId = activeData?.videoId || '';
+
+  const fetchLectureLinks = useCallback(async () => {
+    if (!resolvedCourseName || !activeVideoId) {
+      setLectureLinks([]);
+      return;
+    }
+    setLectureLinksLoading(true);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/course/${encodeURIComponent(resolvedCourseName)}/mentioned-links?video_id=${encodeURIComponent(activeVideoId)}`
+      );
+      if (res && res.ok) {
+        const data = await res.json();
+        setLectureLinks(Array.isArray(data?.links) ? data.links : []);
+      }
+    } catch {
+      // Non-blocking: lecture resources remain usable even if links lookup fails
+    } finally {
+      setLectureLinksLoading(false);
+    }
+  }, [resolvedCourseName, activeVideoId]);
+
+  useEffect(() => {
+    fetchLectureLinks();
+  }, [fetchLectureLinks, lectureResources.length]);
+
+  const handleScanLectureSlideLinks = async () => {
+    if (!resolvedCourseName || isScanningLectureLinks) return;
+    setIsScanningLectureLinks(true);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/course/${encodeURIComponent(resolvedCourseName)}/mentioned-links/scan?regenerate=false`,
+        { method: 'POST' }
+      );
+      if (res && res.ok) {
+        await fetchLectureLinks();
+      }
+    } catch {
+      // Non-blocking
+    } finally {
+      setIsScanningLectureLinks(false);
+    }
+  };
+
+  const groupedLectureLinks = useMemo(
+    () => filterAndGroupLinks(lectureLinks, { groupBy: 'category' }),
+    [lectureLinks]
+  );
 
   const sortedResources = useMemo(() => {
     return sortResources(lectureResources, sortBy);
@@ -422,6 +488,168 @@ export default function LectureResourcesShelf({
           })}
           </div>
         </>
+      )}
+
+      {/* Inline "Links from This Lecture's Slides & Transcript" panel */}
+      {(lectureLinks.length > 0 || lectureResources.length > 0) && activeVideoId && (
+        <div
+          data-testid="lecture-slide-links-section"
+          style={{
+            marginTop: '12px',
+            paddingTop: '10px',
+            borderTop: '1px solid var(--border-color)'
+          }}
+        >
+          <div style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+            marginBottom: isLinksExpanded && lectureLinks.length > 0 ? '8px' : '0'
+          }}>
+            <button
+              type="button"
+              onClick={() => setIsLinksExpanded((prev) => !prev)}
+              aria-expanded={isLinksExpanded}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                background: 'none',
+                border: 'none',
+                padding: 0,
+                cursor: 'pointer',
+                color: 'var(--text-primary)',
+                fontSize: '0.82rem',
+                fontWeight: 700
+              }}
+            >
+              {isLinksExpanded ? <ChevronDown size={14} color="var(--text-secondary)" /> : <ChevronRight size={14} color="var(--text-secondary)" />}
+              <Globe size={14} color="#a855f7" />
+              <span>Links from Slides &amp; Lecture</span>
+              <span style={{
+                fontSize: '0.68rem',
+                fontWeight: 700,
+                padding: '1px 7px',
+                borderRadius: '10px',
+                background: 'rgba(168, 85, 247, 0.14)',
+                color: '#a855f7'
+              }}>
+                {lectureLinks.length}
+              </span>
+              {lectureLinksLoading && <CircularProgress size={12} sx={{ color: '#a855f7' }} />}
+            </button>
+
+            <button
+              type="button"
+              disabled={isScanningLectureLinks}
+              onClick={handleScanLectureSlideLinks}
+              aria-label="Scan Slides for Links"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+                padding: '3px 8px',
+                borderRadius: '6px',
+                border: '1px solid rgba(168, 85, 247, 0.35)',
+                background: 'rgba(168, 85, 247, 0.1)',
+                color: '#a855f7',
+                fontSize: '0.72rem',
+                fontWeight: 700,
+                cursor: isScanningLectureLinks ? 'wait' : 'pointer',
+                opacity: isScanningLectureLinks ? 0.7 : 1
+              }}
+            >
+              {isScanningLectureLinks ? <CircularProgress size={11} sx={{ color: '#a855f7' }} /> : <Sparkles size={12} />}
+              <span>{isScanningLectureLinks ? 'Scanning...' : 'Scan Slides'}</span>
+            </button>
+          </div>
+
+          {isLinksExpanded && lectureLinks.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {groupedLectureLinks.map((group) => (
+                <div key={group.key} style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                  <div style={{
+                    fontSize: '0.7rem',
+                    fontWeight: 700,
+                    color: group.meta?.color || 'var(--text-secondary)',
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.4px'
+                  }}>
+                    {group.label} ({group.items.length})
+                  </div>
+                  {group.items.map((lnk) => {
+                    const meta = getLinkTypeMeta(lnk.link_type);
+                    const provenance = formatLinkProvenance(lnk);
+                    return (
+                      <a
+                        key={lnk.id || lnk.url}
+                        href={lnk.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-testid="lecture-slide-link-item"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          justifyContent: 'space-between',
+                          gap: '8px',
+                          padding: '7px 10px',
+                          borderRadius: '7px',
+                          background: 'var(--panel-bg)',
+                          border: '1px solid var(--border-color)',
+                          textDecoration: 'none',
+                          color: 'inherit'
+                        }}
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                            <span style={{
+                              fontSize: '0.64rem',
+                              fontWeight: 700,
+                              padding: '1px 6px',
+                              borderRadius: '4px',
+                              background: meta.bg,
+                              color: meta.color,
+                              border: `1px solid ${meta.border}`
+                            }}>
+                              {meta.label}
+                            </span>
+                            <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                              {lnk.name}
+                            </span>
+                          </div>
+                          {lnk.description && (
+                            <div style={{
+                              fontSize: '0.72rem',
+                              color: 'var(--text-secondary)',
+                              marginTop: '2px',
+                              lineHeight: 1.35
+                            }}>
+                              {lnk.description}
+                            </div>
+                          )}
+                          <div style={{
+                            fontSize: '0.68rem',
+                            color: 'var(--text-secondary)',
+                            marginTop: '3px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '8px',
+                            flexWrap: 'wrap'
+                          }}>
+                            <span style={{ fontFamily: 'monospace' }}>{getCleanDomain(lnk.url)}</span>
+                            {provenance && <span>• {provenance}</span>}
+                          </div>
+                        </div>
+                        <ExternalLink size={13} color="#a855f7" style={{ flexShrink: 0, marginTop: '2px' }} />
+                      </a>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

@@ -5016,6 +5016,15 @@ def confirm_resource_upload(req: ConfirmUploadRequest):
     )
     record["view_url"] = gcs_storage_service.generate_download_signed_url(req.blob_name, disposition="inline")
     record["download_url"] = gcs_storage_service.generate_download_signed_url(req.blob_name, disposition="attachment")
+
+    # Auto-extract links from newly uploaded PDF/PPTX decks in a non-blocking daemon thread
+    if _is_slide_or_pdf_resource(req.file_type or "", req.filename or ""):
+        threading.Thread(
+            target=_extract_links_for_uploaded_slide,
+            args=(clean_course, record),
+            daemon=True,
+        ).start()
+
     return {"status": "success", "resource": record}
 
 
@@ -5534,16 +5543,112 @@ def extract_course_readings(course_name: str, regenerate: bool = Query(False, de
         )
 
 
+_SLIDE_RESOURCE_TYPES = {"ppt", "pptx", "pdf", "slide", "slides"}
+_SLIDE_RESOURCE_EXTENSIONS = (".pptx", ".ppt", ".pdf")
+
+
+def _is_slide_or_pdf_resource(file_type: str, filename: str) -> bool:
+    """Return True when a resource represents a PowerPoint deck or PDF document."""
+    return (
+        (file_type or "").strip().lower() in _SLIDE_RESOURCE_TYPES
+        or (filename or "").strip().lower().endswith(_SLIDE_RESOURCE_EXTENSIONS)
+    )
+
+
+def _save_deduped_mentioned_links(
+    clean_course: str,
+    candidates: List[Dict[str, Any]],
+    regenerate: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Persist only net-new deduplicated links for a course and return (saved_items, all_links)."""
+    from backend.mentioned_links_extractor import deduplicate_mentioned_links, mentioned_link_dedup_keys
+
+    existing = [] if regenerate else db_manager.get_course_mentioned_links(clean_course)
+    deduped_existing = deduplicate_mentioned_links(existing)
+    kept_existing_ids = {e.get("id") for e in deduped_existing if e.get("id") is not None}
+    for old_row in existing:
+        old_id = old_row.get("id")
+        if old_id is not None and old_id not in kept_existing_ids:
+            db_manager.delete_course_mentioned_link(old_id)
+
+    existing_url_keys = set()
+    existing_name_keys = set()
+    for e in deduped_existing:
+        uk, nk = mentioned_link_dedup_keys(e)
+        if uk:
+            existing_url_keys.add(uk)
+        if nk:
+            existing_name_keys.add(nk)
+
+    saved_items: List[Dict[str, Any]] = []
+    for item in candidates:
+        uk, nk = mentioned_link_dedup_keys(item)
+        if not uk or uk in existing_url_keys or (nk and nk in existing_name_keys):
+            continue
+        saved = db_manager.save_course_mentioned_link(clean_course, item)
+        saved_items.append(saved)
+        existing_url_keys.add(uk)
+        if nk:
+            existing_name_keys.add(nk)
+
+    all_links = deduplicate_mentioned_links(db_manager.get_course_mentioned_links(clean_course))
+    return saved_items, all_links
+
+
+def _extract_links_for_uploaded_slide(course_name: str, resource_record: Dict[str, Any]) -> None:
+    """Background worker that extracts and persists external links immediately after a slide/PDF upload."""
+    from backend.mentioned_links_extractor import extract_mentioned_links
+
+    blob_name = resource_record.get("blob_name") or resource_record.get("gcs_blob_name")
+    fname = str(resource_record.get("filename") or resource_record.get("title") or "")
+    title_res = str(resource_record.get("title") or fname)
+    video_id = str(resource_record.get("video_id") or "").strip()
+    if not blob_name:
+        return
+    try:
+        clean_course = db_manager.resolve_course_canonical_name((course_name or "").strip())
+        raw_bytes = gcs_storage_service.get_blob_bytes(blob_name)
+        if not raw_bytes:
+            return
+        parsed_slides = parse_slide_document(raw_bytes, filename=fname)
+        if not parsed_slides:
+            return
+        slide_decks = [{
+            "title": title_res,
+            "filename": fname,
+            "video_id": video_id,
+            "slides": parsed_slides,
+        }]
+        candidates = extract_mentioned_links(clean_course, lectures=[], slides_text="", slide_decks=slide_decks)
+        saved_items, _ = _save_deduped_mentioned_links(clean_course, candidates, regenerate=False)
+        logger.info(
+            f"[MentionedLinks] Auto-extracted {len(saved_items)} new link(s) from uploaded deck "
+            f"'{title_res}' ({len(parsed_slides)} slides, video_id='{video_id or 'course'}')."
+        )
+    except Exception as exc:
+        logger.warning(f"[MentionedLinks] Background slide link extraction failed for '{fname}': {exc}")
+
+
 @app.get("/api/course/{course_name}/mentioned-links")
-def get_course_mentioned_links_endpoint(course_name: str):
-    """Retrieve extracted journals, research portals, datasets, and explore links for a course."""
+def get_course_mentioned_links_endpoint(
+    course_name: str,
+    video_id: Optional[str] = Query(None, description="Optional lecture video_id filter for per-lecture slide/transcript links"),
+):
+    """Retrieve extracted journals, papers, repos, datasets, and explore links for a course or specific lecture."""
     from backend.mentioned_links_extractor import deduplicate_mentioned_links
 
     clean_course = db_manager.resolve_course_canonical_name((course_name or "").strip())
     links = deduplicate_mentioned_links(db_manager.get_course_mentioned_links(clean_course))
+    clean_video_id = video_id.strip() if isinstance(video_id, str) else ""
+    if clean_video_id:
+        links = [
+            lnk for lnk in links
+            if str(lnk.get("source_video_id") or "").strip().lower() == clean_video_id.lower()
+        ]
     return {
         "status": "success",
         "course_name": clean_course,
+        "video_id": clean_video_id or None,
         "count": len(links),
         "links": links,
     }
@@ -5554,12 +5659,8 @@ def scan_course_mentioned_links_endpoint(
     course_name: str,
     regenerate: bool = Query(False, description="Clear existing mentioned links and re-scan all lectures/slides"),
 ):
-    """On-demand scan of course transcripts and slides for mentioned journals, portals, datasets, and explore links."""
-    from backend.mentioned_links_extractor import (
-        deduplicate_mentioned_links,
-        extract_mentioned_links,
-        mentioned_link_dedup_keys,
-    )
+    """On-demand scan of course transcripts and slides for mentioned journals, papers, repos, datasets, and explore links."""
+    from backend.mentioned_links_extractor import extract_mentioned_links
 
     t_scan = time.perf_counter()
     clean_course = db_manager.resolve_course_canonical_name((course_name or "").strip())
@@ -5609,20 +5710,30 @@ def scan_course_mentioned_links_endpoint(
                 "cues": cues,
             })
 
-    # 2. Gather slide text from uploaded course slide resources
+    # 2. Gather full untruncated slide decks (including embedded PDF/PPTX hyperlinks and video_id provenance)
     slides_text_parts: List[str] = []
+    slide_decks: List[Dict[str, Any]] = []
+    total_embedded_links = 0
     course_resources = db_manager.get_course_resources(clean_course) or []
     for res in course_resources:
         ftype = str(res.get("file_type") or "").lower()
         fname = str(res.get("filename") or res.get("title") or "")
         title_res = str(res.get("title") or fname)
+        video_id_res = str(res.get("video_id") or "").strip()
         blob_name = res.get("blob_name") or res.get("gcs_blob_name")
-        if blob_name and (ftype in ("ppt", "pptx", "pdf", "slide", "slides") or fname.lower().endswith((".pptx", ".ppt", ".pdf"))):
+        if blob_name and _is_slide_or_pdf_resource(ftype, fname):
             try:
                 raw_bytes = gcs_storage_service.get_blob_bytes(blob_name)
                 if raw_bytes:
                     parsed_slides = parse_slide_document(raw_bytes, filename=fname)
                     if parsed_slides:
+                        total_embedded_links += sum(len(s.get("links") or []) for s in parsed_slides)
+                        slide_decks.append({
+                            "title": title_res,
+                            "filename": fname,
+                            "video_id": video_id_res,
+                            "slides": parsed_slides,
+                        })
                         formatted_slides = format_slides_for_llm(parsed_slides, max_chars=12000)
                         if formatted_slides:
                             slides_text_parts.append(f"Deck '{title_res}':\n{formatted_slides}")
@@ -5630,38 +5741,19 @@ def scan_course_mentioned_links_endpoint(
                 logger.warning(f"[MentionedLinks] Slide parse skipped for '{fname}': {s_err}")
 
     slides_text = "\n\n".join(slides_text_parts)
-    candidates = extract_mentioned_links(clean_course, lectures_payload, slides_text)
-
-    existing = [] if regenerate else db_manager.get_course_mentioned_links(clean_course)
-    deduped_existing = deduplicate_mentioned_links(existing)
-    kept_existing_ids = {e.get("id") for e in deduped_existing if e.get("id") is not None}
-    for old_row in existing:
-        old_id = old_row.get("id")
-        if old_id is not None and old_id not in kept_existing_ids:
-            db_manager.delete_course_mentioned_link(old_id)
-
-    existing_url_keys = set()
-    existing_name_keys = set()
-    for e in deduped_existing:
-        uk, nk = mentioned_link_dedup_keys(e)
-        if uk:
-            existing_url_keys.add(uk)
-        if nk:
-            existing_name_keys.add(nk)
-
-    saved_items: List[Dict[str, Any]] = []
-    for item in candidates:
-        uk, nk = mentioned_link_dedup_keys(item)
-        if not uk or uk in existing_url_keys or (nk and nk in existing_name_keys):
-            continue
-        saved = db_manager.save_course_mentioned_link(clean_course, item)
-        saved_items.append(saved)
-        existing_url_keys.add(uk)
-        if nk:
-            existing_name_keys.add(nk)
-
-    all_links = deduplicate_mentioned_links(db_manager.get_course_mentioned_links(clean_course))
+    candidates = extract_mentioned_links(
+        clean_course,
+        lectures_payload,
+        slides_text=slides_text,
+        slide_decks=slide_decks,
+    )
+    saved_items, all_links = _save_deduped_mentioned_links(clean_course, candidates, regenerate=regenerate)
     response_time_ms = max(1, int(round((time.perf_counter() - t_scan) * 1000)))
+    logger.info(
+        f"[MentionedLinks] Course '{clean_course}' scan finished in {response_time_ms}ms: "
+        f"{len(lectures_payload)} lectures, {len(slide_decks)} slide decks ({total_embedded_links} embedded hyperlinks), "
+        f"{len(saved_items)} newly saved, {len(all_links)} total."
+    )
     return {
         "status": "success",
         "course_name": clean_course,

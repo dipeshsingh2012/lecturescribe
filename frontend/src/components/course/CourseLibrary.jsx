@@ -43,6 +43,16 @@ import {
 import { formatRelativeTime, formatBytes, getFileTypeBadge } from '../../utils/formatters';
 import { normalizeCourseSlug } from '../../utils/routing';
 import { API_BASE } from '../../utils/constants';
+import {
+  LINK_CATEGORY_ORDER,
+  LINK_CATEGORY_META,
+  getLinkTypeMeta,
+  getCleanDomain,
+  isSlideSourceLink,
+  formatLinkProvenance,
+  countLinksByCategory,
+  filterAndGroupLinks
+} from '../../utils/linkCategories';
 import LinkBehavior from '../common/LinkBehavior';
 import BookReaderModal from '../modals/BookReaderModal';
 import ResearchLiteratureModal from '../modals/ResearchLiteratureModal';
@@ -106,6 +116,9 @@ export default function CourseLibrary({
   const [scanningLinks, setScanningLinks] = useState(false);
   const [linksScanMsg, setLinksScanMsg] = useState('');
   const [linksScanTimeMs, setLinksScanTimeMs] = useState(null);
+  const [linkCategoryFilter, setLinkCategoryFilter] = useState('all');
+  const [linkGroupBy, setLinkGroupBy] = useState('category'); // 'category' | 'source' | 'flat'
+  const [linkSearchQuery, setLinkSearchQuery] = useState('');
 
   const [collapsedSections, setCollapsedSections] = useState(() => {
     try {
@@ -260,22 +273,13 @@ export default function CourseLibrary({
     }
   };
 
-  const getExploreLinkTypeBadge = (linkType) => {
-    const t = String(linkType || 'journal').toLowerCase();
-    if (t === 'journal') return { label: 'Journal', bg: 'rgba(168, 85, 247, 0.14)', color: '#a855f7', border: 'rgba(168, 85, 247, 0.3)' };
-    if (t === 'dataset') return { label: 'Dataset', bg: 'rgba(16, 185, 129, 0.14)', color: '#10b981', border: 'rgba(16, 185, 129, 0.3)' };
-    if (t === 'guideline') return { label: 'Guideline', bg: 'rgba(245, 158, 11, 0.14)', color: '#d97706', border: 'rgba(245, 158, 11, 0.3)' };
-    if (t === 'tool') return { label: 'Tool', bg: 'rgba(236, 72, 153, 0.14)', color: '#db2777', border: 'rgba(236, 72, 153, 0.3)' };
-    return { label: 'Research Portal', bg: 'rgba(59, 130, 246, 0.14)', color: '#3b82f6', border: 'rgba(59, 130, 246, 0.3)' };
-  };
-
-  const getCleanDomain = (rawUrl) => {
-    try {
-      return new URL(rawUrl).hostname.replace(/^www\./, '');
-    } catch {
-      return rawUrl || '';
-    }
-  };
+  const linkCategoryCounts = countLinksByCategory(mentionedLinks);
+  const groupedMentionedLinks = filterAndGroupLinks(mentionedLinks, {
+    categoryFilter: linkCategoryFilter,
+    searchQuery: linkSearchQuery,
+    groupBy: linkGroupBy
+  });
+  const totalVisibleLinks = groupedMentionedLinks.reduce((sum, g) => sum + g.items.length, 0);
   const exactCourseSlug =
     activeCourseData?.course_slug ||
     (activeCourseData?.course_name ? normalizeCourseSlug(activeCourseData.course_name) : normalizeCourseSlug(selectedCourse));
@@ -1442,135 +1446,286 @@ export default function CourseLibrary({
             </Button>
           </Paper>
         ) : (
-          <Box
-            sx={{
-              display: 'grid',
-              gridTemplateColumns: { xs: '1fr', sm: 'repeat(auto-fill, minmax(300px, 1fr))' },
-              gap: 2,
-              width: '100%'
-            }}
-          >
-            {mentionedLinks.map((lnk) => {
-              const badge = getExploreLinkTypeBadge(lnk.link_type);
-              const domain = getCleanDomain(lnk.url);
-              const lectureJumpHref = lnk.source_video_id
-                ? `/course/${courseSlugValue}/lecture/${lnk.source_video_id}${lnk.source_timestamp ? `?t=${encodeURIComponent(lnk.source_timestamp)}` : ''}`
-                : null;
-              return (
-                <Paper
-                  key={lnk.id || lnk.url}
-                  elevation={0}
-                  data-testid="mentioned-link-card"
-                  sx={{
-                    p: 2,
-                    borderRadius: 2.5,
-                    bgcolor: currentTheme.palette.cardBg,
-                    border: `1px solid ${currentTheme.palette.cardBorder}`,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    justifyContent: 'space-between',
-                    gap: 1.25,
-                    '&:hover': {
-                      borderColor: '#a855f7',
-                      boxShadow: currentTheme.palette.cardShadow
-                    }
-                  }}
-                >
-                  <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
-                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {/* Filter by Category + Group-By + Search Toolbar */}
+            <Box
+              sx={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 1.25,
+                p: 1.5,
+                borderRadius: 2.5,
+                bgcolor: currentTheme.palette.cardBg,
+                border: `1px solid ${currentTheme.palette.cardBorder}`
+              }}
+            >
+              <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+                  <Chip
+                    label={`All (${linkCategoryCounts.all})`}
+                    size="small"
+                    clickable
+                    onClick={() => setLinkCategoryFilter('all')}
+                    data-testid="link-filter-all"
+                    sx={{
+                      fontWeight: 700,
+                      fontSize: '0.72rem',
+                      bgcolor: linkCategoryFilter === 'all' ? '#7c3aed' : 'transparent',
+                      color: linkCategoryFilter === 'all' ? '#fff' : currentTheme.palette.textSecondary,
+                      border: `1px solid ${linkCategoryFilter === 'all' ? '#7c3aed' : currentTheme.palette.cardBorder}`
+                    }}
+                  />
+                  {LINK_CATEGORY_ORDER.filter((catKey) => linkCategoryCounts[catKey] > 0).map((catKey) => {
+                    const meta = LINK_CATEGORY_META[catKey];
+                    const isSelected = linkCategoryFilter === catKey;
+                    return (
                       <Chip
-                        label={badge.label}
+                        key={catKey}
+                        label={`${meta.label} (${linkCategoryCounts[catKey]})`}
                         size="small"
+                        clickable
+                        onClick={() => setLinkCategoryFilter(catKey)}
+                        data-testid={`link-filter-${catKey}`}
                         sx={{
-                          height: 20,
-                          fontSize: '0.68rem',
                           fontWeight: 700,
-                          bgcolor: badge.bg,
-                          color: badge.color,
-                          border: `1px solid ${badge.border}`
+                          fontSize: '0.72rem',
+                          bgcolor: isSelected ? meta.color : meta.bg,
+                          color: isSelected ? '#fff' : meta.color,
+                          border: `1px solid ${meta.border}`
                         }}
                       />
-                      <Typography variant="caption" sx={{ color: currentTheme.palette.textSecondary, fontFamily: 'monospace', fontSize: '0.7rem' }}>
-                        {domain}
-                      </Typography>
-                    </Box>
+                    );
+                  })}
+                </Box>
 
-                    <Typography variant="subtitle2" sx={{ fontWeight: 800, color: currentTheme.palette.textPrimary, lineHeight: 1.35 }}>
-                      {lnk.name}
-                    </Typography>
-
-                    {lnk.description && (
-                      <Typography variant="caption" sx={{ color: currentTheme.palette.textSecondary, lineHeight: 1.45 }}>
-                        {lnk.description}
-                      </Typography>
-                    )}
-
-                    {(lnk.source_lecture_title || lnk.source_timestamp) && (
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.6, flexWrap: 'wrap', mt: 0.25 }}>
-                        {lectureJumpHref ? (
-                          <Button
-                            component={LinkBehavior}
-                            href={lectureJumpHref}
-                            size="small"
-                            variant="text"
-                            startIcon={<Video size={12} />}
-                            sx={{
-                              p: 0,
-                              minWidth: 0,
-                              textTransform: 'none',
-                              fontSize: '0.7rem',
-                              fontWeight: 600,
-                              color: currentTheme.palette.primary,
-                              '&:hover': { textDecoration: 'underline', bgcolor: 'transparent' }
-                            }}
-                          >
-                            {lnk.source_lecture_title || 'Lecture'}{lnk.source_timestamp ? ` @ ${lnk.source_timestamp}` : ''}
-                          </Button>
-                        ) : (
-                          <Typography variant="caption" sx={{ color: currentTheme.palette.textSecondary, fontSize: '0.7rem' }}>
-                            Source: {lnk.source_lecture_title}
-                          </Typography>
-                        )}
-                      </Box>
-                    )}
-                  </Box>
-
-                  <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', pt: 1, borderTop: `1px solid ${currentTheme.palette.cardBorder}` }}>
-                    <Button
-                      component="a"
-                      href={lnk.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      variant="contained"
-                      size="small"
-                      endIcon={<ExternalLink size={13} />}
-                      sx={{
-                        textTransform: 'none',
-                        fontWeight: 700,
-                        fontSize: '0.74rem',
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                  <TextField
+                    size="small"
+                    placeholder="Filter links or decks..."
+                    value={linkSearchQuery}
+                    onChange={(e) => setLinkSearchQuery(e.target.value)}
+                    inputProps={{ 'aria-label': 'Filter extracted links' }}
+                    sx={{
+                      width: { xs: '100%', sm: 190 },
+                      '& .MuiOutlinedInput-root': {
+                        fontSize: '0.76rem',
                         borderRadius: 2,
-                        bgcolor: '#7c3aed',
-                        color: '#fff',
-                        boxShadow: 'none',
-                        '&:hover': { bgcolor: '#6d28d9', boxShadow: 'none' }
-                      }}
-                    >
-                      Explore
-                    </Button>
-                    <Tooltip title="Remove link">
-                      <IconButton
+                        height: 30,
+                        color: currentTheme.palette.textPrimary
+                      }
+                    }}
+                  />
+                  <Box
+                    sx={{
+                      display: 'inline-flex',
+                      borderRadius: 2,
+                      border: `1px solid ${currentTheme.palette.cardBorder}`,
+                      overflow: 'hidden'
+                    }}
+                  >
+                    {[
+                      { id: 'category', label: 'By Type' },
+                      { id: 'source', label: 'By Deck' },
+                      { id: 'flat', label: 'All' }
+                    ].map((opt) => (
+                      <Button
+                        key={opt.id}
                         size="small"
-                        aria-label={`Remove ${lnk.name}`}
-                        onClick={() => handleDeleteMentionedLink(lnk.id)}
-                        sx={{ color: currentTheme.palette.textSecondary, '&:hover': { color: '#ef4444' } }}
+                        onClick={() => setLinkGroupBy(opt.id)}
+                        data-testid={`link-group-${opt.id}`}
+                        sx={{
+                          minWidth: 'auto',
+                          px: 1.1,
+                          py: 0.35,
+                          fontSize: '0.7rem',
+                          fontWeight: 700,
+                          textTransform: 'none',
+                          borderRadius: 0,
+                          bgcolor: linkGroupBy === opt.id ? 'rgba(124, 58, 237, 0.18)' : 'transparent',
+                          color: linkGroupBy === opt.id ? '#a855f7' : currentTheme.palette.textSecondary
+                        }}
                       >
-                        <Trash2 size={14} />
-                      </IconButton>
-                    </Tooltip>
+                        {opt.label}
+                      </Button>
+                    ))}
                   </Box>
-                </Paper>
-              );
-            })}
+                </Box>
+              </Box>
+            </Box>
+
+            {totalVisibleLinks === 0 ? (
+              <Paper
+                elevation={0}
+                sx={{
+                  p: 3,
+                  textAlign: 'center',
+                  borderRadius: 2.5,
+                  bgcolor: currentTheme.palette.cardBg,
+                  border: `1px dashed ${currentTheme.palette.cardBorder}`
+                }}
+              >
+                <Typography variant="body2" sx={{ color: currentTheme.palette.textSecondary }}>
+                  No links match the current filter.
+                </Typography>
+              </Paper>
+            ) : (
+              groupedMentionedLinks.map((group) => (
+                <Box key={group.key} data-testid={`link-group-section-${group.key}`} sx={{ display: 'flex', flexDirection: 'column', gap: 1.25 }}>
+                  {linkGroupBy !== 'flat' && (
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                      <Typography variant="subtitle2" sx={{ fontWeight: 800, color: currentTheme.palette.textPrimary, fontSize: '0.86rem' }}>
+                        {group.label}
+                      </Typography>
+                      <Chip
+                        label={group.items.length}
+                        size="small"
+                        sx={{
+                          height: 18,
+                          fontSize: '0.68rem',
+                          fontWeight: 700,
+                          bgcolor: group.meta ? group.meta.bg : 'rgba(168, 85, 247, 0.12)',
+                          color: group.meta ? group.meta.color : '#a855f7'
+                        }}
+                      />
+                    </Box>
+                  )}
+
+                  <Box
+                    sx={{
+                      display: 'grid',
+                      gridTemplateColumns: { xs: '1fr', sm: 'repeat(auto-fill, minmax(300px, 1fr))' },
+                      gap: 2,
+                      width: '100%'
+                    }}
+                  >
+                    {group.items.map((lnk) => {
+                      const badge = getLinkTypeMeta(lnk.link_type);
+                      const domain = getCleanDomain(lnk.url);
+                      const isSlide = isSlideSourceLink(lnk);
+                      const provenanceLabel = formatLinkProvenance(lnk);
+                      const lectureJumpHref = lnk.source_video_id
+                        ? `/course/${courseSlugValue}/lecture/${lnk.source_video_id}${!isSlide && lnk.source_timestamp ? `?t=${encodeURIComponent(lnk.source_timestamp)}` : ''}`
+                        : null;
+                      return (
+                        <Paper
+                          key={lnk.id || lnk.url}
+                          elevation={0}
+                          data-testid="mentioned-link-card"
+                          sx={{
+                            p: 2,
+                            borderRadius: 2.5,
+                            bgcolor: currentTheme.palette.cardBg,
+                            border: `1px solid ${currentTheme.palette.cardBorder}`,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            justifyContent: 'space-between',
+                            gap: 1.25,
+                            '&:hover': {
+                              borderColor: badge.color,
+                              boxShadow: currentTheme.palette.cardShadow
+                            }
+                          }}
+                        >
+                          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
+                            <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
+                              <Chip
+                                label={badge.label}
+                                size="small"
+                                sx={{
+                                  height: 20,
+                                  fontSize: '0.68rem',
+                                  fontWeight: 700,
+                                  bgcolor: badge.bg,
+                                  color: badge.color,
+                                  border: `1px solid ${badge.border}`
+                                }}
+                              />
+                              <Typography variant="caption" sx={{ color: currentTheme.palette.textSecondary, fontFamily: 'monospace', fontSize: '0.7rem' }}>
+                                {domain}
+                              </Typography>
+                            </Box>
+
+                            <Typography variant="subtitle2" sx={{ fontWeight: 800, color: currentTheme.palette.textPrimary, lineHeight: 1.35 }}>
+                              {lnk.name}
+                            </Typography>
+
+                            {lnk.description && (
+                              <Typography variant="caption" sx={{ color: currentTheme.palette.textSecondary, lineHeight: 1.45 }}>
+                                {lnk.description}
+                              </Typography>
+                            )}
+
+                            {provenanceLabel && (
+                              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.6, flexWrap: 'wrap', mt: 0.25 }}>
+                                {lectureJumpHref ? (
+                                  <Button
+                                    component={LinkBehavior}
+                                    href={lectureJumpHref}
+                                    size="small"
+                                    variant="text"
+                                    startIcon={isSlide ? <FileText size={12} /> : <Video size={12} />}
+                                    sx={{
+                                      p: 0,
+                                      minWidth: 0,
+                                      textTransform: 'none',
+                                      fontSize: '0.7rem',
+                                      fontWeight: 600,
+                                      color: currentTheme.palette.primary,
+                                      '&:hover': { textDecoration: 'underline', bgcolor: 'transparent' }
+                                    }}
+                                  >
+                                    {provenanceLabel}
+                                  </Button>
+                                ) : (
+                                  <Typography variant="caption" sx={{ color: currentTheme.palette.textSecondary, fontSize: '0.7rem', display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
+                                    <FileText size={11} />
+                                    {provenanceLabel}
+                                  </Typography>
+                                )}
+                              </Box>
+                            )}
+                          </Box>
+
+                          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', pt: 1, borderTop: `1px solid ${currentTheme.palette.cardBorder}` }}>
+                            <Button
+                              component="a"
+                              href={lnk.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              variant="contained"
+                              size="small"
+                              endIcon={<ExternalLink size={13} />}
+                              sx={{
+                                textTransform: 'none',
+                                fontWeight: 700,
+                                fontSize: '0.74rem',
+                                borderRadius: 2,
+                                bgcolor: '#7c3aed',
+                                color: '#fff',
+                                boxShadow: 'none',
+                                '&:hover': { bgcolor: '#6d28d9', boxShadow: 'none' }
+                              }}
+                            >
+                              Explore
+                            </Button>
+                            <Tooltip title="Remove link">
+                              <IconButton
+                                size="small"
+                                aria-label={`Remove ${lnk.name}`}
+                                onClick={() => handleDeleteMentionedLink(lnk.id)}
+                                sx={{ color: currentTheme.palette.textSecondary, '&:hover': { color: '#ef4444' } }}
+                              >
+                                <Trash2 size={14} />
+                              </IconButton>
+                            </Tooltip>
+                          </Box>
+                        </Paper>
+                      );
+                    })}
+                  </Box>
+                </Box>
+              ))
+            )}
           </Box>
         ))}
       </Box>

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Box,
   Paper,
@@ -42,13 +42,15 @@ import {
 } from 'lucide-react';
 import { formatRelativeTime, formatBytes, getFileTypeBadge } from '../../utils/formatters';
 import { normalizeCourseSlug } from '../../utils/routing';
+import { API_BASE } from '../../utils/constants';
+import LinkBehavior from '../common/LinkBehavior';
 import BookReaderModal from '../modals/BookReaderModal';
 import ResearchLiteratureModal from '../modals/ResearchLiteratureModal';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
 import MathRenderer from '../common/MathRenderer';
 import useResourceRename from '../../hooks/useResourceRename';
 
-const DEFAULT_SECTION_ORDER = ['slides', 'books'];
+const DEFAULT_SECTION_ORDER = ['slides', 'books', 'links'];
 
 export default function CourseLibrary({
   courseResourcesLoading = false,
@@ -98,12 +100,19 @@ export default function CourseLibrary({
   const [activeReaderBook, setActiveReaderBook] = useState(null);
   const [refreshingReadingId, setRefreshingReadingId] = useState(null);
 
+  // Standalone "Journals & Explore Links" state
+  const [mentionedLinks, setMentionedLinks] = useState([]);
+  const [mentionedLinksLoading, setMentionedLinksLoading] = useState(false);
+  const [scanningLinks, setScanningLinks] = useState(false);
+  const [linksScanMsg, setLinksScanMsg] = useState('');
+  const [linksScanTimeMs, setLinksScanTimeMs] = useState(null);
+
   const [collapsedSections, setCollapsedSections] = useState(() => {
     try {
       const saved = typeof window !== 'undefined' ? window.localStorage.getItem('lecturescribe_library_collapsed') : null;
-      return saved ? JSON.parse(saved) : { slides: false, books: false };
+      return saved ? { slides: false, books: false, links: false, ...JSON.parse(saved) } : { slides: false, books: false, links: false };
     } catch {
-      return { slides: false, books: false };
+      return { slides: false, books: false, links: false };
     }
   });
 
@@ -112,8 +121,11 @@ export default function CourseLibrary({
       const saved = typeof window !== 'undefined' ? window.localStorage.getItem('lecturescribe_library_order') : null;
       const parsed = saved ? JSON.parse(saved) : null;
       if (Array.isArray(parsed)) {
-        const filtered = parsed.filter((k) => k === 'slides' || k === 'books');
-        if (filtered.length === 2) return filtered;
+        const filtered = parsed.filter((k) => k === 'slides' || k === 'books' || k === 'links');
+        for (const reqKey of DEFAULT_SECTION_ORDER) {
+          if (!filtered.includes(reqKey)) filtered.push(reqKey);
+        }
+        if (filtered.length === DEFAULT_SECTION_ORDER.length) return filtered;
       }
     } catch {
       // ignore
@@ -176,6 +188,94 @@ export default function CourseLibrary({
   };
 
   const courseDisplayName = activeCourseData?.course_name || selectedCourse || 'Course Library';
+  const courseSlugValue = activeCourseData?.course_slug || normalizeCourseSlug(courseDisplayName);
+
+  const fetchMentionedLinks = useCallback(async () => {
+    if (!courseDisplayName || courseDisplayName === 'Course Library') return;
+    setMentionedLinksLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseDisplayName)}/mentioned-links`);
+      if (res && res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.links)) {
+          setMentionedLinks(data.links);
+        }
+      }
+    } catch {
+      // Non-blocking
+    } finally {
+      setMentionedLinksLoading(false);
+    }
+  }, [courseDisplayName]);
+
+  useEffect(() => {
+    fetchMentionedLinks();
+  }, [fetchMentionedLinks]);
+
+  const handleScanMentionedLinks = async (regenerate = false) => {
+    if (!courseDisplayName || courseDisplayName === 'Course Library' || scanningLinks) return;
+    setScanningLinks(true);
+    setLinksScanMsg('');
+    setLinksScanTimeMs(null);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/course/${encodeURIComponent(courseDisplayName)}/mentioned-links/scan?regenerate=${regenerate ? 'true' : 'false'}`,
+        { method: 'POST' }
+      );
+      if (res && res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.links)) {
+          setMentionedLinks(data.links);
+        }
+        if (typeof data?.response_time_ms === 'number') {
+          setLinksScanTimeMs(data.response_time_ms);
+        }
+        const added = data?.newly_extracted_count || 0;
+        const total = data?.count || 0;
+        setLinksScanMsg(
+          regenerate
+            ? `Rescan complete! Found ${total} journal & explore ${total === 1 ? 'link' : 'links'}.`
+            : (added > 0
+              ? `Found ${added} new ${added === 1 ? 'link' : 'links'} (${total} total).`
+              : `Up to date (${total} ${total === 1 ? 'link' : 'links'} found).`)
+        );
+        setTimeout(() => setLinksScanMsg(''), 6000);
+      }
+    } catch {
+      // Non-blocking
+    } finally {
+      setScanningLinks(false);
+    }
+  };
+
+  const handleDeleteMentionedLink = async (linkId) => {
+    if (!linkId) return;
+    setMentionedLinks((prev) => prev.filter((item) => item.id !== linkId));
+    try {
+      await fetch(`${API_BASE}/api/course/mentioned-links/${encodeURIComponent(linkId)}`, {
+        method: 'DELETE'
+      });
+    } catch {
+      // Non-blocking
+    }
+  };
+
+  const getExploreLinkTypeBadge = (linkType) => {
+    const t = String(linkType || 'journal').toLowerCase();
+    if (t === 'journal') return { label: 'Journal', bg: 'rgba(168, 85, 247, 0.14)', color: '#a855f7', border: 'rgba(168, 85, 247, 0.3)' };
+    if (t === 'dataset') return { label: 'Dataset', bg: 'rgba(16, 185, 129, 0.14)', color: '#10b981', border: 'rgba(16, 185, 129, 0.3)' };
+    if (t === 'guideline') return { label: 'Guideline', bg: 'rgba(245, 158, 11, 0.14)', color: '#d97706', border: 'rgba(245, 158, 11, 0.3)' };
+    if (t === 'tool') return { label: 'Tool', bg: 'rgba(236, 72, 153, 0.14)', color: '#db2777', border: 'rgba(236, 72, 153, 0.3)' };
+    return { label: 'Research Portal', bg: 'rgba(59, 130, 246, 0.14)', color: '#3b82f6', border: 'rgba(59, 130, 246, 0.3)' };
+  };
+
+  const getCleanDomain = (rawUrl) => {
+    try {
+      return new URL(rawUrl).hostname.replace(/^www\./, '');
+    } catch {
+      return rawUrl || '';
+    }
+  };
   const exactCourseSlug =
     activeCourseData?.course_slug ||
     (activeCourseData?.course_name ? normalizeCourseSlug(activeCourseData.course_name) : normalizeCourseSlug(selectedCourse));
@@ -237,13 +337,30 @@ export default function CourseLibrary({
     setWebSearchLoading(false);
   };
 
-  const getReadingCategoryBadge = (cat) => {
+  const [readingFilter, setReadingFilter] = useState('all'); // 'all' | 'books' | 'journals'
+
+  const isJournalReading = (item) => {
+    const rt = String(item?.reading_type || '').toLowerCase();
+    const cat = String(item?.category || '').toLowerCase();
+    return rt === 'journal' || rt === 'paper' || cat.includes('journal') || cat.includes('paper');
+  };
+
+  const filteredReadings = courseReadings.filter((item) => {
+    if (readingFilter === 'journals') return isJournalReading(item);
+    if (readingFilter === 'books') return !isJournalReading(item);
+    return true;
+  });
+  const journalReadingsCount = courseReadings.filter(isJournalReading).length;
+  const bookReadingsCount = courseReadings.length - journalReadingsCount;
+
+  const getReadingCategoryBadge = (cat, readingType = '') => {
     const c = (cat || 'recommended').toLowerCase();
+    const rt = (readingType || '').toLowerCase();
+    if (rt === 'journal' || rt === 'paper' || c.includes('journal') || c.includes('paper')) {
+      return { label: 'Journal / Paper', bg: 'rgba(168, 85, 247, 0.15)', color: '#a855f7', border: 'rgba(168, 85, 247, 0.3)' };
+    }
     if (c.includes('primary') || c.includes('textbook')) {
       return { label: 'Primary Textbook', bg: 'rgba(59, 130, 246, 0.15)', color: '#3b82f6', border: 'rgba(59, 130, 246, 0.3)' };
-    }
-    if (c.includes('journal') || c.includes('paper')) {
-      return { label: 'Journal / Paper', bg: 'rgba(168, 85, 247, 0.15)', color: '#a855f7', border: 'rgba(168, 85, 247, 0.3)' };
     }
     return { label: 'Reference / Reading', bg: 'rgba(16, 185, 129, 0.15)', color: '#10b981', border: 'rgba(16, 185, 129, 0.3)' };
   };
@@ -799,7 +916,7 @@ export default function CourseLibrary({
                     '&:hover': { bgcolor: currentTheme.palette.primaryHover }
                   }}
                 >
-                  Scan & Extract Books
+                  Scan & Extract Books & Journals
                 </Button>
               )}
               <Button
@@ -827,18 +944,48 @@ export default function CourseLibrary({
             </Box>
           </Paper>
         ) : (
-          <Box sx={{
-            display: 'grid',
-            gridTemplateColumns: {
-              xs: '1fr',
-              sm: 'repeat(auto-fill, minmax(320px, 1fr))'
-            },
-            gap: 2.5,
-            width: '100%',
-            minWidth: 0
-          }}>
-            {courseReadings.map((book) => {
-              const catBadge = getReadingCategoryBadge(book.category);
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, width: '100%' }}>
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+              <Chip
+                label={`All (${courseReadings.length})`}
+                size="small"
+                clickable
+                onClick={() => setReadingFilter('all')}
+                color={readingFilter === 'all' ? 'primary' : 'default'}
+                variant={readingFilter === 'all' ? 'filled' : 'outlined'}
+                sx={{ fontWeight: 700, fontSize: '0.74rem' }}
+              />
+              <Chip
+                label={`Books & Textbooks (${bookReadingsCount})`}
+                size="small"
+                clickable
+                onClick={() => setReadingFilter('books')}
+                color={readingFilter === 'books' ? 'primary' : 'default'}
+                variant={readingFilter === 'books' ? 'filled' : 'outlined'}
+                sx={{ fontWeight: 700, fontSize: '0.74rem' }}
+              />
+              <Chip
+                label={`Journal References (${journalReadingsCount})`}
+                size="small"
+                clickable
+                onClick={() => setReadingFilter('journals')}
+                color={readingFilter === 'journals' ? 'secondary' : 'default'}
+                variant={readingFilter === 'journals' ? 'filled' : 'outlined'}
+                sx={{ fontWeight: 700, fontSize: '0.74rem' }}
+              />
+            </Box>
+            <Box sx={{
+              display: 'grid',
+              gridTemplateColumns: {
+                xs: '1fr',
+                sm: 'repeat(auto-fill, minmax(320px, 1fr))'
+              },
+              gap: 2.5,
+              width: '100%',
+              minWidth: 0
+            }}>
+            {filteredReadings.map((book) => {
+              const catBadge = getReadingCategoryBadge(book.category, book.reading_type);
               return (
                 <Paper
                   key={book.id}
@@ -1056,7 +1203,7 @@ export default function CourseLibrary({
                           }
                         }}
                       >
-                        Read Book
+                        {isJournalReading(book) ? 'Read Paper' : 'Read Book'}
                       </Button>
 
                       <Button
@@ -1118,6 +1265,308 @@ export default function CourseLibrary({
                         </Tooltip>
                       )}
                     </Box>
+                  </Box>
+                </Paper>
+              );
+            })}
+            </Box>
+          </Box>
+        ))}
+      </Box>
+    ),
+    links: (
+      /* ========================================================================= */
+      /* SECTION 3: JOURNALS & EXPLORE LINKS (STANDALONE FEATURE) */
+      /* ========================================================================= */
+      <Box key="links" data-testid="library-section-links" sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1.5 }}>
+          <Box
+            component="button"
+            type="button"
+            onClick={() => toggleSectionCollapse('links')}
+            data-testid="toggle-section-links"
+            aria-expanded={!collapsedSections.links}
+            sx={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 1.2,
+              background: 'none',
+              border: 'none',
+              p: 0,
+              cursor: 'pointer',
+              textAlign: 'left',
+              '&:hover': { opacity: 0.85 }
+            }}
+          >
+            {collapsedSections.links ? <ChevronRight size={18} color={currentTheme.palette.textSecondary} /> : <ChevronDown size={18} color={currentTheme.palette.textSecondary} />}
+            <Globe size={20} color="#a855f7" />
+            <Typography variant="h6" sx={{ fontWeight: 800, color: currentTheme.palette.textPrimary, fontSize: '1.08rem' }}>
+              Journals &amp; Explore Links
+            </Typography>
+            <Chip
+              label={`${mentionedLinks.length} ${mentionedLinks.length === 1 ? 'link' : 'links'}`}
+              size="small"
+              sx={{
+                fontWeight: 700,
+                fontSize: '0.72rem',
+                bgcolor: 'rgba(168, 85, 247, 0.12)',
+                color: '#a855f7',
+                border: '1px solid rgba(168, 85, 247, 0.25)'
+              }}
+            />
+          </Box>
+
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+            {renderSectionOrderControls('links')}
+            <Button
+              size="small"
+              variant="text"
+              onClick={() => toggleSectionCollapse('links')}
+              sx={{ textTransform: 'none', fontSize: '0.72rem', fontWeight: 600, color: currentTheme.palette.textSecondary, minWidth: 'auto', px: 1 }}
+            >
+              {collapsedSections.links ? 'Expand' : 'Collapse'}
+            </Button>
+            <Button
+              variant="contained"
+              size="small"
+              disabled={scanningLinks}
+              onClick={() => handleScanMentionedLinks(false)}
+              startIcon={scanningLinks ? <CircularProgress size={13} color="inherit" /> : <Sparkles size={14} />}
+              sx={{
+                bgcolor: '#7c3aed',
+                color: '#fff',
+                fontWeight: 700,
+                textTransform: 'none',
+                borderRadius: 2,
+                px: 1.6,
+                fontSize: '0.76rem',
+                '&:hover': { bgcolor: '#6d28d9' }
+              }}
+            >
+              {scanningLinks ? 'Scanning...' : 'Scan Lectures for Links'}
+            </Button>
+            {mentionedLinks.length > 0 && (
+              <Tooltip title="Clear and re-scan all course transcripts and slides">
+                <span>
+                  <Button
+                    variant="outlined"
+                    size="small"
+                    disabled={scanningLinks}
+                    onClick={() => handleScanMentionedLinks(true)}
+                    startIcon={<RotateCw size={13} />}
+                    sx={{
+                      textTransform: 'none',
+                      fontWeight: 600,
+                      fontSize: '0.74rem',
+                      borderRadius: 2,
+                      borderColor: currentTheme.palette.cardBorder,
+                      color: currentTheme.palette.textSecondary
+                    }}
+                  >
+                    Rescan
+                  </Button>
+                </span>
+              </Tooltip>
+            )}
+          </Box>
+        </Box>
+
+        {linksScanMsg && (
+          <Paper
+            elevation={0}
+            sx={{
+              p: 1.25,
+              px: 2,
+              borderRadius: 2,
+              bgcolor: 'rgba(168, 85, 247, 0.1)',
+              border: '1px solid rgba(168, 85, 247, 0.25)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 1,
+              flexWrap: 'wrap'
+            }}
+          >
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+              <CheckCircle size={15} color="#a855f7" />
+              <Typography variant="caption" sx={{ fontWeight: 700, color: currentTheme.palette.textPrimary }}>
+                {linksScanMsg}
+              </Typography>
+            </Box>
+            {linksScanTimeMs !== null && <ResponseTimeBadge ms={linksScanTimeMs} />}
+          </Paper>
+        )}
+
+        {!collapsedSections.links && (mentionedLinksLoading ? (
+          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', py: 4, gap: 1.5 }}>
+            <CircularProgress size={20} />
+            <Typography variant="body2" sx={{ color: currentTheme.palette.textSecondary }}>
+              Loading mentioned journals &amp; links...
+            </Typography>
+          </Box>
+        ) : mentionedLinks.length === 0 ? (
+          <Paper
+            elevation={0}
+            sx={{
+              p: 3.5,
+              textAlign: 'center',
+              borderRadius: 3,
+              bgcolor: currentTheme.palette.cardBg,
+              border: `1px dashed ${currentTheme.palette.cardBorder}`
+            }}
+          >
+            <Globe size={28} color="#a855f7" style={{ opacity: 0.75, marginBottom: 8 }} />
+            <Typography variant="subtitle2" sx={{ fontWeight: 700, color: currentTheme.palette.textPrimary, mb: 0.5 }}>
+              No journal or portal links scanned yet
+            </Typography>
+            <Typography variant="caption" sx={{ display: 'block', color: currentTheme.palette.textSecondary, maxWidth: 520, mx: 'auto', mb: 2 }}>
+              Scan lecture transcripts &amp; slides to extract journals (e.g., JAMA, NEJM, The Lancet, Nature Medicine), medical/AI portals (PubMed, ClinicalTrials.gov), and datasets mentioned by the professor to explore.
+            </Typography>
+            <Button
+              variant="contained"
+              size="small"
+              disabled={scanningLinks}
+              onClick={() => handleScanMentionedLinks(false)}
+              startIcon={scanningLinks ? <CircularProgress size={13} color="inherit" /> : <Sparkles size={14} />}
+              sx={{
+                bgcolor: '#7c3aed',
+                color: '#fff',
+                fontWeight: 700,
+                textTransform: 'none',
+                borderRadius: 2,
+                px: 2.5,
+                '&:hover': { bgcolor: '#6d28d9' }
+              }}
+            >
+              {scanningLinks ? 'Scanning Lectures...' : 'Scan Lectures for Links'}
+            </Button>
+          </Paper>
+        ) : (
+          <Box
+            sx={{
+              display: 'grid',
+              gridTemplateColumns: { xs: '1fr', sm: 'repeat(auto-fill, minmax(300px, 1fr))' },
+              gap: 2,
+              width: '100%'
+            }}
+          >
+            {mentionedLinks.map((lnk) => {
+              const badge = getExploreLinkTypeBadge(lnk.link_type);
+              const domain = getCleanDomain(lnk.url);
+              const lectureJumpHref = lnk.source_video_id
+                ? `/course/${courseSlugValue}/lecture/${lnk.source_video_id}${lnk.source_timestamp ? `?t=${encodeURIComponent(lnk.source_timestamp)}` : ''}`
+                : null;
+              return (
+                <Paper
+                  key={lnk.id || lnk.url}
+                  elevation={0}
+                  data-testid="mentioned-link-card"
+                  sx={{
+                    p: 2,
+                    borderRadius: 2.5,
+                    bgcolor: currentTheme.palette.cardBg,
+                    border: `1px solid ${currentTheme.palette.cardBorder}`,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                    gap: 1.25,
+                    '&:hover': {
+                      borderColor: '#a855f7',
+                      boxShadow: currentTheme.palette.cardShadow
+                    }
+                  }}
+                >
+                  <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
+                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
+                      <Chip
+                        label={badge.label}
+                        size="small"
+                        sx={{
+                          height: 20,
+                          fontSize: '0.68rem',
+                          fontWeight: 700,
+                          bgcolor: badge.bg,
+                          color: badge.color,
+                          border: `1px solid ${badge.border}`
+                        }}
+                      />
+                      <Typography variant="caption" sx={{ color: currentTheme.palette.textSecondary, fontFamily: 'monospace', fontSize: '0.7rem' }}>
+                        {domain}
+                      </Typography>
+                    </Box>
+
+                    <Typography variant="subtitle2" sx={{ fontWeight: 800, color: currentTheme.palette.textPrimary, lineHeight: 1.35 }}>
+                      {lnk.name}
+                    </Typography>
+
+                    {lnk.description && (
+                      <Typography variant="caption" sx={{ color: currentTheme.palette.textSecondary, lineHeight: 1.45 }}>
+                        {lnk.description}
+                      </Typography>
+                    )}
+
+                    {(lnk.source_lecture_title || lnk.source_timestamp) && (
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.6, flexWrap: 'wrap', mt: 0.25 }}>
+                        {lectureJumpHref ? (
+                          <Button
+                            component={LinkBehavior}
+                            href={lectureJumpHref}
+                            size="small"
+                            variant="text"
+                            startIcon={<Video size={12} />}
+                            sx={{
+                              p: 0,
+                              minWidth: 0,
+                              textTransform: 'none',
+                              fontSize: '0.7rem',
+                              fontWeight: 600,
+                              color: currentTheme.palette.primary,
+                              '&:hover': { textDecoration: 'underline', bgcolor: 'transparent' }
+                            }}
+                          >
+                            {lnk.source_lecture_title || 'Lecture'}{lnk.source_timestamp ? ` @ ${lnk.source_timestamp}` : ''}
+                          </Button>
+                        ) : (
+                          <Typography variant="caption" sx={{ color: currentTheme.palette.textSecondary, fontSize: '0.7rem' }}>
+                            Source: {lnk.source_lecture_title}
+                          </Typography>
+                        )}
+                      </Box>
+                    )}
+                  </Box>
+
+                  <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', pt: 1, borderTop: `1px solid ${currentTheme.palette.cardBorder}` }}>
+                    <Button
+                      component="a"
+                      href={lnk.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      variant="contained"
+                      size="small"
+                      endIcon={<ExternalLink size={13} />}
+                      sx={{
+                        textTransform: 'none',
+                        fontWeight: 700,
+                        fontSize: '0.74rem',
+                        borderRadius: 2,
+                        bgcolor: '#7c3aed',
+                        color: '#fff',
+                        boxShadow: 'none',
+                        '&:hover': { bgcolor: '#6d28d9', boxShadow: 'none' }
+                      }}
+                    >
+                      Explore
+                    </Button>
+                    <Tooltip title="Remove link">
+                      <IconButton
+                        size="small"
+                        aria-label={`Remove ${lnk.name}`}
+                        onClick={() => handleDeleteMentionedLink(lnk.id)}
+                        sx={{ color: currentTheme.palette.textSecondary, '&:hover': { color: '#ef4444' } }}
+                      >
+                        <Trash2 size={14} />
+                      </IconButton>
+                    </Tooltip>
                   </Box>
                 </Paper>
               );

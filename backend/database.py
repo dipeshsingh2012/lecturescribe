@@ -331,6 +331,7 @@ class RelationalDBManager:
         self._course_quiz_history_memory: List[Dict[str, Any]] = []
         self._course_quiz_explanations_memory: Dict[str, Dict[str, str]] = {}
         self._readings_memory_cache: List[Dict[str, Any]] = []
+        self._mentioned_links_memory_cache: List[Dict[str, Any]] = []
         self._progress_memory_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._annotations_memory_cache: List[Dict[str, Any]] = []
         self._notes_memory_cache: List[Dict[str, Any]] = []
@@ -830,6 +831,24 @@ class RelationalDBManager:
                         ALTER TABLE lecturescribe_resources ALTER COLUMN title TYPE TEXT;
                         ALTER TABLE lecturescribe_course_notes ALTER COLUMN title TYPE TEXT;
                         ALTER TABLE lecturescribe_course_quiz_history ALTER COLUMN quiz_id TYPE VARCHAR(255);
+
+                        CREATE TABLE IF NOT EXISTS lecturescribe_course_links (
+                            id SERIAL PRIMARY KEY,
+                            course_name VARCHAR(255) NOT NULL,
+                            course_slug VARCHAR(255),
+                            name TEXT NOT NULL,
+                            url TEXT NOT NULL,
+                            link_type VARCHAR(32) DEFAULT 'journal',
+                            description TEXT,
+                            source_video_id VARCHAR(128),
+                            source_lecture_title TEXT,
+                            source_timestamp VARCHAR(32),
+                            source_quote TEXT,
+                            source_type VARCHAR(32) DEFAULT 'transcript',
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_pg_course_links_course ON lecturescribe_course_links(course_name);
+                        CREATE INDEX IF NOT EXISTS idx_pg_course_links_slug ON lecturescribe_course_links(course_slug);
 
                         CREATE TABLE IF NOT EXISTS lecturescribe_predicted_quizzes (
                             id VARCHAR(64) PRIMARY KEY,
@@ -7467,6 +7486,168 @@ class RelationalDBManager:
             and r.get("course_name", "").lower() != slug_as_space.lower()
             and to_course_slug(r.get("course_name", "")) != slug_norm
         ]
+
+    # ------------------------------------------------------------------
+    # Mentioned Journals & Explore Links (Standalone Feature)
+    # ------------------------------------------------------------------
+
+    def get_course_mentioned_links(self, course_name: str) -> List[Dict[str, Any]]:
+        """Retrieve all extracted journals, portals, datasets, and explore links for a course."""
+        clean_course = (course_name or "").strip()
+        if not clean_course:
+            raise ValueError("course_name is required.")
+        slug_norm = to_course_slug(clean_course)
+        slug_as_space = clean_course.replace("-", " ")
+
+        conn = None
+        if HAS_PSYCOPG2 and self.postgres_url:
+            try:
+                conn = self._get_connection()
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        SELECT id, course_name, course_slug, name, url, link_type, description,
+                               source_video_id, source_lecture_title, source_timestamp,
+                               source_quote, source_type, created_at
+                        FROM lecturescribe_course_links
+                        WHERE LOWER(course_name) = LOWER(%s)
+                           OR LOWER(course_name) = LOWER(%s)
+                           OR course_slug = %s
+                           OR regexp_replace(LOWER(course_name), '[^a-z0-9]+', '-', 'g') = %s
+                        ORDER BY id ASC;
+                    """, (clean_course, slug_as_space, slug_norm, slug_norm))
+                    rows = cursor.fetchall()
+                    results = []
+                    for r in rows:
+                        item = dict(r)
+                        if isinstance(item.get("created_at"), (datetime.date, datetime.datetime)):
+                            item["created_at"] = item["created_at"].isoformat()
+                        results.append(item)
+                    return results
+            except Exception as e:
+                print(f"[PostgreSQL Notice] get_course_mentioned_links fallback: {e}")
+            finally:
+                if conn:
+                    conn.close()
+
+        return [
+            r for r in self._mentioned_links_memory_cache
+            if r.get("course_name", "").lower() == clean_course.lower()
+            or r.get("course_name", "").lower() == slug_as_space.lower()
+            or to_course_slug(r.get("course_name", "")) == slug_norm
+        ]
+
+    def save_course_mentioned_link(self, course_name: str, link: Dict[str, Any]) -> Dict[str, Any]:
+        """Insert a mentioned journal/portal link for a course."""
+        clean_course = (course_name or "").strip()
+        if not clean_course:
+            raise ValueError("course_name is required.")
+        slug_norm = to_course_slug(clean_course)
+        item = {
+            "id": len(self._mentioned_links_memory_cache) + 1,
+            "course_name": clean_course,
+            "course_slug": slug_norm,
+            "name": (link.get("name") or "").strip(),
+            "url": (link.get("url") or "").strip(),
+            "link_type": (link.get("link_type") or "journal").strip().lower(),
+            "description": (link.get("description") or "").strip(),
+            "source_video_id": (link.get("source_video_id") or "").strip(),
+            "source_lecture_title": (link.get("source_lecture_title") or "").strip(),
+            "source_timestamp": (link.get("source_timestamp") or "").strip(),
+            "source_quote": (link.get("source_quote") or "").strip(),
+            "source_type": (link.get("source_type") or "transcript").strip(),
+            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+
+        conn = None
+        if HAS_PSYCOPG2 and self.postgres_url:
+            try:
+                conn = self._get_connection()
+                with conn:
+                    with conn.cursor() as cursor:
+                        cursor.execute("""
+                            INSERT INTO lecturescribe_course_links (
+                                course_name, course_slug, name, url, link_type, description,
+                                source_video_id, source_lecture_title, source_timestamp,
+                                source_quote, source_type
+                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            RETURNING id, created_at;
+                        """, (
+                            item["course_name"], item["course_slug"], item["name"], item["url"],
+                            item["link_type"], item["description"], item["source_video_id"],
+                            item["source_lecture_title"], item["source_timestamp"],
+                            item["source_quote"], item["source_type"],
+                        ))
+                        row = cursor.fetchone()
+                        if row:
+                            item["id"] = row["id"]
+                            if isinstance(row.get("created_at"), (datetime.date, datetime.datetime)):
+                                item["created_at"] = row["created_at"].isoformat()
+                        return item
+            except Exception as e:
+                print(f"[PostgreSQL Notice] save_course_mentioned_link fallback: {e}")
+            finally:
+                if conn:
+                    conn.close()
+
+        self._mentioned_links_memory_cache.append(item)
+        return item
+
+    def delete_course_mentioned_link(self, link_id: int) -> bool:
+        """Delete a mentioned link by ID."""
+        conn = None
+        if HAS_PSYCOPG2 and self.postgres_url:
+            try:
+                conn = self._get_connection()
+                with conn:
+                    with conn.cursor() as cursor:
+                        cursor.execute("DELETE FROM lecturescribe_course_links WHERE id = %s;", (link_id,))
+                        return cursor.rowcount > 0
+            except Exception as e:
+                print(f"[PostgreSQL Notice] delete_course_mentioned_link fallback: {e}")
+            finally:
+                if conn:
+                    conn.close()
+
+        before = len(self._mentioned_links_memory_cache)
+        self._mentioned_links_memory_cache = [r for r in self._mentioned_links_memory_cache if r.get("id") != link_id]
+        return len(self._mentioned_links_memory_cache) < before
+
+    def clear_course_mentioned_links(self, course_name: str) -> bool:
+        """Clear all mentioned links for a course (used on regenerate=true)."""
+        clean_course = (course_name or "").strip()
+        if not clean_course:
+            return False
+        slug_norm = to_course_slug(clean_course)
+        slug_as_space = clean_course.replace("-", " ")
+
+        conn = None
+        if HAS_PSYCOPG2 and self.postgres_url:
+            try:
+                conn = self._get_connection()
+                with conn:
+                    with conn.cursor() as cursor:
+                        cursor.execute("""
+                            DELETE FROM lecturescribe_course_links
+                            WHERE LOWER(course_name) = LOWER(%s)
+                               OR LOWER(course_name) = LOWER(%s)
+                               OR course_slug = %s
+                               OR regexp_replace(LOWER(course_name), '[^a-z0-9]+', '-', 'g') = %s;
+                        """, (clean_course, slug_as_space, slug_norm, slug_norm))
+                return True
+            except Exception as e:
+                print(f"[PostgreSQL Notice] clear_course_mentioned_links fallback: {e}")
+            finally:
+                if conn:
+                    conn.close()
+
+        self._mentioned_links_memory_cache = [
+            r for r in self._mentioned_links_memory_cache
+            if r.get("course_name", "").lower() != clean_course.lower()
+            and r.get("course_name", "").lower() != slug_as_space.lower()
+            and to_course_slug(r.get("course_name", "")) != slug_norm
+        ]
+        return True
+
     def update_transcript_cue(self, video_id: str, cue_id: int, new_text: str) -> Optional[Dict[str, Any]]:
         """Update a single transcript cue, mark summaries outdated, and evict memory cache."""
         cleaned_text = (new_text or "").strip()

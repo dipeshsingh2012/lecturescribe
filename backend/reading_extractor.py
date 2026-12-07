@@ -1778,6 +1778,7 @@ def _merge_record_metadata(target: Dict[str, Any], incoming: Dict[str, Any]) -> 
             target["reader_type"] = incoming["reader_type"]
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Private async helper with zero callers anywhere in the repository.
 async def _impute_missing_abstract_openalex_async(client: httpx.AsyncClient, doi: str) -> Optional[str]:
     """
     Lightweight lookup in OpenAlex by canonical DOI to recover missing abstracts.
@@ -2412,6 +2413,7 @@ class SLMReranker:
 
         return bounded
 
+    # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Sync classmethod superseded by SLMReranker.rerank_async; zero callers in production or tests.
     @classmethod
     def rerank(
         cls,
@@ -2495,12 +2497,14 @@ def _adaptive_interleave(
     return combined[:limit]
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Superseded by _format_and_interleave; zero production callers (referenced only in test_literature_search.py).
 def _interleave_results(
     papers: List[Dict[str, Any]],
     books: List[Dict[str, Any]],
     limit: int
 ) -> List[Dict[str, Any]]:
     """Backward-compatible helper alias for standard balanced interleaving."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of _interleave_results in backend/reading_extractor.py")
     return _adaptive_interleave(papers, books, limit, query="")
 
 
@@ -2802,6 +2806,81 @@ def _parse_readings_json(raw_json_str: str) -> List[Dict[str, Any]]:
     return extracted
 
 
+def resolve_journal_article_reader(
+    title: str,
+    author: str = "",
+    doi: str = "",
+    journal: str = ""
+) -> Dict[str, Any]:
+    """
+    Resolve a peer-reviewed journal article or research paper using academic literature APIs
+    (Europe PMC / PubMed Central + Crossref + direct DOI) before falling back to book resolvers.
+    """
+    clean_title = (title or "").strip()
+    clean_author = (author or "").strip()
+    clean_doi = (doi or "").strip()
+    if clean_doi.lower().startswith("https://doi.org/"):
+        clean_doi = clean_doi[16:].strip()
+    elif clean_doi.lower().startswith("http://doi.org/"):
+        clean_doi = clean_doi[15:].strip()
+    elif clean_doi.lower().startswith("doi:"):
+        clean_doi = clean_doi[4:].strip()
+
+    if not clean_title and not clean_doi:
+        return {}
+
+    query = clean_doi or f"{clean_title} {clean_author}".strip()
+    logger.info(f"[ReadingExtractor] Resolving journal reference: title='{clean_title}', author='{clean_author}', doi='{clean_doi}'")
+
+    # 1. Europe PMC (provides direct open-access PMC full-text reader & biomedical journal coverage)
+    try:
+        epmc_hits = search_europe_pmc_papers(query, limit=2)
+        if epmc_hits:
+            best = epmc_hits[0]
+            return {
+                "matched_title": best.get("title") or clean_title,
+                "preview_url": best.get("preview_url") or (f"https://doi.org/{clean_doi}" if clean_doi else ""),
+                "embed_url": best.get("embed_url") or "",
+                "reader_type": best.get("reader_type") or "external",
+                "isbn": best.get("doi") or clean_doi,
+                "journal": best.get("journal") or journal,
+                "is_lending": False,
+            }
+    except Exception as e:
+        logger.debug(f"[ReadingExtractor] Europe PMC journal resolution error: {e}")
+
+    # 2. Crossref (authoritative DOI & journal metadata across all disciplines)
+    try:
+        cr_hits = search_crossref_papers(query, limit=2)
+        if cr_hits:
+            best = cr_hits[0]
+            return {
+                "matched_title": best.get("title") or clean_title,
+                "preview_url": best.get("preview_url") or (f"https://doi.org/{clean_doi}" if clean_doi else ""),
+                "embed_url": best.get("embed_url") or "",
+                "reader_type": best.get("reader_type") or "external",
+                "isbn": best.get("doi") or clean_doi,
+                "journal": best.get("journal") or journal,
+                "is_lending": False,
+            }
+    except Exception as e:
+        logger.debug(f"[ReadingExtractor] Crossref journal resolution error: {e}")
+
+    # 3. Direct DOI link fallback if DOI was explicitly extracted from slides/transcript
+    if clean_doi:
+        return {
+            "matched_title": clean_title,
+            "preview_url": f"https://doi.org/{clean_doi}",
+            "embed_url": "",
+            "reader_type": "external",
+            "isbn": clean_doi,
+            "journal": journal,
+            "is_lending": False,
+        }
+
+    return resolve_digital_book_reader(clean_title, clean_author)
+
+
 def extract_readings_with_llm(
     course_name: str,
     transcripts_summary: str,
@@ -2822,18 +2901,21 @@ def extract_readings_with_llm(
 
     system_prompt = (
         f"You are an expert academic curriculum assistant analyzing course materials for '{course_name}'. "
-        "Your task is to identify and extract any textbooks, reference books, ebooks, journal articles, "
-        "or academic papers explicitly mentioned, assigned, or recommended by the professor. "
-        "Look for book titles, authors, editions, syllabus readings, textbook slide references, and reading assignments.\n\n"
+        "Your task is to identify and extract ALL textbooks, reference books, ebooks, peer-reviewed journal articles, "
+        "clinical trials, conference papers, and academic references explicitly mentioned, cited, assigned, or listed in "
+        "lecture transcripts or slide decks (including 'References' slides, 'Author et al. (Year)' citations, DOIs, arXiv/PubMed IDs, "
+        "and journals such as NEJM, JAMA, Lancet, Nature, Science, BMJ, IEEE, NeurIPS, ICML, etc.).\n\n"
         "Return ONLY a valid JSON array of objects with the following keys:\n"
-        "- title: (string) Full book or article title\n"
-        "- author: (string) Author(s) or editor(s)\n"
-        "- edition: (string) Edition or publication year if stated, else ''\n"
+        "- title: (string) Full book, journal article, or paper title\n"
+        "- author: (string) Author(s) or editor(s) (e.g. 'Topol EJ' or 'Esteva et al.')\n"
+        "- edition: (string) Edition, journal name + year, or publication year if stated, else ''\n"
+        "- journal: (string) Journal or conference venue name if it is an article/paper, else ''\n"
+        "- doi: (string) DOI or arXiv/PMID identifier if present, else ''\n"
         "- reading_type: ('book' | 'ebook' | 'journal' | 'paper')\n"
-        "- category: ('primary_textbook' | 'reference' | 'supplementary')\n"
+        "- category: ('primary_textbook' | 'journal_article' | 'reference' | 'supplementary')\n"
         "- source_type: ('transcript' | 'slide_ppt' | 'syllabus')\n"
         "- source_context: (string) Specific context or timestamp/slide where mentioned\n\n"
-        "If no specific books or papers are mentioned, output an empty JSON array: []. "
+        "If no specific books, journal articles, or papers are mentioned, output an empty JSON array: []. "
         "Do not include any explanation or markdown formatting outside the JSON array."
     )
 

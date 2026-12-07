@@ -94,6 +94,7 @@ from backend.reading_extractor import (
     fetch_google_books_metadata,
     search_web_reading_links,
     resolve_digital_book_reader,
+    resolve_journal_article_reader,
     extract_readings_with_llm,
     search_academic_literature,
     search_academic_literature_async,
@@ -5442,12 +5443,31 @@ def extract_course_readings(course_name: str, regenerate: bool = Query(False, de
                 logger.debug(f"[ExtractReadings] Skipping already existing reading title: '{item.get('title')}'")
                 continue
 
-            # 4. Enrich via multi-source digital book resolver (Archive.org, OpenLibrary, OpenAccess PDF, Google Books)
-            logger.info(f"[ExtractReadings] Enriching digital book metadata for candidate: '{item.get('title')}' by '{item.get('author')}'...")
+            # 4. Enrich metadata: use academic journal/paper resolver for journal references, book resolver for books
+            reading_type = str(item.get("reading_type") or "book").strip().lower()
+            raw_cat = str(item.get("category") or "reference").strip().lower()
+            is_journal_ref = reading_type in ("journal", "paper") or "journal" in raw_cat or "paper" in raw_cat
+            if is_journal_ref and raw_cat not in ("journal_article", "journal", "paper"):
+                item["category"] = "journal_article"
+            if item.get("journal") and not item.get("edition"):
+                item["edition"] = item["journal"]
+
+            logger.info(
+                f"[ExtractReadings] Enriching {'journal reference' if is_journal_ref else 'digital book'} metadata "
+                f"for candidate: '{item.get('title')}' by '{item.get('author')}'..."
+            )
             try:
-                meta = resolve_digital_book_reader(item.get("title", ""), item.get("author", ""))
+                if is_journal_ref:
+                    meta = resolve_journal_article_reader(
+                        item.get("title", ""),
+                        item.get("author", ""),
+                        doi=item.get("doi", ""),
+                        journal=item.get("journal", ""),
+                    )
+                else:
+                    meta = resolve_digital_book_reader(item.get("title", ""), item.get("author", ""))
                 if meta:
-                    logger.debug(f"[ExtractReadings] Digital resolver matched '{meta.get('matched_title')}' (reader_type: {meta.get('reader_type')})")
+                    logger.debug(f"[ExtractReadings] Resolver matched '{meta.get('matched_title')}' (reader_type: {meta.get('reader_type')})")
                     if meta.get("cover_url"):
                         item["cover_url"] = meta["cover_url"]
                     if meta.get("preview_url"):
@@ -5458,10 +5478,12 @@ def extract_course_readings(course_name: str, regenerate: bool = Query(False, de
                         item["reader_type"] = meta["reader_type"]
                     if meta.get("isbn"):
                         item["isbn"] = meta["isbn"]
+                    if meta.get("journal") and not item.get("edition"):
+                        item["edition"] = meta["journal"]
                     if "is_lending" in meta:
                         item["is_lending"] = meta["is_lending"]
             except Exception as e:
-                logger.warning(f"[ExtractReadings] Digital reader resolution failed for '{item.get('title')}': {e}")
+                logger.warning(f"[ExtractReadings] Metadata resolution failed for '{item.get('title')}': {e}")
 
             try:
                 saved = db_manager.save_course_reading(cname, item)
@@ -5492,6 +5514,153 @@ def extract_course_readings(course_name: str, regenerate: bool = Query(False, de
             status_code=500,
             detail=f"Failed to extract course readings: {str(e)}"
         )
+
+
+@app.get("/api/course/{course_name}/mentioned-links")
+def get_course_mentioned_links_endpoint(course_name: str):
+    """Retrieve extracted journals, research portals, datasets, and explore links for a course."""
+    from backend.mentioned_links_extractor import deduplicate_mentioned_links
+
+    clean_course = db_manager.resolve_course_canonical_name((course_name or "").strip())
+    links = deduplicate_mentioned_links(db_manager.get_course_mentioned_links(clean_course))
+    return {
+        "status": "success",
+        "course_name": clean_course,
+        "count": len(links),
+        "links": links,
+    }
+
+
+@app.post("/api/course/{course_name}/mentioned-links/scan")
+def scan_course_mentioned_links_endpoint(
+    course_name: str,
+    regenerate: bool = Query(False, description="Clear existing mentioned links and re-scan all lectures/slides"),
+):
+    """On-demand scan of course transcripts and slides for mentioned journals, portals, datasets, and explore links."""
+    from backend.mentioned_links_extractor import (
+        deduplicate_mentioned_links,
+        extract_mentioned_links,
+        mentioned_link_dedup_keys,
+    )
+
+    t_scan = time.perf_counter()
+    clean_course = db_manager.resolve_course_canonical_name((course_name or "").strip())
+
+    if regenerate:
+        db_manager.clear_course_mentioned_links(clean_course)
+
+    # 1. Gather course lectures with full cues
+    slug_norm = to_course_slug(course_name)
+    course_vids: List[Dict[str, Any]] = []
+    if db_manager.postgres_url and db_manager._schema_initialized:
+        conn = None
+        try:
+            conn = db_manager._get_connection()
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    SELECT v.video_id, v.title
+                    FROM lecturescribe_videos v
+                    WHERE LOWER(v.course_name) = LOWER(%s)
+                       OR LOWER(v.course_name) = LOWER(%s)
+                       OR regexp_replace(LOWER(v.course_name), '[^a-z0-9]+', '-', 'g') = %s
+                    ORDER BY v.created_at ASC LIMIT 25;
+                """, (clean_course, (course_name or "").strip(), slug_norm))
+                course_vids = [dict(r) for r in (cursor.fetchall() or [])]
+        except Exception as db_err:
+            logger.warning(f"[MentionedLinks] DB course videos query error: {db_err}")
+        finally:
+            if conn:
+                conn.close()
+    elif hasattr(db_manager, "_memory_cache"):
+        for vid, vdata in db_manager._memory_cache.items():
+            vc = str(vdata.get("course_name") or "")
+            if vc.lower() == clean_course.lower() or to_course_slug(vc) == slug_norm:
+                course_vids.append({"video_id": vid, "title": vdata.get("title") or f"Lecture {vid}"})
+
+    lectures_payload: List[Dict[str, Any]] = []
+    for v in course_vids:
+        vid = str(v.get("video_id") or "")
+        if not vid:
+            continue
+        full = db_manager.get_saved_video(vid)
+        cues = (full or {}).get("cues") or []
+        if cues:
+            lectures_payload.append({
+                "video_id": vid,
+                "title": v.get("title") or (full or {}).get("title") or f"Lecture {vid}",
+                "cues": cues,
+            })
+
+    # 2. Gather slide text from uploaded course slide resources
+    slides_text_parts: List[str] = []
+    course_resources = db_manager.get_course_resources(clean_course) or []
+    for res in course_resources:
+        ftype = str(res.get("file_type") or "").lower()
+        fname = str(res.get("filename") or res.get("title") or "")
+        title_res = str(res.get("title") or fname)
+        blob_name = res.get("blob_name") or res.get("gcs_blob_name")
+        if blob_name and (ftype in ("ppt", "pptx", "pdf", "slide", "slides") or fname.lower().endswith((".pptx", ".ppt", ".pdf"))):
+            try:
+                raw_bytes = gcs_storage_service.get_blob_bytes(blob_name)
+                if raw_bytes:
+                    parsed_slides = parse_slide_document(raw_bytes, filename=fname)
+                    if parsed_slides:
+                        formatted_slides = format_slides_for_llm(parsed_slides, max_chars=12000)
+                        if formatted_slides:
+                            slides_text_parts.append(f"Deck '{title_res}':\n{formatted_slides}")
+            except Exception as s_err:
+                logger.warning(f"[MentionedLinks] Slide parse skipped for '{fname}': {s_err}")
+
+    slides_text = "\n\n".join(slides_text_parts)
+    candidates = extract_mentioned_links(clean_course, lectures_payload, slides_text)
+
+    existing = [] if regenerate else db_manager.get_course_mentioned_links(clean_course)
+    deduped_existing = deduplicate_mentioned_links(existing)
+    kept_existing_ids = {e.get("id") for e in deduped_existing if e.get("id") is not None}
+    for old_row in existing:
+        old_id = old_row.get("id")
+        if old_id is not None and old_id not in kept_existing_ids:
+            db_manager.delete_course_mentioned_link(old_id)
+
+    existing_url_keys = set()
+    existing_name_keys = set()
+    for e in deduped_existing:
+        uk, nk = mentioned_link_dedup_keys(e)
+        if uk:
+            existing_url_keys.add(uk)
+        if nk:
+            existing_name_keys.add(nk)
+
+    saved_items: List[Dict[str, Any]] = []
+    for item in candidates:
+        uk, nk = mentioned_link_dedup_keys(item)
+        if not uk or uk in existing_url_keys or (nk and nk in existing_name_keys):
+            continue
+        saved = db_manager.save_course_mentioned_link(clean_course, item)
+        saved_items.append(saved)
+        existing_url_keys.add(uk)
+        if nk:
+            existing_name_keys.add(nk)
+
+    all_links = deduplicate_mentioned_links(db_manager.get_course_mentioned_links(clean_course))
+    response_time_ms = max(1, int(round((time.perf_counter() - t_scan) * 1000)))
+    return {
+        "status": "success",
+        "course_name": clean_course,
+        "newly_extracted_count": len(saved_items),
+        "count": len(all_links),
+        "links": all_links,
+        "response_time_ms": response_time_ms,
+    }
+
+
+@app.delete("/api/course/mentioned-links/{link_id}")
+def delete_course_mentioned_link_endpoint(link_id: int):
+    """Remove a saved mentioned link from the course library."""
+    deleted = db_manager.delete_course_mentioned_link(link_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Mentioned link not found.")
+    return {"status": "success", "deleted_id": link_id}
 
 
 @app.get("/api/course/reading/{reading_id}/reader")

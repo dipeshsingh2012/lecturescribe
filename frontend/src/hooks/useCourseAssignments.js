@@ -278,6 +278,7 @@ export function useCourseAssignments(courseName, userEmail = null) {
     fetchAssignmentAnalysis,
     regenerateAssignment,
     deleteAssignment,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Returned hook alias never destructured or consumed by any component.
     refetchAssignments: fetchAssignments
   };
 }

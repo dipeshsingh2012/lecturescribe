@@ -4541,6 +4541,7 @@ class RelationalDBManager:
                 conn.close()
         return None
 
+    # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Zero callers across production code, scripts, and tests.
     def auto_map_videos_to_user(self, user_email: str):
         """Maps all unassigned or existing database videos to the currently logged in user."""
         if not user_email:

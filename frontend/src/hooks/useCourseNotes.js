@@ -198,8 +198,11 @@ export function useCourseNotes(selectedCourse, googleUser, activeNoteId = null) 
     setActiveNote,
     activeNoteLoading,
     saveStatus,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never destructured by callers (used internally only).
     setSaveStatus,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never called externally (invoked internally only).
     fetchCourseNotes,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never called externally (invoked internally only).
     fetchNote,
     createNote,
     saveNote,

@@ -300,6 +300,7 @@ export function useAITutor(activeData, googleUser) {
     regeneratingId,
     chatEndRef,
     chatInputRef,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never called externally (invoked internally only).
     fetchChatHistory,
     clearChatHistory,
     deleteChatMessage,

@@ -186,6 +186,7 @@ class TwilioWhatsAppService:
         self.from_number = os.getenv("TWILIO_WHATSAPP_FROM", "whatsapp:+14155238886").strip()
         self.to_number = os.getenv("TWILIO_WHATSAPP_TO", "").strip()
 
+    # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Zero callers anywhere in the repository.
     def is_configured(self) -> bool:
         """Check if Twilio credentials and recipient number are properly set."""
         self._refresh_env()

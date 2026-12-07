@@ -400,6 +400,7 @@ def health_check():
         "llm_providers": llm_info
     }
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers; frontend uses /api/lecture/{video_id}.
 @app.get("/api/course/{course_name}/lecture/{video_id}")
 def get_course_lecture_by_id(
     course_name: str,
@@ -407,6 +408,7 @@ def get_course_lecture_by_id(
     email: Optional[str] = Query(None, description="Signed-in user email for LMS library")
 ):
     """Dedicated nested API endpoint for fetching a lecture within a course."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of get_course_lecture_by_id in backend/main.py")
     return get_transcript(url=video_id, email=email, course_name=course_name)
 
 
@@ -1093,12 +1095,14 @@ def get_quiz_feedback_endpoint(
     }
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers across frontend, extension, backend, or scripts.
 @app.get("/api/quiz/feedback/guidance")
 def get_quiz_feedback_guidance_endpoint(
     quiz_type: str = Query(..., description="'course' or 'lecture'"),
     target_id: str = Query(..., description="Course slug or video_id")
 ):
     """Retrieve active calibration guidance rules derived from student/instructor feedback."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of get_quiz_feedback_guidance_endpoint in backend/main.py")
     clean_type = "course" if str(quiz_type or "").lower().startswith("course") else "lecture"
     clean_target = to_course_slug(target_id) if clean_type == "course" else str(target_id or "").strip()
 
@@ -2326,9 +2330,11 @@ def update_predicted_quiz_status_endpoint(quiz_id: str, req: UpdateQuizReminderR
     }
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint; quiz prediction runs automatically in background threads.
 @app.post("/api/lecture/{video_id}/predict-quizzes")
 def trigger_lecture_quiz_prediction_endpoint(video_id: str):
     """Trigger on-demand LLM prediction of upcoming quizzes from transcript cues."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of trigger_lecture_quiz_prediction_endpoint in backend/main.py")
     vid = str(video_id).strip()
     saved = db_manager.get_saved_video(vid)
     if not saved or not saved.get("cues"):
@@ -2639,12 +2645,14 @@ def rag_query(req: RAGQueryRequest):
     return result
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers across frontend, extension, or scripts.
 @app.post("/api/rag/query/stream")
 def rag_query_stream(req: RAGQueryRequest):
     """
     Stream Lecture-Level AI Tutor response token-by-token using Server-Sent Events (SSE).
     Provides instant <300ms time-to-first-token with live thinking and citations.
     """
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of rag_query_stream in backend/main.py")
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="Query string cannot be empty")
 
@@ -2915,11 +2923,13 @@ def delete_chat_message(
     }
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: All 3 route aliases (/api/rag/query/submission, /api/rag/condense, /api/submission) have zero callers across the stack.
 @app.post("/api/rag/query/submission")
 @app.post("/api/rag/condense")
 @app.post("/api/submission")
 def condense_for_submission(req: SubmissionRequest):
     """Condense learning answer into an authentic 100-150 word academic submission."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of condense_for_submission in backend/main.py")
     if not req.original_text.strip():
         raise HTTPException(status_code=400, detail="original_text cannot be empty")
     t_sub = time.perf_counter()
@@ -2937,9 +2947,11 @@ def condense_for_submission(req: SubmissionRequest):
 # Dynamic AI Summary Regeneration Endpoint
 # ==============================================================================
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint; frontend regenerates via /api/lecture/{video_id}/summary.
 @app.post("/api/summary/regenerate")
 def regenerate_summary(req: RegenerateSummaryRequest):
     """Regenerate dynamic AI summary from actual transcript cues and persist to DB."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of regenerate_summary in backend/main.py")
     video_id = req.video_id.strip()
     saved = db_manager.get_saved_video(video_id)
     if not saved or not saved.get("cues"):
@@ -3502,12 +3514,14 @@ def save_lecture_progress_endpoint(req: SaveLectureProgressRequest):
     }
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers across frontend, extension, or scripts.
 @app.get("/api/progress/user", response_model=UserProgressResponse)
 def get_user_progress_endpoint(
     user_email: Optional[str] = Query(None, description="User email"),
     video_ids: Optional[str] = Query(None, description="Comma-separated video IDs")
 ):
     """Retrieve progress mapping for all lectures belonging to a user or course."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of get_user_progress_endpoint in backend/main.py")
     v_list = [v.strip() for v in video_ids.split(",") if v.strip()] if video_ids else None
     progress_map = db_manager.get_user_progress_map(user_email=user_email, video_ids=v_list)
     return {
@@ -3570,9 +3584,11 @@ def get_user_library(email: str = Query(..., description="User Google email")):
     return {"status": "success", "lectures": lectures, "library": lectures, "count": len(lectures)}
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers; frontend uses user-library/course endpoints.
 @app.get("/api/courses", response_model=CourseListResponse)
 def list_courses_endpoint():
     """List all normalized course entities in the system."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of list_courses_endpoint in backend/main.py")
     courses = db_manager.list_courses()
     return {
         "status": "success",
@@ -4506,6 +4522,7 @@ def stream_course_summary(
     )
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint; frontend uses POST /api/course/{course_name}/summary with regeneration flags.
 @app.post("/api/course/{course_name}/summary/regenerate")
 def regenerate_course_summary_endpoint(
     course_name: str,
@@ -4513,6 +4530,7 @@ def regenerate_course_summary_endpoint(
     body: Optional[CourseSummaryRequest] = None
 ):
     """Explicit convenience endpoint to force regenerate course-level executive summary."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of regenerate_course_summary_endpoint in backend/main.py")
     return get_or_generate_course_summary(
         course_name=course_name,
         regenerate=True,
@@ -5960,12 +5978,14 @@ def validate_proxy_url(target_url: str) -> str:
     return target_url
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero frontend/extension callers (covered only by test_pdf_proxy.py).
 @app.get("/api/literature/pdf-proxy")
 async def proxy_literature_pdf(url: str = Query(..., description="HTTPS URL of the open-access PDF to proxy")):
     """
     Secure streaming proxy for verified open-access academic PDFs (Europe PMC, arXiv, etc.).
     Protects against SSRF and strips frame-blocking headers for safe inline preview.
     """
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of proxy_literature_pdf in backend/main.py")
     valid_url = validate_proxy_url(url)
 
     headers = {
@@ -6045,6 +6065,7 @@ def get_gcs_status(bucket: Optional[str] = None):
     }
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero frontend/extension callers (UI uses /api/cloud/gdrive/upload-bundle).
 @app.post("/api/cloud/gcs/upload-bundle")
 def upload_lecture_bundle_to_gcs(req: GCSUploadRequest):
     """
@@ -6052,6 +6073,7 @@ def upload_lecture_bundle_to_gcs(req: GCSUploadRequest):
     to Google Cloud Storage (GCS).
     Supports client-provided player_config from authenticated browser sessions.
     """
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of upload_lecture_bundle_to_gcs in backend/main.py")
     video_id = req.video_id.strip() if req.video_id else ""
     if req.url and not video_id:
         try:
@@ -6174,9 +6196,11 @@ def upload_lecture_bundle_to_gcs(req: GCSUploadRequest):
     return result
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers across frontend, extension, or scripts.
 @app.get("/api/video/download-options")
 def get_download_options(url: str = Query(..., description="Video URL or Video ID")):
     """Extract direct progressive MP4 downloads, adaptive HLS streams, and CLI download commands."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of get_download_options in backend/main.py")
     try:
         video_id = extract_video_id(url)
         config = fetch_player_config(video_id)
@@ -7418,9 +7442,11 @@ def get_available_llm_models(refresh: bool = False):
     }
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Zero UI callers; possible manual operational endpoint for Redis LLM model cache refresh.
 @app.post("/api/llm/available-models/refresh")
 def refresh_available_llm_models():
     """Force re-probe Gemini & Groq model endpoints and refresh the Redis cache."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of refresh_available_llm_models in backend/main.py")
     from backend.llm_router import llm_router
     models = llm_router.sync_available_models_to_redis()
     rec = next((m["id"] for m in models if m.get("isRecommended")), llm_router.get_recommended_assignment_model())
@@ -7706,8 +7732,10 @@ def colab_kernel_interrupt_endpoint(course_name: str, session_id: str):
     return colab_kernel_manager.interrupt_kernel(session_id.strip())
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers in ColabNotebookEditor.jsx or elsewhere.
 @app.get("/api/course/{course_name}/assignments/studio/{session_id}/notebook/kernel/status")
 def colab_kernel_status_endpoint(course_name: str, session_id: str):
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of colab_kernel_status_endpoint in backend/main.py")
     from backend.colab_kernel_service import colab_kernel_manager
     return {"status": "success", "kernel": colab_kernel_manager.get_status(session_id.strip())}
 
@@ -7828,8 +7856,10 @@ def colab_notebook_chat_endpoint(course_name: str, session_id: str, payload: Col
         raise HTTPException(status_code=400, detail=str(ve))
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers in ColabNotebookEditor.jsx or elsewhere.
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/submit-lms")
 def colab_submit_lms_endpoint(course_name: str, session_id: str, payload: ColabSubmitLmsRequest):
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of colab_submit_lms_endpoint in backend/main.py")
     from backend.assignment_studio_service import submit_studio_notebook_to_lms
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
     try:
@@ -8168,12 +8198,14 @@ def list_assignment_submissions_endpoint(
     }
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers; frontend queries assignment- and workshop-scoped submission routes.
 @app.get("/api/course/{course_name}/submissions")
 def list_course_submissions_endpoint(
     course_name: str,
     student_email: Optional[str] = Query(None, description="Optional student email filter"),
 ):
     """List all assignment submissions across a course (or for a single student)."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of list_course_submissions_endpoint in backend/main.py")
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
     subs = db_manager.get_assignment_submissions(
         course_name=clean_course,
@@ -8556,6 +8588,7 @@ def endorse_forum_reply_endpoint(
     return {"status": "success", "reply": updated}
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers in CourseForum.jsx or elsewhere.
 @app.patch("/api/course/{course_name}/forum/{thread_id}/flags")
 def update_forum_thread_flags_endpoint(
     course_name: str,
@@ -8563,6 +8596,7 @@ def update_forum_thread_flags_endpoint(
     req: UpdateForumThreadFlagsRequest,
 ):
     """Update thread pinned or resolved status."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of update_forum_thread_flags_endpoint in backend/main.py")
     if req.actor_email and req.is_pinned is not None:
         require_tutor_role(req.actor_email, course_name, action_label="pin forum threads")
     updated = db_manager.update_forum_thread_flags(

@@ -7,10 +7,13 @@ Generates structured, authentic executive summaries from video transcript cues:
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import json
 from typing import List, Dict, Any, Optional
+
+logger = logging.getLogger(__name__)
 
 # High-salience academic discourse markers for scoring substantive sentences
 DISCOURSE_MARKERS = {
@@ -94,8 +97,10 @@ def reconstruct_sentences(cues: List[Dict[str, str]]) -> List[Dict[str, Any]]:
     return sentences
 
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Zero production callers (referenced only in backend/tests/test_llm_router_and_dry_helpers.py).
 def score_sentence(s: str) -> float:
     """Score sentence by information density, optimal length, and key academic discourse markers."""
+    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of score_sentence in backend/summary_generator.py")
     words = s.lower().split()
     score = 1.0
     if 50 <= len(s) <= 220:

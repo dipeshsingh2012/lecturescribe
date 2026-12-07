@@ -35,10 +35,18 @@ export const parsePathRoute = (path = (typeof window !== 'undefined' ? window.lo
   return { courseName: null, videoId: null, noteId: null };
 };
 
+// @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Exported route parser with zero production callers (referenced only in routing.test.js).
+/**
+ * @deprecated Scheduled for removal (unused audit)
+ */
 export const getNoteIdFromPath = (path = (typeof window !== 'undefined' ? window.location.pathname : '/')) => {
   return parsePathRoute(path).noteId;
 };
 
+// @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Exported route parser with zero production callers (referenced only in routing.test.js).
+/**
+ * @deprecated Scheduled for removal (unused audit)
+ */
 export const getLectureIdFromPath = (path = (typeof window !== 'undefined' ? window.location.pathname : '/')) => {
   return parsePathRoute(path).videoId;
 };

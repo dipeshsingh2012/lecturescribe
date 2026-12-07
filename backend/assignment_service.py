@@ -104,6 +104,7 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> str:
 # 2. LLM CALL HELPERS & RESILIENT JSON PARSING
 # =====================================================================
 
+# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Zero references across backend, services, scripts, and tests.
 def repair_json_escapes(s: str) -> str:
     """Repair unescaped backslashes in JSON strings (common in LaTeX formulas/math) without breaking valid escapes."""
     from backend.latex_utils import repair_json_latex_escapes

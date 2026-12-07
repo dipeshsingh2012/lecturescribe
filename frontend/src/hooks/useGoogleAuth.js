@@ -382,18 +382,24 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
 
   return {
     gdriveStatus,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never destructured by callers (used internally only).
     setGdriveStatus,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never destructured by callers (used internally only).
     gdriveJobId,
     gdriveJob,
     gdriveUploading,
     gdriveAccessToken,
     googleUser,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never destructured by callers (used internally only).
     setGoogleUser,
     userRole,
     isTutor: userRole === 'tutor',
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Computed hook return flag never consumed by any component.
     isStudent: userRole === 'student',
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never read by any component.
     courseRoles,
     switchUserRole,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never called externally (invoked internally only).
     syncUserRoleSession,
     googleClientIdInput,
     setGoogleClientIdInput,

@@ -6,8 +6,11 @@ Pushes transcript cues to Algolia Cloud Search Index and handles instant typo-to
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
+
+logger = logging.getLogger(__name__)
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 try:
@@ -285,6 +288,7 @@ class AlgoliaSearchService:
 
         return len(chunks)
 
+    # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Zero production callers (referenced only in tests/test_algolia_service.py).
     def update_single_cue(
         self,
         video_id: str,
@@ -294,6 +298,7 @@ class AlgoliaSearchService:
         window_seconds: int = 30
     ) -> bool:
         """Update only the single Algolia chunk containing the modified cue."""
+        logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of AlgoliaSearchService.update_single_cue in backend/algolia_service.py")
         count = self.ingest_cues(video_id, video_title, cues, updated_cue_id=cue_id, window_seconds=window_seconds)
         return count > 0
 
@@ -312,6 +317,7 @@ class AlgoliaSearchService:
             print(f"[Algolia Warning] Failed deleting records for video '{video_id}': {e}")
             return False
 
+    # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Zero production callers (referenced only in tests/test_algolia_service.py).
     def reindex_video(
         self,
         video_id: str,
@@ -323,6 +329,7 @@ class AlgoliaSearchService:
         Safely replace all legacy fine-grained records for a video with consolidated chunks.
         First purges old records for this video_id, then ingests windowed chunks.
         """
+        logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of AlgoliaSearchService.reindex_video in backend/algolia_service.py")
         self.delete_video_records(video_id)
         return self.ingest_cues(video_id, video_title, cues, window_seconds=window_seconds)
 

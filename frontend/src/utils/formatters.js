@@ -167,6 +167,10 @@ export const getUserFirstName = (userOrName, email = null, fallback = 'Scholar')
   return full.split(' ')[0] || fallback;
 };
 
+// @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Exported helper with zero production callers (referenced only in formatters.test.js).
+/**
+ * @deprecated Scheduled for removal (unused audit)
+ */
 export const cleanSubmissionFallback = (text, targetWords = 120, query = '') => {
   if (!text) return '';
   const queryLower = (query || '').toLowerCase();
@@ -206,6 +210,10 @@ export const cleanSubmissionFallback = (text, targetWords = 120, query = '') => 
   return cleaned;
 };
 
+// @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Exported helper with zero production callers (referenced only in formatters.test.js).
+/**
+ * @deprecated Scheduled for removal (unused audit)
+ */
 export const truncateEnd = (str, maxLength = 30) => {
   if (!str || typeof str !== 'string') return '';
   const trimmed = str.trim();

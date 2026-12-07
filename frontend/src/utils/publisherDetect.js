@@ -75,8 +75,10 @@ export function isRestrictedPublisherUrl(url) {
   return getPublisherInfo(url).isRestricted;
 }
 
+// @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Exported helper with zero production callers (referenced only in publisherDetect.test.js).
 /**
  * Check if URL points directly to an open-access repository or direct PDF.
+ * @deprecated Scheduled for removal (unused audit)
  * @param {string} url
  * @returns {boolean}
  */

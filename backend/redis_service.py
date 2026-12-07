@@ -85,6 +85,7 @@ class RedisCacheService:
             print(f"⚠️ [Redis Warning] Could not connect to Redis ({e}). Caching bypassed.")
             self.client = None
 
+    # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Zero callers anywhere in the repository.
     def is_connected(self) -> bool:
         """Check if Redis client is connected and responsive."""
         if not self.client or not self.enabled:
@@ -198,6 +199,7 @@ class RedisCacheService:
             print(f"[Redis Cache Warning] Tool cache read error: {e}")
             return None
 
+    # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Zero callers anywhere in the repository.
     def set_tool(
         self,
         video_id: str,
@@ -593,6 +595,7 @@ class RedisCacheService:
             print(f"[Redis Cache Warning] Calendar cache read error: {e}")
         return None
 
+    # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Zero callers anywhere in the repository.
     def set_calendar_events(self, events: List[Dict[str, Any]], key: str = "moodle_ical_events_cache", ttl_seconds: int = 43200) -> bool:
         """Cache calendar events in Redis (default TTL: 12 hours / 43200s)."""
         if not self.client or not self.enabled:

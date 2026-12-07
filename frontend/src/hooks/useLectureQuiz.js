@@ -206,6 +206,7 @@ export default function useLectureQuiz(activeData, userEmail = null) {
     score,
     totalQuestions,
     answeredCount,
+    // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never called externally (invoked internally only).
     fetchExistingQuiz,
     generateQuiz,
     selectAnswer,

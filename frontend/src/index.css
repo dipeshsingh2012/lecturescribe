@@ -419,6 +419,24 @@ li .katex::-webkit-scrollbar-thumb {
   display: none !important;
 }
 
+/* VS Code-style collapsed right side panel (Transcripts / Summary / Tutor / Quiz) */
+.lecture-workspace-layout.side-panel-collapsed .lecture-player-panel {
+  flex: 1 1 100%;
+  width: 100%;
+  max-width: 100%;
+}
+
+.lecture-workspace-layout.side-panel-collapsed .lecture-tool-panel {
+  flex: 0 0 0;
+  width: 0;
+  max-width: 0;
+  min-width: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+  border-left: none;
+}
+
 /* Reading Mode Typography for Expanded Summary */
 .summary-markdown-container.expanded-reader,
 .summary-submission-container.expanded-reader {

@@ -34,7 +34,9 @@ import {
   AlertCircle,
   Copy,
   Search,
-  Edit3
+  Edit3,
+  PanelRightClose,
+  PanelRightOpen
 } from 'lucide-react';
 import { API_BASE } from '../../utils/constants';
 import { normalizeCourseSlug } from '../../utils/routing';
@@ -103,7 +105,9 @@ export default function LecturePlayer({
   transcriptionError = null,
   transcriptionStage = null,
   activeCueIdx = null,
-  handleCueClick = null
+  handleCueClick = null,
+  isSidePanelOpen = true,
+  onToggleSidePanel = null
 }) {
   if (!activeData) return null;
 
@@ -1197,6 +1201,44 @@ export default function LecturePlayer({
                 </IconButton>
               </span>
             </Tooltip>
+
+            {typeof onToggleSidePanel === 'function' && (
+              <>
+                <Box
+                  sx={{
+                    width: '1px',
+                    height: 16,
+                    bgcolor: 'var(--border-color)',
+                    mx: 0.25,
+                    display: { xs: 'none', md: 'block' }
+                  }}
+                />
+                <Tooltip
+                  title={isSidePanelOpen ? 'Hide Side Panel (Ctrl+B)' : 'Show Side Panel (Ctrl+B)'}
+                  arrow
+                  placement="bottom"
+                >
+                  <IconButton
+                    size="small"
+                    aria-label="Toggle transcripts side panel"
+                    aria-pressed={isSidePanelOpen}
+                    onClick={onToggleSidePanel}
+                    sx={{
+                      p: 0.5,
+                      display: { xs: 'none', md: 'inline-flex' },
+                      color: isSidePanelOpen ? currentTheme.palette.primary : currentTheme.palette.textPrimary,
+                      bgcolor: isSidePanelOpen ? 'rgba(0, 117, 237, 0.1)' : 'transparent',
+                      '&:hover': {
+                        bgcolor: 'var(--hover-bg, rgba(255, 255, 255, 0.08))',
+                        color: currentTheme.palette.primary
+                      }
+                    }}
+                  >
+                    {isSidePanelOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
+                  </IconButton>
+                </Tooltip>
+              </>
+            )}
           </Box>
         )}
       </Box>

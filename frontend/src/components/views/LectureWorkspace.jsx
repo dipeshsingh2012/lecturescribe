@@ -86,6 +86,15 @@ export default function LectureWorkspace({
   fetchDetailedExplanation = quiz?.fetchDetailedExplanation
 }) {
   const [isPanelExpanded, setIsPanelExpanded] = useState(false);
+  const [isSidePanelOpen, setIsSidePanelOpen] = useState(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const saved = localStorage.getItem('lecturescribe_side_panel_open');
+        if (saved === 'false') return false;
+      } catch (_) {}
+    }
+    return true;
+  });
   const [isMobile, setIsMobile] = useState(() => {
     if (typeof window !== 'undefined') {
       return window.innerWidth < 900;
@@ -190,6 +199,37 @@ export default function LectureWorkspace({
     };
   }, [isDraggingSplit, splitRatio]);
 
+  const toggleSidePanel = useCallback(() => {
+    setIsSidePanelOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('lecturescribe_side_panel_open', String(next));
+      } catch (_) {}
+      if (!next) {
+        setIsPanelExpanded(false);
+      }
+      return next;
+    });
+  }, []);
+
+  // VS Code-style shortcut: Ctrl+B / Cmd+B toggles the side panel (ignored inside editable fields)
+  useEffect(() => {
+    if (isMobile) return undefined;
+    const handleShortcut = (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+      if (String(e.key || '').toLowerCase() !== 'b') return;
+      const target = e.target;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return;
+      }
+      e.preventDefault();
+      toggleSidePanel();
+    };
+    window.addEventListener('keydown', handleShortcut);
+    return () => window.removeEventListener('keydown', handleShortcut);
+  }, [isMobile, toggleSidePanel]);
+
   // Allow pressing Esc to restore split view
   useEffect(() => {
     if (!isPanelExpanded) return;
@@ -246,6 +286,10 @@ export default function LectureWorkspace({
   };
 
   const handleDiscussInTutor = (topicText, timestampStr) => {
+    setIsSidePanelOpen(true);
+    try {
+      localStorage.setItem('lecturescribe_side_panel_open', 'true');
+    } catch (_) {}
     setActiveTab('tutor');
     const prompt = timestampStr
       ? `I would like to discuss the concept "${topicText}" (referenced around [${timestampStr}]). Can we break down the intuition, key equations, and check my understanding?`
@@ -258,13 +302,15 @@ export default function LectureWorkspace({
     }
   };
 
+  const effectiveSidePanelOpen = isMobile || isSidePanelOpen;
+
   return (
     <div
       ref={workspaceRef}
-      className={`lecture-workspace-layout ${isPanelExpanded ? 'panel-expanded' : ''} ${isDraggingSplit ? 'is-resizing' : ''}`}
+      className={`lecture-workspace-layout ${isPanelExpanded ? 'panel-expanded' : ''} ${!effectiveSidePanelOpen ? 'side-panel-collapsed' : ''} ${isDraggingSplit ? 'is-resizing' : ''}`}
       style={{
-        '--workspace-player-width': `${splitRatio}%`,
-        '--workspace-tool-width': `${100 - splitRatio}%`
+        '--workspace-player-width': effectiveSidePanelOpen ? `${splitRatio}%` : '100%',
+        '--workspace-tool-width': effectiveSidePanelOpen ? `${100 - splitRatio}%` : '0%'
       }}
     >
       {/* Left Panel: Real Embedded Video Player */}
@@ -296,10 +342,12 @@ export default function LectureWorkspace({
         currentTheme={currentTheme}
         activeCueIdx={activeCueIdx}
         handleCueClick={handleCueClick}
+        isSidePanelOpen={effectiveSidePanelOpen}
+        onToggleSidePanel={toggleSidePanel}
       />
 
       {/* VS Code Style Horizontal Split Resizer */}
-      {!isPanelExpanded && (
+      {!isPanelExpanded && effectiveSidePanelOpen && (
         <div
           role="separator"
           tabIndex={0}

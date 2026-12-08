@@ -1,6 +1,6 @@
 ---
 name: smart-modular-commit
-description: Analyze a large dirty Git working tree after intensive coding sessions, group related changes into logical feature-specific modular commits (with hunk-level splitting when needed), get user approval on the commit plan, and commit cleanly using Conventional Commits without pushing unless asked.
+description: Analyze a large multi-feature dirty Git working tree, group related changes into logical feature-specific modular commits, get user approval on the commit plan, and commit cleanly using Conventional Commits without pushing unless asked. Do NOT use for single-file commits, one-liner commit requests, or non-Git uses of the word "commit".
 ---
 
 # Smart Modular Commit Skill
@@ -19,6 +19,9 @@ Use this skill whenever the user asks to commit a large set of uncommitted chang
 
 ## Step-by-Step Procedure
 
+### Step 0: Pre-Flight Review Gate
+Before staging or proposing commits, check whether `@lecturescribe-reviewer` has audited and approved the current `git diff`. If not, remind the user to run `@lecturescribe-reviewer` first so any `P0`/`P1` security, RBAC, or architecture findings are fixed prior to committing—proceed without it only if the user explicitly overrides.
+
 ### Step 1: Audit the Working Tree
 Run read-only Git commands to inspect all modified, deleted, and untracked files:
 ```bash
@@ -36,9 +39,9 @@ Group changes by **cohesive intent** (feature, bugfix, refactor, docs, or chore)
   2. Individual features & bugfixes (one commit per feature/fix)
   3. Refactors / UI polish / dead-code annotations
   4. Docs & workspace agent/skill config (`chore` / `docs`)
-- **Mixed-feature files (hunk-level splitting)**:
-  - If a single file contains independent changes for two different commits, split them cleanly using patch staging (`git diff <file>` → craft targeted unified diff hunk → `git apply --cached <patch_file>` from scratch dir) rather than lumping unrelated features together.
-  - If hunks are tightly interleaved in the same lines, keep them in the primary feature commit and explicitly note it in the plan.
+- **Mixed-feature files**:
+  - Never hand-craft raw unified diff headers for `git apply --cached` (which risks corrupt patches or misapplied offsets).
+  - Either group tightly coupled changes in a shared file into a single combined commit (and note it in the plan), or split cleanly via a temporary full-file backup in the scratch directory: save the full working file, temporarily restore only Commit A's edits on disk, `git add` & commit, then restore the full working file for Commit B.
 - Follow the **Conventional Commits 1.0.0** specification strictly (see below).
 
 ### Conventional Commits Standard
@@ -83,7 +86,7 @@ Also list any **excluded/untracked files** left unstaged and why. Ask the user t
 Once approved:
 1. Ensure the index starts clean (`git reset` if anything was pre-staged unexpectedly).
 2. For each commit in order:
-   - Stage only that commit's files (or apply its specific hunk patch with `git apply --cached`).
+   - Stage only that commit's files (using temporary backup/restore if splitting a mixed-feature file).
    - Verify staged scope with `git diff --cached --stat`.
    - Commit using a clear subject (and brief body if helpful):
      ```bash

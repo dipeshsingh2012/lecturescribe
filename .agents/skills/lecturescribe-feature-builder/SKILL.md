@@ -1,54 +1,32 @@
 ---
 name: lecturescribe-feature-builder
-description: End-to-end runbook for designing, implementing, and verifying LectureScribe features and bugfixes using tech design doc prerequisites, plan-first artifacts, DRY/clean-code standards, single atomic edits, structured backend/UI thinking logs, and targeted pytest/vitest suites.
+description: End-to-end procedural runbook for non-trivial LectureScribe features, DB/API schema changes, and multi-file bugfixes (inspect, design-doc/plan gate, atomic live-study-safe edits, targeted verification). Do NOT use for single-file CSS tweaks, copy edits, or pure Git commit requests.
 ---
 
 # LectureScribe Feature & Bugfix Runbook
 
-Use this workflow when building a new feature or diagnosing a bug in LectureScribe (`/home/dipes/projects/lecturescribe`).
+Follow all workspace engineering, clean-code, security, MUI v7, and verification standards defined in `AGENTS.md`. This skill governs the **4-phase execution workflow** only.
 
-## Phase 1: Inspect & Reuse
-1. Locate existing endpoints in `backend/main.py`, persistence methods in `backend/database.py`, and hooks/components in `frontend/src/hooks/` & `frontend/src/components/`.
-2. Check existing unit tests (`backend/tests/` and `frontend/src/**/__tests__/`) to preserve exact payload/behavior contracts.
-3. For bugs involving persisted state, inspect the exact DB/cache schema and trace both write and read paths before editing.
+## Phase 1: High-Level Design, Reuse & Blast-Radius Audit
+Before proposing edits, inspect the relevant modules/tests and complete a brief internal or plan check covering:
+1. **High-Level Architecture**: How the change fits the end-to-end data flow (`UI → Hook/Store → FastAPI Route → Service → Postgres/Redis/LLM`).
+2. **Reuse Inventory**: Exact existing helpers, hooks, components, and Pydantic models being reused (and existing tests to preserve contracts).
+3. **Regression, Impact & Security Blast Radius**: Which existing routes, DB queries, Redis cache keys, or UI tabs could break—plus RBAC (`student` vs `teacher`/`tutor`), IDOR, and input-validation risks.
 
-## Phase 2: Tech Doc & Plan Prerequisite (Mandatory for New Features)
-1. **Tech / Implementation Doc prerequisite**: For any new feature, create a concise, committed technical design doc at `docs/<feature-slug>-design.md` covering:
-   - Problem statement, goals, and non-goals
-   - Reused architecture & shared modules (what already exists vs. what is new)
-   - Architecture / data-flow diagram (Mermaid)
-   - Data model & API contracts (request/response shapes, backward compatibility)
-   - Edge cases, failure modes, and observability tags
-   - Verification strategy (unit + regression tests)
-2. **Plan artifact & approval**: Present a concise implementation plan artifact in `<appDataDir>/brain/<conversation-id>/<feature>_plan.md` with `UserFacing: true, RequestFeedback: true` referencing the tech doc and file-by-file changes.
-3. Wait for user approval before editing production source files.
+## Phase 2: Design-Doc & Plan Gate
+- **Required** whenever the task adds/alters a DB table or column, changes an API contract, adds RBAC/auth rules, or introduces a new UI route/tab (exempt: single-file bugfixes and internal refactors with unchanged contracts):
+  1. Write a committed technical design doc at `docs/<feature-slug>-design.md` covering: goals/non-goals, **Component & Layer Boundaries (Decoupling)**, reused modules, Mermaid data-flow diagram, data/API contracts, **Regression & Security Impact Matrix**, observability tags, and verification plan.
+  2. Create a concise plan artifact in `<appDataDir>/brain/<conversation-id>/<feature>_plan.md` (`UserFacing: true, RequestFeedback: true`) and wait for user approval before editing production files.
+- If the task touches auth, RBAC, profile/enrollment schemas, or Neon migrations, also load the `db-security-review` skill before finalizing.
 
-## Phase 3: Clean-Code & Atomic Implementation (Live-Study Safe)
-Follow strict engineering craftsmanship on every line written:
-- **Code Reuse & DRY**: Search for and reuse existing helpers, hooks, parsers, and UI components first. Extract repeated logic into a single shared helper/hook rather than duplicating across routes or views.
-- **Idiomatic Naming**: Use clear, intention-revealing names (`snake_case` in Python, `camelCase`/`PascalCase` in React/JS; boolean flags prefixed with `is`/`has`/`can`/`should`). Avoid cryptic abbreviations or ambiguous names (`data2`, `tmp`, `x`).
-- **High-Signal Comments & Docstrings**: Add brief docstrings to public functions/modules and inline comments explaining *why* (invariants, non-obvious edge cases, regex rules, browser/API quirks)—avoid redundant comments that restate the code.
-- **Good Coding Practices**: Keep functions focused and small (single responsibility), use named constants instead of magic numbers, validate/guard inputs early, avoid silent `except: pass` where failures matter, and keep diffs strictly scoped.
-- **Minimal Regex & No Manual NLP**: Prefer structured parsers (`urllib.parse`, `html.parser`, `json`, `pypdf` annotations, `python-pptx` hyperlinks) for structural data and `llm_router` structured JSON outputs for semantic extraction, entity/topic classification, or intent detection—avoid brittle regex chains and hand-rolled NLP/keyword heuristics. Reserve regexes only for narrow, strictly defined syntactic formats where no parser exists.
+## Phase 3: Atomic Live-Study-Safe Implementation
+1. **Batch edits atomically**: Apply all changes to each file in a single `edit_file` call (using `Edits`) to avoid repeated Vite HMR / Uvicorn reload churn. Never restart servers or run `npm run build` unless explicitly asked.
+2. **Observability**: Add structured `logger.info` / `logger.warning` logs with a bracketed `[FeatureTag]`. For multi-second AI pipelines, expose an SSE `text/event-stream` route emitting `{type: "step", step: {...}}` events for a collapsible UI trace.
+3. Obey all `AGENTS.md` clean-code, decoupling, size-cap, DRY, minimal-regex, RBAC, DB/cache, and MUI v7 rules.
 
-### Live-Study-Safe Edit Rules
-1. **Backend**:
-   - Add structured `logger.info` / `logger.warning` logs with a clear `[FeatureTag]`.
-   - For slow AI/pipeline endpoints, expose a `text/event-stream` SSE route emitting `{type: "step", step: {...}}` events so the UI can render a live Copilot-style thinking trace.
-   - Apply all changes to each file in a single `edit_file` call.
-2. **Frontend**:
-   - Batch all edits per file into a single atomic `edit_file` call to avoid repeated Vite HMR reloads.
-   - Keep desktop (`>= 900px`) vs non-desktop (`<= 899px`) consistent via `useMediaQuery('(max-width:899px)')`.
-   - Do **not** restart servers or run `npm run build` unless explicitly requested.
-
-## Phase 4: Targeted Verification
-1. Run backend syntax check + targeted pytest:
-   ```bash
-   /home/dipes/projects/lecturescribe/.venv/bin/python -m py_compile <modified_files>
-   /home/dipes/projects/lecturescribe/.venv/bin/pytest backend/tests/<test_file>.py -q
-   ```
-2. Run targeted Vitest suites:
-   ```bash
-   cd /home/dipes/projects/lecturescribe/frontend && npx vitest run <test_files>
-   ```
-3. Report results concisely with clickable `file://` links to changed lines, the tech doc, and test counts.
+## Phase 4: Documentation & Test Matrix Verification
+1. Update relevant docstrings and `docs/` API contract docs to match the final implementation.
+2. Add focused unit + regression tests covering: (a) **happy path**, (b) **edge/boundary cases**, and (c) **negative security/RBAC cases** (`403`/`404` on unauthorized access).
+3. Run `py_compile` + targeted `pytest` (using `.venv/bin/`) for modified backend files, and targeted `npx vitest run` for modified frontend files.
+4. Report results concisely with clickable `file://` links to changed lines, the design doc, and test counts.
+5. **Mandatory Pre-Commit Review Gate**: Before running `smart-modular-commit`, instruct the user (or invoke `@lecturescribe-reviewer`) to audit the current `git diff` against `AGENTS.md` and `db-security-review`. Resolve any `P0`/`P1` findings before committing.

@@ -3278,12 +3278,6 @@ class Llama3PineconeRAGStore:
                     "difficulty": diff
                 })
 
-            if ref_questions_for_dedup and cleaned_qs:
-                from backend.lms_quiz_parser import filter_duplicate_lms_questions
-                cleaned_qs = filter_duplicate_lms_questions(cleaned_qs, ref_questions_for_dedup)
-                for idx_re, item_re in enumerate(cleaned_qs, start=1):
-                    item_re["id"] = idx_re
-
             return cleaned_qs[:target_count] if len(cleaned_qs) > 0 else None
 
         # 1. Groq

@@ -226,6 +226,7 @@ class TestTranscriptionJobs(unittest.TestCase):
         self.assertIn("no transcript text", str(ctx.exception))
         self.assertEqual(update_job.call_args.args[1:3], ("failed", "failed"))
 
+    @patch("backend.main.generate_and_store_comprehensive_summary")
     @patch("backend.transcription_jobs.redis_cache.invalidate_video")
     @patch("backend.transcription_jobs.pinecone_rag_engine.ingest_transcript", return_value=[])
     @patch("backend.transcription_jobs.algolia_service.ingest_cues")
@@ -238,7 +239,7 @@ class TestTranscriptionJobs(unittest.TestCase):
     )
     @patch("backend.transcription_jobs.db_manager.get_saved_video")
     def test_worker_skips_transcription_when_cues_already_present(
-        self, get_video, _get_job, _claim, post_mock, update_job, algolia, pinecone, invalidate
+        self, get_video, _get_job, _claim, post_mock, update_job, algolia, pinecone, invalidate, _gen_summary
     ):
         existing_cues = [{"time": "00:10", "text": "Already transcribed"}]
         get_video.return_value = {"title": "L1", "cues": existing_cues}

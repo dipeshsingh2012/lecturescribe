@@ -111,7 +111,8 @@ class TestCoursePins(unittest.TestCase):
             {"video_id": "v2", "title": "Physics Session 1", "duration": "10:00", "source_url": None, "drive_folder_url": None, "last_viewed_at": "2026-10-18T09:00:00", "course_name": "Physics"},
             {"video_id": "v3", "title": "Math Session 1", "duration": "10:00", "source_url": None, "drive_folder_url": None, "last_viewed_at": "2026-10-18T08:00:00", "course_name": "Math"}
         ]
-        with patch.object(db_manager, "_get_connection", return_value=mock_conn):
+        with patch.object(db_manager, "_explicit_url", "postgresql://mock/db"), \
+             patch.object(db_manager, "_get_connection", return_value=mock_conn):
             with patch.object(db_manager, "get_pinned_courses", return_value=["physics", "math"]):
                 courses = db_manager.get_user_courses(self.test_email)
                 self.assertEqual(len(courses), 3)

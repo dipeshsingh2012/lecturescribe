@@ -61,7 +61,7 @@ class TestCourseSummaryAndQuizReplay(unittest.TestCase):
             "choices": [{"message": {"content": json.dumps(mock_llm_payload)}}]
         }
 
-        with patch("requests.post", return_value=mock_resp):
+        with patch.dict("os.environ", {"GROQ_API_KEY": "fake_groq_key"}), patch("requests.post", return_value=mock_resp):
             summary = pinecone_rag_engine.generate_course_summary(
                 course_name="Linear Algebra",
                 lectures_data=lectures

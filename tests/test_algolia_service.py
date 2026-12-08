@@ -127,7 +127,8 @@ class TestAlgoliaFootprintOptimization(unittest.TestCase):
             }
         ]
 
-        with patch("scripts.reindex_algolia_chunks.fetch_videos_with_cues", return_value=fake_videos), \
+        with patch("scripts.reindex_algolia_chunks.algolia_service.client", MagicMock()), \
+             patch("scripts.reindex_algolia_chunks.fetch_videos_with_cues", return_value=fake_videos), \
              patch("scripts.reindex_algolia_chunks.algolia_service.delete_video_records") as mock_del, \
              patch("scripts.reindex_algolia_chunks.algolia_service.ingest_cues", return_value=1) as mock_ingest:
 

@@ -19,7 +19,7 @@ import concurrent.futures
 import requests
 import uuid
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Union
+from typing import Dict, Any, List, Optional, Tuple, Union
 
 logging.basicConfig(
     level=logging.INFO,

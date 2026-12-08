@@ -39,7 +39,7 @@ else:
 
 import datetime
 from zoneinfo import ZoneInfo
-from fastapi import FastAPI, Query, HTTPException, BackgroundTasks, Header, File, UploadFile, Form, Request
+from fastapi import FastAPI, Query, HTTPException, BackgroundTasks, Header, File, UploadFile, Form, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse, Response
@@ -8055,10 +8055,13 @@ def get_studio_session_endpoint(course_name: str, session_id: str):
 # ==============================================================================
 
 class AuthSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     email: str
     name: Optional[str] = None
     picture_url: Optional[str] = None
     requested_role: Optional[str] = None
+    google_access_token: Optional[str] = None
 
 
 class SwitchRoleRequest(BaseModel):
@@ -8093,18 +8096,204 @@ def require_tutor_role(
 
 
 @app.post("/api/auth/session")
-def sync_auth_session(req: AuthSessionRequest):
-    """Sync Google OAuth user profile and resolve Tutor / Student role."""
-    clean_email = (req.email or "").strip().lower()
+def sync_auth_session(
+    req: AuthSessionRequest,
+    authorization: Optional[str] = Header(default=None),
+):
+    """
+    Sync user profile & resolve Tutor / Student role.
+    Only mints a signed session_token when the caller proves identity via a verified
+    Google OAuth access_token or an existing valid Bearer session_token.
+    """
+    from backend.auth_dependencies import (
+        _extract_bearer_token,
+        create_session_token,
+        verify_google_access_token,
+        verify_session_token,
+    )
+
+    verified_email: Optional[str] = None
+    resolved_name = req.name
+    resolved_picture = req.picture_url
+
+    if req.google_access_token:
+        google_identity = verify_google_access_token(req.google_access_token)
+        if not google_identity:
+            logger.warning("[AuthSession] Rejected invalid Google access_token on /api/auth/session.")
+            raise HTTPException(status_code=401, detail="Invalid or expired Google sign-in token.")
+        verified_email = google_identity["email"]
+        resolved_name = google_identity.get("name") or req.name
+        resolved_picture = google_identity.get("picture_url") or req.picture_url
+    else:
+        bearer_email = verify_session_token(_extract_bearer_token(authorization))
+        if bearer_email:
+            verified_email = bearer_email
+
+    clean_email = verified_email or (req.email or "").strip().lower()
     if not clean_email:
         raise HTTPException(status_code=400, detail="email is required.")
+
     session_info = db_manager.upsert_user_session(
         email=clean_email,
-        name=req.name,
-        picture_url=req.picture_url,
+        name=resolved_name,
+        picture_url=resolved_picture,
         requested_role=req.requested_role
     )
-    return {"status": "success", **session_info}
+    response_payload: Dict[str, Any] = {"status": "success", **session_info}
+    if verified_email:
+        response_payload["session_token"] = create_session_token(verified_email)
+    return response_payload
+
+
+class PasswordRegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str
+    email: str
+    password: str
+    name: Optional[str] = None
+
+
+class PasswordLoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    identifier: str  # username or email
+    password: str
+
+
+class SetPasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_password: str
+    username: Optional[str] = None
+    current_password: Optional[str] = None
+
+
+def _format_password_auth_response(session_info: Dict[str, Any]) -> Dict[str, Any]:
+    """Format unified user + role + signed session token response for password auth routes."""
+    from backend.auth_dependencies import create_session_token
+
+    return {
+        "status": "success",
+        "session_token": create_session_token(session_info["email"]),
+        "user": {
+            "email": session_info["email"],
+            "username": session_info.get("username") or "",
+            "name": session_info.get("name") or session_info.get("username") or session_info["email"].split("@")[0],
+            "picture": session_info.get("picture_url"),
+            "auth_provider": "password",
+            "has_password": True,
+        },
+        **session_info,
+    }
+
+
+@app.post("/api/auth/register")
+def register_password_user_endpoint(req: PasswordRegisterRequest):
+    """Register a username/password account or link a password to an existing email."""
+    try:
+        session_info = db_manager.register_password_user(
+            username=req.username,
+            email=req.email,
+            password=req.password,
+            name=req.name,
+        )
+    except ValueError as err:
+        msg = str(err)
+        status_code = 409 if "already" in msg.lower() else 400
+        logger.warning(f"[PasswordAuth] Registration rejected ({status_code}): {msg}")
+        raise HTTPException(status_code=status_code, detail=msg)
+
+    logger.info(f"[PasswordAuth] Registered/linked user '{session_info.get('username')}' ({session_info.get('email')}).")
+    return _format_password_auth_response(session_info)
+
+
+@app.post("/api/auth/login")
+def login_password_user_endpoint(req: PasswordLoginRequest):
+    """Authenticate an existing user with username or email + password."""
+    session_info = db_manager.authenticate_password_user(
+        identifier=req.identifier,
+        password=req.password,
+    )
+    if not session_info:
+        logger.warning(f"[PasswordAuth] Failed login attempt for identifier '{(req.identifier or '').strip()[:64]}'.")
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid username/email or password. If you previously used Google Sign-In, sign in with Google first and use 'Set / Change Password' from your account menu.",
+        )
+    logger.info(f"[PasswordAuth] Login succeeded for '{session_info.get('email')}'.")
+    return _format_password_auth_response(session_info)
+
+
+# ------------------------------------------------------------------
+# Student & Teacher Profile Management (Thin Routes -> profile_service)
+# ------------------------------------------------------------------
+
+from backend.auth_dependencies import get_current_user as _get_current_user, require_teacher_user as _require_teacher_user
+from backend.profile_service import (
+    StudentProfileUpdateRequest,
+    TeacherProfileUpdateRequest,
+    get_own_profile,
+    get_target_user_profile,
+    update_student_profile,
+    update_teacher_profile,
+)
+
+
+@app.post("/api/auth/set-password")
+def set_user_password_endpoint(
+    req: SetPasswordRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Allow an authenticated user to set an initial password or change their existing password."""
+    try:
+        session_info = db_manager.set_user_password(
+            email=current_user["email"],
+            new_password=req.new_password,
+            username=req.username,
+            current_password=req.current_password,
+        )
+    except ValueError as err:
+        msg = str(err)
+        status_code = 409 if "already taken" in msg.lower() else (401 if "incorrect" in msg.lower() else 400)
+        logger.warning(f"[PasswordAuth] Set-password rejected ({status_code}): {msg}")
+        raise HTTPException(status_code=status_code, detail=msg)
+
+    logger.info(f"[PasswordAuth] Updated password for '{session_info.get('email')}'.")
+    return _format_password_auth_response(session_info)
+
+
+@app.get("/api/profile/me")
+def get_my_profile_endpoint(current_user: Dict[str, Any] = Depends(_get_current_user)):
+    """Return the authenticated user's full profile."""
+    return get_own_profile(current_user)
+
+
+@app.patch("/api/profile/me/student")
+def update_my_student_profile_endpoint(
+    payload: StudentProfileUpdateRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Update general and student-specific profile fields for the authenticated user."""
+    return update_student_profile(current_user, payload)
+
+
+@app.patch("/api/profile/me/teacher")
+def update_my_teacher_profile_endpoint(
+    payload: TeacherProfileUpdateRequest,
+    current_user: Dict[str, Any] = Depends(_require_teacher_user),
+):
+    """Update general and teacher/tutor-specific profile fields (requires verified tutor role)."""
+    return update_teacher_profile(current_user, payload)
+
+
+@app.get("/api/profile/user/{target_email}")
+def get_user_profile_by_email_endpoint(
+    target_email: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """IDOR-protected profile lookup (own profile or verified teacher/tutor only)."""
+    return get_target_user_profile(current_user, target_email)
 
 
 @app.get("/api/auth/role")

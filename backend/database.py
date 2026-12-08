@@ -10,9 +10,12 @@ from __future__ import annotations
 import os
 import re
 import json
+import logging
 import uuid
 import datetime
 import time
+
+logger = logging.getLogger("lecturescribe.database")
 from contextlib import contextmanager
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Mapping, Tuple
@@ -1081,6 +1084,18 @@ class RelationalDBManager:
                             last_login_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
                         );
                         CREATE INDEX IF NOT EXISTS idx_users_email ON lecturescribe_users(email);
+                        ALTER TABLE lecturescribe_users ADD COLUMN IF NOT EXISTS username VARCHAR(64);
+                        ALTER TABLE lecturescribe_users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+                        ALTER TABLE lecturescribe_users ADD COLUMN IF NOT EXISTS bio TEXT DEFAULT '';
+                        ALTER TABLE lecturescribe_users ADD COLUMN IF NOT EXISTS institution VARCHAR(255) DEFAULT '';
+                        ALTER TABLE lecturescribe_users ADD COLUMN IF NOT EXISTS department VARCHAR(255) DEFAULT '';
+                        ALTER TABLE lecturescribe_users ADD COLUMN IF NOT EXISTS timezone VARCHAR(64) DEFAULT 'UTC';
+                        ALTER TABLE lecturescribe_users ADD COLUMN IF NOT EXISTS social_links JSONB DEFAULT '{}'::jsonb;
+                        ALTER TABLE lecturescribe_users ADD COLUMN IF NOT EXISTS student_profile JSONB DEFAULT '{}'::jsonb;
+                        ALTER TABLE lecturescribe_users ADD COLUMN IF NOT EXISTS teacher_profile JSONB DEFAULT '{}'::jsonb;
+                        ALTER TABLE lecturescribe_users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW();
+                        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower
+                            ON lecturescribe_users (LOWER(username)) WHERE username IS NOT NULL;
 
                         CREATE TABLE IF NOT EXISTS lecturescribe_course_memberships (
                             id SERIAL PRIMARY KEY,
@@ -9407,6 +9422,432 @@ class RelationalDBManager:
             "is_student": effective_role == "student",
             "course_roles": course_roles,
         }
+
+    def _build_auth_session_payload(self, user_record: Dict[str, Any]) -> Dict[str, Any]:
+        """Build the unified auth session dict shared by Google OAuth and password login."""
+        clean_email = str(user_record.get("email") or "").strip().lower()
+        course_roles = self.get_user_course_roles(clean_email)
+        system_role = self._normalize_role(user_record.get("system_role"), "student")
+        active_view_role = (
+            self._normalize_role(user_record.get("active_view_role"), "")
+            if user_record.get("active_view_role")
+            else None
+        )
+        effective_role = active_view_role or system_role or "student"
+        return {
+            "email": clean_email,
+            "username": user_record.get("username") or "",
+            "name": user_record.get("name") or user_record.get("username") or clean_email.split("@")[0],
+            "picture_url": user_record.get("picture_url"),
+            "has_password": bool(user_record.get("password_hash")),
+            "system_role": system_role,
+            "active_view_role": active_view_role,
+            "effective_role": effective_role,
+            "is_tutor": effective_role == "tutor",
+            "is_student": effective_role == "student",
+            "course_roles": course_roles,
+        }
+
+    def _invalidate_redis_user_cache(self, email: str) -> None:
+        """Best-effort Redis cache invalidation after user/auth/profile mutations."""
+        try:
+            from backend.redis_cache import redis_cache
+            if redis_cache.is_available:
+                redis_cache.invalidate_user(email)
+        except Exception as err:
+            logger.warning(f"[Database] Redis user cache invalidation skipped for '{email}': {err}")
+
+    def _merge_user_memory_cache(self, email: str, row: Dict[str, Any]) -> Dict[str, Any]:
+        """Merge updated DB columns into in-memory user cache without wiping profile fields."""
+        clean_email = (email or "").strip().lower()
+        merged = dict(self._users_memory_cache.get(clean_email) or {})
+        merged.update(row)
+        merged["_cached_at"] = time.time()
+        self._users_memory_cache[clean_email] = merged
+        return merged
+
+    def register_password_user(
+        self,
+        username: str,
+        email: str,
+        password: str,
+        name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Register a new username/password account.
+        Rejects any email that already exists (including Google-only accounts) to prevent
+        unauthenticated account takeover; existing Google users must sign in with Google
+        and use authenticated set-password.
+        """
+        from backend.password_auth import hash_password, validate_email, validate_password, validate_username
+
+        clean_username, u_err = validate_username(username)
+        if u_err:
+            raise ValueError(u_err)
+        clean_email, e_err = validate_email(email)
+        if e_err:
+            raise ValueError(e_err)
+        p_err = validate_password(password)
+        if p_err:
+            raise ValueError(p_err)
+
+        display_name = (name or "").strip() or clean_username
+        pwd_hash = hash_password(password)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        is_env_tutor = self._is_bootstrap_tutor_email(clean_email)
+        initial_role = "tutor" if is_env_tutor else "student"
+
+        conn = None
+        if HAS_PSYCOPG2 and self.postgres_url:
+            try:
+                conn = self._get_connection()
+                with conn:
+                    with conn.cursor() as cursor:
+                        cursor.execute(
+                            "SELECT email FROM lecturescribe_users WHERE LOWER(username) = LOWER(%s) AND LOWER(email) != LOWER(%s);",
+                            (clean_username, clean_email),
+                        )
+                        if cursor.fetchone():
+                            raise ValueError("That username is already taken. Please choose another.")
+
+                        cursor.execute(
+                            "SELECT email FROM lecturescribe_users WHERE LOWER(email) = LOWER(%s);",
+                            (clean_email,),
+                        )
+                        if cursor.fetchone():
+                            raise ValueError(
+                                "An account with this email already exists. Please sign in with Google and use 'Set / Change Password' from your account menu."
+                            )
+
+                        cursor.execute(
+                            """
+                            INSERT INTO lecturescribe_users (email, username, password_hash, name, system_role, last_login_at)
+                            VALUES (%s, %s, %s, %s, %s, NOW())
+                            RETURNING email, username, name, picture_url, system_role, active_view_role, password_hash;
+                            """,
+                            (clean_email, clean_username, pwd_hash, display_name, initial_role),
+                        )
+                        row = self._merge_user_memory_cache(clean_email, dict(cursor.fetchone() or {}))
+                        self._invalidate_redis_user_cache(clean_email)
+                        return self._build_auth_session_payload(row)
+            except ValueError:
+                raise
+            except Exception as e:
+                if getattr(e, "pgcode", None) == "23505":
+                    raise ValueError("That username or email is already taken. Please choose another.")
+                logger.error(f"[PasswordAuth] PostgreSQL error in register_password_user: {e}")
+                raise
+            finally:
+                if conn:
+                    conn.close()
+
+        # In-memory fallback (offline / tests only)
+        for mem_email, mem_user in self._users_memory_cache.items():
+            if mem_email != clean_email and str(mem_user.get("username") or "").lower() == clean_username.lower():
+                raise ValueError("That username is already taken. Please choose another.")
+        if clean_email in self._users_memory_cache:
+            raise ValueError(
+                "An account with this email already exists. Please sign in with Google and use 'Set / Change Password' from your account menu."
+            )
+
+        user_record = {
+            "email": clean_email,
+            "username": clean_username,
+            "password_hash": pwd_hash,
+            "name": display_name,
+            "picture_url": None,
+            "system_role": initial_role,
+            "active_view_role": None,
+            "last_login_at": now_iso,
+            "_cached_at": time.time(),
+        }
+        self._users_memory_cache[clean_email] = user_record
+        self._invalidate_redis_user_cache(clean_email)
+        return self._build_auth_session_payload(user_record)
+
+    def authenticate_password_user(self, identifier: str, password: str) -> Optional[Dict[str, Any]]:
+        """Authenticate a user by username or email + password. Returns session payload or None."""
+        from backend.password_auth import dummy_verify_password, verify_password
+
+        clean_id = (identifier or "").strip().lower()
+        if not clean_id or not password:
+            dummy_verify_password(password or "")
+            return None
+
+        user_row: Optional[Dict[str, Any]] = None
+        conn = None
+        if HAS_PSYCOPG2 and self.postgres_url:
+            try:
+                conn = self._get_connection()
+                with conn:
+                    with conn.cursor() as cursor:
+                        cursor.execute(
+                            """
+                            SELECT email, username, name, picture_url, system_role, active_view_role, password_hash
+                            FROM lecturescribe_users
+                            WHERE LOWER(email) = %s OR LOWER(username) = %s
+                            LIMIT 1;
+                            """,
+                            (clean_id, clean_id),
+                        )
+                        fetched = cursor.fetchone()
+                        if fetched:
+                            user_row = dict(fetched)
+                            if user_row.get("password_hash") and verify_password(password, user_row["password_hash"]):
+                                cursor.execute(
+                                    "UPDATE lecturescribe_users SET last_login_at = NOW() WHERE LOWER(email) = LOWER(%s);",
+                                    (user_row["email"],),
+                                )
+                                user_row["_cached_at"] = time.time()
+                                self._users_memory_cache[user_row["email"].lower()] = user_row
+                                return self._build_auth_session_payload(user_row)
+                            return None
+                        dummy_verify_password(password)
+                        return None
+            except Exception as e:
+                print(f"[PostgreSQL PasswordAuth Notice] authenticate_password_user fallback to memory ({e}).")
+            finally:
+                if conn:
+                    conn.close()
+
+        # In-memory fallback
+        for mem_email, mem_user in self._users_memory_cache.items():
+            if mem_email.lower() == clean_id or str(mem_user.get("username") or "").lower() == clean_id:
+                user_row = mem_user
+                break
+        if not user_row or not user_row.get("password_hash"):
+            dummy_verify_password(password)
+            return None
+        if not verify_password(password, user_row["password_hash"]):
+            return None
+        return self._build_auth_session_payload(user_row)
+
+    def set_user_password(
+        self,
+        email: str,
+        new_password: str,
+        username: Optional[str] = None,
+        current_password: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Set an initial password (for a Google-signed-in user) or update an existing password."""
+        from backend.password_auth import hash_password, validate_email, validate_password, validate_username, verify_password
+
+        clean_email, e_err = validate_email(email)
+        if e_err:
+            raise ValueError(e_err)
+        p_err = validate_password(new_password)
+        if p_err:
+            raise ValueError(p_err)
+
+        clean_username: Optional[str] = None
+        if username and username.strip():
+            clean_username, u_err = validate_username(username)
+            if u_err:
+                raise ValueError(u_err)
+
+        pwd_hash = hash_password(new_password)
+        conn = None
+        if HAS_PSYCOPG2 and self.postgres_url:
+            try:
+                conn = self._get_connection()
+                with conn:
+                    with conn.cursor() as cursor:
+                        if clean_username:
+                            cursor.execute(
+                                "SELECT email FROM lecturescribe_users WHERE LOWER(username) = LOWER(%s) AND LOWER(email) != LOWER(%s);",
+                                (clean_username, clean_email),
+                            )
+                            if cursor.fetchone():
+                                raise ValueError("That username is already taken. Please choose another.")
+
+                        cursor.execute(
+                            "SELECT email, username, name, picture_url, system_role, active_view_role, password_hash FROM lecturescribe_users WHERE LOWER(email) = LOWER(%s);",
+                            (clean_email,),
+                        )
+                        existing = cursor.fetchone()
+                        if not existing:
+                            raise ValueError("User account not found.")
+                        if existing.get("password_hash") and not verify_password(current_password or "", existing["password_hash"]):
+                            raise ValueError("Current password is incorrect.")
+
+                        cursor.execute(
+                            """
+                            UPDATE lecturescribe_users
+                            SET password_hash = %s,
+                                username = COALESCE(%s, username),
+                                last_login_at = NOW()
+                            WHERE LOWER(email) = LOWER(%s)
+                            RETURNING email, username, name, picture_url, system_role, active_view_role, password_hash;
+                            """,
+                            (pwd_hash, clean_username, clean_email),
+                        )
+                        row = self._merge_user_memory_cache(clean_email, dict(cursor.fetchone() or {}))
+                        self._invalidate_redis_user_cache(clean_email)
+                        return self._build_auth_session_payload(row)
+            except ValueError:
+                raise
+            except Exception as e:
+                if getattr(e, "pgcode", None) == "23505":
+                    raise ValueError("That username is already taken. Please choose another.")
+                logger.error(f"[PasswordAuth] PostgreSQL error in set_user_password: {e}")
+                raise
+            finally:
+                if conn:
+                    conn.close()
+
+        # In-memory fallback (offline / tests only)
+        existing_mem = self._users_memory_cache.get(clean_email)
+        if not existing_mem:
+            raise ValueError("User account not found.")
+        if clean_username:
+            for mem_email, mem_user in self._users_memory_cache.items():
+                if mem_email != clean_email and str(mem_user.get("username") or "").lower() == clean_username.lower():
+                    raise ValueError("That username is already taken. Please choose another.")
+        if existing_mem.get("password_hash") and not verify_password(current_password or "", existing_mem["password_hash"]):
+            raise ValueError("Current password is incorrect.")
+        existing_mem["password_hash"] = pwd_hash
+        if clean_username:
+            existing_mem["username"] = clean_username
+        existing_mem["_cached_at"] = time.time()
+        self._invalidate_redis_user_cache(clean_email)
+        return self._build_auth_session_payload(existing_mem)
+
+    def _serialize_user_profile(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        """Serialize a user DB/memory row into a sanitized profile dict (never includes password_hash)."""
+        base = self._build_auth_session_payload(row)
+        created_at = row.get("created_at")
+        updated_at = row.get("updated_at")
+        base.update({
+            "bio": str(row.get("bio") or ""),
+            "institution": str(row.get("institution") or ""),
+            "department": str(row.get("department") or ""),
+            "timezone": str(row.get("timezone") or "UTC"),
+            "social_links": dict(row.get("social_links") or {}) if isinstance(row.get("social_links"), dict) else {},
+            "student_profile": dict(row.get("student_profile") or {}) if isinstance(row.get("student_profile"), dict) else {},
+            "teacher_profile": dict(row.get("teacher_profile") or {}) if isinstance(row.get("teacher_profile"), dict) else {},
+            "created_at": created_at.isoformat() if isinstance(created_at, (datetime.date, datetime.datetime)) else created_at,
+            "updated_at": updated_at.isoformat() if isinstance(updated_at, (datetime.date, datetime.datetime)) else updated_at,
+        })
+        return base
+
+    def get_user_profile(self, email: str) -> Optional[Dict[str, Any]]:
+        """Fetch full sanitized profile for a user by email (PostgreSQL with in-memory fallback)."""
+        clean_email = (email or "").strip().lower()
+        if not clean_email:
+            return None
+
+        conn = None
+        if HAS_PSYCOPG2 and self.postgres_url:
+            try:
+                conn = self._get_connection()
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT email, username, name, picture_url, system_role, active_view_role,
+                               password_hash, bio, institution, department, timezone,
+                               social_links, student_profile, teacher_profile, created_at, updated_at
+                        FROM lecturescribe_users
+                        WHERE LOWER(email) = LOWER(%s)
+                        LIMIT 1;
+                        """,
+                        (clean_email,),
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        row_dict = dict(row)
+                        row_dict["_cached_at"] = time.time()
+                        self._users_memory_cache[clean_email] = row_dict
+                        return self._serialize_user_profile(row_dict)
+                    return None
+            except Exception as e:
+                print(f"[PostgreSQL Profile Notice] get_user_profile fallback to memory ({e}).")
+            finally:
+                if conn:
+                    conn.close()
+
+        mem = self._users_memory_cache.get(clean_email)
+        return self._serialize_user_profile(mem) if mem else None
+
+    def update_user_profile(self, email: str, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """Persist allowlisted profile fields for a user using parameterized SQL (never modifies roles/passwords)."""
+        clean_email = (email or "").strip().lower()
+        if not clean_email:
+            raise ValueError("email is required.")
+
+        allowed_text = ("name", "username", "bio", "picture_url", "institution", "department", "timezone")
+        allowed_json = ("social_links", "student_profile", "teacher_profile")
+        new_username = updates.get("username")
+
+        conn = None
+        if HAS_PSYCOPG2 and self.postgres_url:
+            try:
+                conn = self._get_connection()
+                with conn:
+                    with conn.cursor() as cursor:
+                        if new_username:
+                            cursor.execute(
+                                "SELECT email FROM lecturescribe_users WHERE LOWER(username) = LOWER(%s) AND LOWER(email) != LOWER(%s);",
+                                (new_username, clean_email),
+                            )
+                            if cursor.fetchone():
+                                raise ValueError("That username is already taken. Please choose another.")
+
+                        set_clauses: List[str] = []
+                        params: List[Any] = []
+                        for col in allowed_text:
+                            if col in updates:
+                                set_clauses.append(f"{col} = %s")
+                                params.append(updates[col])
+                        for col in allowed_json:
+                            if col in updates:
+                                set_clauses.append(f"{col} = %s::jsonb")
+                                params.append(json.dumps(updates[col] or {}))
+                        set_clauses.append("updated_at = NOW()")
+                        params.append(clean_email)
+
+                        cursor.execute(
+                            f"""
+                            UPDATE lecturescribe_users
+                            SET {', '.join(set_clauses)}
+                            WHERE LOWER(email) = LOWER(%s)
+                            RETURNING email, username, name, picture_url, system_role, active_view_role,
+                                      password_hash, bio, institution, department, timezone,
+                                      social_links, student_profile, teacher_profile, created_at, updated_at;
+                            """,
+                            tuple(params),
+                        )
+                        row = cursor.fetchone()
+                        if not row:
+                            raise ValueError("User profile not found.")
+                        row_dict = dict(row)
+                        row_dict["_cached_at"] = time.time()
+                        self._users_memory_cache[clean_email] = row_dict
+                        return self._serialize_user_profile(row_dict)
+            except ValueError:
+                raise
+            except Exception as e:
+                if getattr(e, "pgcode", None) == "23505":
+                    raise ValueError("That username is already taken. Please choose another.")
+                logger.error(f"[Profile] PostgreSQL error in update_user_profile: {e}")
+                raise
+            finally:
+                if conn:
+                    conn.close()
+
+        # In-memory fallback (offline / tests)
+        mem = self._users_memory_cache.get(clean_email)
+        if not mem:
+            raise ValueError("User profile not found.")
+        if new_username:
+            for mem_email, mem_user in self._users_memory_cache.items():
+                if mem_email != clean_email and str(mem_user.get("username") or "").lower() == str(new_username).lower():
+                    raise ValueError("That username is already taken. Please choose another.")
+        for col in allowed_text + allowed_json:
+            if col in updates:
+                mem[col] = updates[col]
+        mem["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        mem["_cached_at"] = time.time()
+        return self._serialize_user_profile(mem)
 
     def get_user_role_info(self, email: Optional[str], course_identifier: Optional[str] = None, bypass_cache: bool = False) -> Dict[str, Any]:
         """Resolve effective role for a user globally or within a specific course context."""

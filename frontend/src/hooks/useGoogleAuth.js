@@ -46,25 +46,69 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
     }
   });
   const [courseRoles, setCourseRoles] = useState({});
+  const [sessionToken, setSessionToken] = useState(() => {
+    try {
+      return localStorage.getItem('lecturescribe_session_token') || '';
+    } catch {
+      return '';
+    }
+  });
 
-  const syncUserRoleSession = async (userObj) => {
+  const persistSessionToken = (token) => {
+    if (!token || typeof token !== 'string') return;
+    setSessionToken(token);
+    try {
+      localStorage.setItem('lecturescribe_session_token', token);
+    } catch {}
+  };
+
+  const updateLocalUserProfile = (patch) => {
+    if (!patch || typeof patch !== 'object') return;
+    setGoogleUser((prev) => {
+      if (!prev) return prev;
+      const merged = {
+        ...prev,
+        ...(patch.name ? { name: patch.name } : {}),
+        ...(patch.username !== undefined ? { username: patch.username } : {}),
+        ...(patch.picture_url !== undefined ? { picture: patch.picture_url || prev.picture } : {})
+      };
+      try {
+        localStorage.setItem('lecturescribe_google_user', JSON.stringify(merged));
+      } catch {}
+      return merged;
+    });
+  };
+
+  const syncUserRoleSession = async (userObj, googleAccessToken = null) => {
     const email = userObj?.email;
     if (!email || email === 'Google User') {
       setUserRoleState('guest');
       return 'guest';
     }
     try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (sessionToken) {
+        headers.Authorization = `Bearer ${sessionToken}`;
+      }
+      const payload = {
+        email,
+        name: userObj.name || null,
+        picture_url: userObj.picture || null
+      };
+      const resolvedGoogleToken = googleAccessToken || gdriveAccessToken || null;
+      if (resolvedGoogleToken) {
+        payload.google_access_token = resolvedGoogleToken;
+      }
       const res = await fetch(`${API_BASE}/api/auth/session`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email,
-          name: userObj.name || null,
-          picture_url: userObj.picture || null
-        })
+        headers,
+        body: JSON.stringify(payload)
       });
       if (res.ok) {
         const data = await res.json();
+        if (data.session_token) {
+          persistSessionToken(data.session_token);
+        }
         const effective = data.effective_role === 'tutor' ? 'tutor' : 'student';
         setUserRoleState(effective);
         if (data.course_roles && typeof data.course_roles === 'object') {
@@ -132,7 +176,114 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
 
   const [gdriveError, setGdriveError] = useState(null);
   const [isDownloadModalOpen, setIsDownloadModalOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState('login');
   const pollIntervalRef = useRef(null);
+
+  // Prefetch Google OAuth client_id on mount so Sign-In popup opens synchronously on click
+  // (avoids losing user-gesture activation and getting blocked in Incognito windows).
+  useEffect(() => {
+    let isMounted = true;
+    fetch(`${API_BASE}/api/cloud/gdrive/status`)
+      .then((res) => (res && res.ok ? res.json() : null))
+      .then((data) => {
+        if (isMounted && data) {
+          setGdriveStatus(data);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const openAuthModal = (mode = 'login') => {
+    setAuthModalMode(mode);
+    setAuthModalOpen(true);
+    setGdriveError(null);
+  };
+
+  const closeAuthModal = () => {
+    setAuthModalOpen(false);
+  };
+
+  const applyPasswordAuthSession = (data) => {
+    const userPayload = data?.user || {
+      email: data?.email,
+      username: data?.username || '',
+      name: data?.name || data?.username || data?.email,
+      picture: data?.picture_url || null,
+      auth_provider: 'password',
+      has_password: true
+    };
+    if (data?.session_token) {
+      persistSessionToken(data.session_token);
+    }
+    setGoogleUser(userPayload);
+    const effective = data?.effective_role === 'tutor' ? 'tutor' : 'student';
+    setUserRoleState(effective);
+    if (data?.course_roles && typeof data.course_roles === 'object') {
+      setCourseRoles(data.course_roles);
+    }
+    try {
+      localStorage.setItem('lecturescribe_google_user', JSON.stringify(userPayload));
+      localStorage.setItem('lecturescribe_user_role', effective);
+    } catch {}
+    setGdriveError(null);
+    if (typeof onUploadSuccess === 'function' && userPayload.email) {
+      onUploadSuccess(userPayload.email);
+    }
+    return userPayload;
+  };
+
+  const handlePasswordLogin = async (identifier, password) => {
+    const res = await fetch(`${API_BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier, password })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || 'Invalid username/email or password.');
+    }
+    return applyPasswordAuthSession(data);
+  };
+
+  const handlePasswordRegister = async ({ username, email, password, name }) => {
+    const res = await fetch(`${API_BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, email, password, name })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || 'Could not create account.');
+    }
+    return applyPasswordAuthSession(data);
+  };
+
+  const handleSetPassword = async ({ username, newPassword, currentPassword }) => {
+    if (!sessionToken) {
+      throw new Error('Your session has expired. Please sign in again before changing your password.');
+    }
+    const res = await fetch(`${API_BASE}/api/auth/set-password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionToken}`
+      },
+      body: JSON.stringify({
+        username,
+        new_password: newPassword,
+        current_password: currentPassword
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || 'Could not update password.');
+    }
+    return applyPasswordAuthSession(data);
+  };
 
   const handleGoogleSignIn = async (autoStartUpload = false, forceConsent = false) => {
     let currentStatus = gdriveStatus;
@@ -170,6 +321,13 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
         client_id: activeClientId,
         scope: 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email',
         hint: googleUser?.email || undefined,
+        error_callback: (err) => {
+          if (err?.type === 'popup_failed_to_open') {
+            setGdriveError('Google Sign-In popup was blocked by your browser. Allow popups or use Username/Password Sign In.');
+          } else if (err?.type !== 'popup_closed') {
+            setGdriveError(`Google Sign-In failed (${err?.type || 'unknown error'}). You can use Username/Password Sign In instead.`);
+          }
+        },
         callback: async (tokenResponse) => {
           if (tokenResponse.error) {
             console.error("Google Sign-in error:", tokenResponse);
@@ -209,7 +367,7 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
                 const uData = await uRes.json();
                 setGoogleUser(uData);
                 try { localStorage.setItem('lecturescribe_google_user', JSON.stringify(uData)); } catch {}
-                await syncUserRoleSession(uData);
+                await syncUserRoleSession(uData, token);
                 if (typeof onUploadSuccess === 'function') onUploadSuccess(uData.email);
               } else {
                 setGoogleUser({ email: 'Google User' });
@@ -228,7 +386,9 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
           }
         },
       });
-      tokenClient.requestAccessToken(isDownloadModalOpen || forceConsent ? { prompt: 'consent' } : {});
+      tokenClient.requestAccessToken({
+        prompt: isDownloadModalOpen || forceConsent ? 'consent' : 'select_account'
+      });
     } catch (err) {
       console.error("Google OAuth Exception:", err);
       setGdriveError(`Failed to initialize Google Sign-in: ${err.message}`);
@@ -242,6 +402,7 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
       } catch {}
     }
     setGdriveAccessToken('');
+    setSessionToken('');
     setGoogleUser(null);
     setUserRoleState('guest');
     setCourseRoles({});
@@ -250,6 +411,7 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
       localStorage.removeItem('lecturescribe_gdrive_token_expires');
       localStorage.removeItem('lecturescribe_google_user');
       localStorage.removeItem('lecturescribe_user_role');
+      localStorage.removeItem('lecturescribe_session_token');
     } catch {}
   };
 
@@ -389,6 +551,8 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
     gdriveJob,
     gdriveUploading,
     gdriveAccessToken,
+    sessionToken,
+    updateLocalUserProfile,
     googleUser,
     // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never destructured by callers (used internally only).
     setGoogleUser,
@@ -409,6 +573,13 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
     isDownloadModalOpen,
     openDownloadModal,
     closeDownloadModal,
+    authModalOpen,
+    authModalMode,
+    openAuthModal,
+    closeAuthModal,
+    handlePasswordLogin,
+    handlePasswordRegister,
+    handleSetPassword,
     handleGoogleSignIn,
     handleGoogleSignOut,
     handleStartGdriveUpload

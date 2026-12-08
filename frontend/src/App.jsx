@@ -2,9 +2,11 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { ThemeProvider } from '@mui/material/styles';
 import CssBaseline from '@mui/material/CssBaseline';
 import useMediaQuery from '@mui/material/useMediaQuery';
+import Snackbar from '@mui/material/Snackbar';
+import Alert from '@mui/material/Alert';
 
 import { useThemeStore, LMS_THEMES, applyThemeCssVariables, createAppMuiTheme } from './store/themeStore';
-import { parsePathRoute, getLectureTabFromPath, getCourseTabFromPath, normalizeCourseSlug, isCalendarPath, isLlmAuditPath } from './utils/routing';
+import { parsePathRoute, getLectureTabFromPath, getCourseTabFromPath, normalizeCourseSlug, isCalendarPath, isLlmAuditPath, isProfilePath } from './utils/routing';
 
 import { useGoogleAuth } from './hooks/useGoogleAuth';
 import { useUserLibrary } from './hooks/useUserLibrary';
@@ -30,6 +32,8 @@ import DownloadModal from './components/modals/DownloadModal';
 import UploadResourceModal from './components/modals/UploadResourceModal';
 import ResourcePreviewModal from './components/modals/ResourcePreviewModal';
 import QuickSnapModal from './components/modals/QuickSnapModal';
+import AuthModal from './components/modals/AuthModal';
+import ProfileView from './components/profile/ProfileView';
 
 export default function App() {
   const isNonDesktop = useMediaQuery('(max-width:899px)');
@@ -333,6 +337,12 @@ export default function App() {
           onSwitchRole={auth.switchUserRole}
           handleGoogleSignIn={auth.handleGoogleSignIn}
           handleGoogleSignOut={auth.handleGoogleSignOut}
+          onOpenAuthModal={auth.openAuthModal}
+          onNavigateProfile={() => {
+            setActiveNoteId(null);
+            setActiveData(null);
+            navigateTo('/profile');
+          }}
           handleBackToHub={handleNavigateHome}
           handleNavigateHome={handleNavigateHome}
           onNavigateCalendar={() => {
@@ -376,6 +386,14 @@ export default function App() {
             }}
             googleUser={auth.googleUser}
             currentTheme={currentTheme}
+          />
+        ) : isProfilePath(currentPath) ? (
+          <ProfileView
+            sessionToken={auth.sessionToken}
+            googleUser={auth.googleUser}
+            onProfileSynced={auth.updateLocalUserProfile}
+            onOpenSetPassword={() => auth.openAuthModal('set-password')}
+            onBackHome={handleNavigateHome}
           />
         ) : isLlmAuditPath(currentPath) ? (
           <LLMAuditView onNavigateBack={handleNavigateHome} />
@@ -550,6 +568,28 @@ export default function App() {
           onClose={resources.closePreviewModal}
           resource={resources.previewResource}
         />
+
+        <AuthModal
+          open={auth.authModalOpen}
+          mode={auth.authModalMode}
+          onClose={auth.closeAuthModal}
+          googleUser={auth.googleUser}
+          onLogin={auth.handlePasswordLogin}
+          onRegister={auth.handlePasswordRegister}
+          onSetPassword={auth.handleSetPassword}
+          onGoogleSignIn={auth.handleGoogleSignIn}
+        />
+
+        <Snackbar
+          open={Boolean(auth.gdriveError) && !auth.isDownloadModalOpen}
+          autoHideDuration={7000}
+          onClose={() => auth.setGdriveError(null)}
+          anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+        >
+          <Alert severity="warning" variant="filled" onClose={() => auth.setGdriveError(null)} sx={{ borderRadius: 2 }}>
+            {auth.gdriveError}
+          </Alert>
+        </Snackbar>
 
         {isNonDesktop && (
           <QuickSnapModal

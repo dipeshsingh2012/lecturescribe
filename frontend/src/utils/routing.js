@@ -69,6 +69,11 @@ export const isLlmAuditPath = (path = (typeof window !== 'undefined' ? window.lo
   return /^\/llm-audit(?:\/|$|\?)/i.test(path);
 };
 
+export const isProfilePath = (path = (typeof window !== 'undefined' ? window.location.pathname : '/')) => {
+  if (!path) return false;
+  return /^\/profile(?:\/|$|\?)/i.test(path);
+};
+
 export const getCourseNameFromPath = (path = (typeof window !== 'undefined' ? window.location.pathname : '/')) => {
   return parsePathRoute(path).courseName;
 };

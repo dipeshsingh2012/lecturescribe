@@ -24,7 +24,9 @@ import {
   GraduationCap,
   ShieldCheck,
   ArrowLeftRight,
-  Calendar as CalendarIcon
+  Calendar as CalendarIcon,
+  KeyRound,
+  User
 } from 'lucide-react';
 import { ProtonThemeSelector } from '@dipesh.singh/proton';
 import { LMS_THEMES } from '../../store/themeStore';
@@ -43,6 +45,8 @@ export default function Header({
   onSwitchRole,
   handleGoogleSignIn,
   handleGoogleSignOut,
+  onOpenAuthModal,
+  onNavigateProfile,
   handleBackToHub,
   handleNavigateHome,
   onNavigateCalendar,
@@ -343,26 +347,48 @@ export default function Header({
           />
         )}
 
-        {/* Top-Right Google Sign-In or User Profile Menu */}
+        {/* Top-Right Sign-In Buttons or User Profile Menu */}
         {!googleUser ? (
-          <Button
-            variant="contained"
-            onClick={() => handleGoogleSignIn(false)}
-            startIcon={<GoogleIcon />}
-            sx={{
-              background: '#ffffff',
-              color: '#1f2937',
-              textTransform: 'none',
-              fontWeight: 600,
-              fontSize: '0.84rem',
-              borderRadius: '20px',
-              padding: '4px 10px',
-              boxShadow: '0 2px 8px rgba(0,0,0,0.18)',
-              '&:hover': { background: '#f3f4f6' }
-            }}
-          >
-            Sign in with Google
-          </Button>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            {typeof onOpenAuthModal === 'function' && (
+              <Button
+                variant="outlined"
+                onClick={() => onOpenAuthModal('login')}
+                startIcon={<KeyRound size={15} />}
+                data-testid="header-password-signin-btn"
+                sx={{
+                  color: '#ffffff',
+                  borderColor: 'rgba(255, 255, 255, 0.45)',
+                  textTransform: 'none',
+                  fontWeight: 600,
+                  fontSize: '0.82rem',
+                  borderRadius: '20px',
+                  padding: '4px 12px',
+                  '&:hover': { borderColor: '#ffffff', bgcolor: 'rgba(255, 255, 255, 0.14)' }
+                }}
+              >
+                Sign In
+              </Button>
+            )}
+            <Button
+              variant="contained"
+              onClick={() => handleGoogleSignIn(false)}
+              startIcon={<GoogleIcon />}
+              sx={{
+                background: '#ffffff',
+                color: '#1f2937',
+                textTransform: 'none',
+                fontWeight: 600,
+                fontSize: '0.84rem',
+                borderRadius: '20px',
+                padding: '4px 10px',
+                boxShadow: '0 2px 8px rgba(0,0,0,0.18)',
+                '&:hover': { background: '#f3f4f6' }
+              }}
+            >
+              Sign in with Google
+            </Button>
+          </Box>
         ) : (
           <>
             <Tooltip title={isTutor ? "Tutor Mode (Instructor capabilities enabled) — Click to switch to Student view" : "Student Mode (Learner view) — Click to switch to Tutor view"}>
@@ -481,6 +507,42 @@ export default function Header({
                   My Lecture Library ({userLibrary.length})
                 </Typography>
               </MenuItem>
+              {typeof onNavigateProfile === 'function' && (
+                <MenuItem
+                  component={LinkBehavior}
+                  href="/profile"
+                  data-testid="menu-my-profile"
+                  onClick={() => {
+                    setUserMenuAnchor(null);
+                    onNavigateProfile();
+                  }}
+                  sx={{ borderRadius: 1, py: 1 }}
+                >
+                  <ListItemIcon>
+                    <User size={18} color="#38bdf8" />
+                  </ListItemIcon>
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                    My Profile
+                  </Typography>
+                </MenuItem>
+              )}
+              {typeof onOpenAuthModal === 'function' && (
+                <MenuItem
+                  data-testid="menu-set-password"
+                  onClick={() => {
+                    setUserMenuAnchor(null);
+                    onOpenAuthModal('set-password');
+                  }}
+                  sx={{ borderRadius: 1, py: 1 }}
+                >
+                  <ListItemIcon>
+                    <KeyRound size={18} color="#a855f7" />
+                  </ListItemIcon>
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                    Set / Change Password
+                  </Typography>
+                </MenuItem>
+              )}
               <MenuItem
                 onClick={() => {
                   setUserMenuAnchor(null);

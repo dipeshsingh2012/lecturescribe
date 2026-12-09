@@ -20,6 +20,27 @@ from backend.assignment_studio_service import (
 client = TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def _studio_test_auth(monkeypatch):
+    from backend.auth_dependencies import create_session_token
+    token = create_session_token("student@iiitdwd.ac.in")
+    monkeypatch.setattr(
+        db_manager,
+        "get_user_profile",
+        lambda e: {
+            "email": (e or "").strip().lower(),
+            "name": "Test Tutor",
+            "role": "tutor",
+            "system_role": "tutor",
+            "effective_role": "tutor",
+            "is_tutor": True,
+        },
+    )
+    client.headers.update({"Authorization": f"Bearer {token}"})
+    yield
+    client.headers.pop("Authorization", None)
+
+
 @pytest.fixture
 def mock_llm_responses(monkeypatch):
     """Mock LLM completions so tests execute fast and deterministically."""
@@ -284,8 +305,6 @@ def test_studio_api_endpoints(mock_llm_responses):
         json={
             "prompt": "Explain Backpropagation through time (BPTT).",
             "title": "BPTT Study",
-            "role": "student",
-            "user_email": "student@iiitdwd.ac.in"
         }
     )
     assert resp1.status_code == 200
@@ -298,7 +317,6 @@ def test_studio_api_endpoints(mock_llm_responses):
         f"/api/course/{course}/assignments/studio/{sid}/chat",
         json={
             "message": "Let's generate the first draft now.",
-            "user_email": "student@iiitdwd.ac.in"
         }
     )
     assert resp2.status_code == 200
@@ -794,7 +812,16 @@ def test_studio_content_verification_and_citation_audit(monkeypatch):
     assert report["summary"]["flagged_claims_count"] == 1
     assert any(i["category"] == "internal_timestamp" for i in report["structural_issues"])
 
-    # Also test endpoint /verify
+    # Also test endpoint /verify (seed studio session for ownership check)
+    db_manager.create_assignment(
+        assignment_id="asgn_studio_verify",
+        course_name="1.8 Introduction to Research",
+        user_email="student@iiitdwd.ac.in",
+        title="Verify Test",
+        source_filename="verify.md",
+        source_blob_name="courses/research/verify.md",
+        status="drafting",
+    )
     resp = client.post(
         "/api/course/1.8%20Introduction%20to%20Research/assignments/studio/asgn_studio_verify/verify",
         json={"draft_markdown": sample_md, "include_llm_critic": True},

@@ -924,59 +924,72 @@ def get_assignment_workspace(assignment_id: str) -> str:
 
 def sync_assignment_datasets(course_slug: str, assignment_id: str, workspace_dir: str, dataset_files: List[str]) -> List[str]:
     """Ensure all dataset files uploaded for this assignment are downloaded from GCS into workspace."""
+    from backend.assignment_auth import safe_join_within, sanitize_safe_filename
+
     available = set()
     if os.path.exists(workspace_dir):
         for fname in os.listdir(workspace_dir):
-            if os.path.isfile(os.path.join(workspace_dir, fname)):
+            full = os.path.join(workspace_dir, fname)
+            if not os.path.islink(full) and os.path.isfile(full):
                 available.add(fname)
 
     for fname in (dataset_files or []):
-        target_path = os.path.join(workspace_dir, fname)
+        try:
+            safe_name = sanitize_safe_filename(fname)
+            target_path = safe_join_within(workspace_dir, safe_name)
+        except Exception as name_err:
+            logger.warning(f"[Assignment Dataset Notice] Skipped unsafe dataset filename '{fname}': {name_err}")
+            continue
         if not os.path.exists(target_path):
-            blob_name = GCSStorageService.get_assignment_blob_path(course_slug, assignment_id, fname)
+            blob_name = GCSStorageService.get_assignment_blob_path(course_slug, assignment_id, safe_name)
             data = gcs_storage_service.get_blob_bytes(blob_name)
             if data:
                 with open(target_path, "wb") as f:
                     f.write(data)
-                available.add(fname)
+                available.add(safe_name)
     return sorted(list(available))
 
 
+def _extract_error_text(outputs: List[Dict[str, Any]]) -> str:
+    """Extract concatenated error/stderr text from kernel execution outputs."""
+    parts: List[str] = []
+    for out in outputs:
+        otype = out.get("output_type")
+        if otype == "error":
+            tb = out.get("traceback") or []
+            parts.append("".join(tb) if isinstance(tb, list) else str(tb))
+        elif otype == "stream" and out.get("name") == "stderr":
+            txt = out.get("text") or []
+            parts.append("".join(txt) if isinstance(txt, list) else str(txt))
+    return "\n".join(p.strip() for p in parts if p and p.strip())
+
+
 def execute_code_cells(cells: List[Dict[str, Any]], work_dir: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Execute Python code cells in order within a persistent namespace and work directory."""
-    os.environ['MPLCONFIGDIR'] = '/tmp/matplotlib'
-    try:
-        os.makedirs('/tmp/matplotlib', exist_ok=True)
-    except Exception:
-        pass
+    """Execute Python code cells in order inside an isolated subprocess kernel (never in-process exec)."""
+    import tempfile
+    from backend.colab_kernel_service import ColabKernelSession
 
-    try:
-        import matplotlib
-        matplotlib.use('Agg')
-    except Exception:
-        pass
+    ephemeral_dir: Optional[tempfile.TemporaryDirectory] = None
+    if work_dir and os.path.isdir(work_dir):
+        exec_dir = work_dir
+    else:
+        ephemeral_dir = tempfile.TemporaryDirectory(prefix="ls_exec_cells_")
+        exec_dir = ephemeral_dir.name
 
-    executed_cells = []
+    kernel = ColabKernelSession(session_id=f"exec_{uuid.uuid4().hex[:10]}", work_dir=exec_dir)
+    executed_cells: List[Dict[str, Any]] = []
     execution_counter = 1
 
-    shared_namespace = {"__name__": "__main__"}
     try:
-        exec(COLAB_RUNTIME_HEADER, shared_namespace)
-    except Exception as init_err:
-        logger.warning(f"[Code Execution Notice] Failed initializing runtime header: {init_err}")
+        try:
+            kernel.execute(COLAB_RUNTIME_HEADER, timeout_sec=15)
+        except Exception as init_err:
+            logger.warning(f"[Code Execution Notice] Failed initializing runtime header: {init_err}")
 
-    orig_cwd = os.getcwd()
-    if work_dir and os.path.isdir(work_dir):
-        os.chdir(work_dir)
-
-    try:
         for cell in cells:
             cell_type = cell.get("cell_type", "markdown")
             source = cell.get("source", "")
-            if isinstance(source, list):
-                source_str = "".join(source)
-            else:
-                source_str = str(source)
+            source_str = "".join(source) if isinstance(source, list) else str(source)
 
             if cell_type != "code":
                 executed_cells.append({
@@ -986,93 +999,24 @@ def execute_code_cells(cells: List[Dict[str, Any]], work_dir: Optional[str] = No
                 })
                 continue
 
-            outputs = []
-            captured_stdout = io.StringIO()
-            captured_stderr = io.StringIO()
-            old_stdout = sys.stdout
-            old_stderr = sys.stderr
+            res = kernel.execute(source_str, timeout_sec=45)
+            outputs = list(res.get("outputs") or [])
+            err_text = _extract_error_text(outputs)
 
-            try:
-                sys.stdout = captured_stdout
-                sys.stderr = captured_stderr
-                exec(source_str, shared_namespace)
-            except Exception as ex:
-                captured_stderr.write(f"{type(ex).__name__}: {ex}\n")
-            finally:
-                sys.stdout = old_stdout
-                sys.stderr = old_stderr
-
-            stdout_text = captured_stdout.getvalue()
-            stderr_text = captured_stderr.getvalue()
-
-            # Self-healing retry with LLM if execution produced errors without output
-            if stderr_text and not stdout_text:
+            # Self-healing retry with LLM if execution produced an error (even if stdout also printed)
+            if res.get("status") != "ok" and err_text:
                 logger.info("[Self-Healing Execution] Code cell produced error. Requesting LLM repair...")
                 try:
-                    repaired_source = repair_code_cell_with_llm(source_str, stderr_text)
+                    repaired_source = repair_code_cell_with_llm(source_str, err_text)
                     if repaired_source and repaired_source.strip() != source_str.strip():
-                        re_captured_stdout = io.StringIO()
-                        re_captured_stderr = io.StringIO()
-                        try:
-                            sys.stdout = re_captured_stdout
-                            sys.stderr = re_captured_stderr
-                            exec(repaired_source, shared_namespace)
-                        except Exception as re_ex:
-                            re_captured_stderr.write(f"{type(re_ex).__name__}: {re_ex}\n")
-                        finally:
-                            sys.stdout = old_stdout
-                            sys.stderr = old_stderr
-
-                        re_stdout = re_captured_stdout.getvalue()
-                        re_stderr = re_captured_stderr.getvalue()
-
-                        # If repaired run produced output or cleared the error, adopt it
-                        if re_stdout or not re_stderr:
+                        retry_res = kernel.execute(repaired_source, timeout_sec=45)
+                        retry_outputs = list(retry_res.get("outputs") or [])
+                        if retry_res.get("status") == "ok" or not _extract_error_text(retry_outputs):
                             source_str = repaired_source
-                            stdout_text = re_stdout
-                            stderr_text = re_stderr
+                            outputs = retry_outputs
                             logger.info("[Self-Healing Execution] Code cell successfully repaired by LLM!")
                 except Exception as repair_err:
                     logger.warning(f"[Self-Healing Notice] Repair attempt failed: {repair_err}")
-
-            # Capture stdout print statements
-            if stdout_text:
-                outputs.append({
-                    "output_type": "stream",
-                    "name": "stdout",
-                    "text": [line + "\n" for line in stdout_text.splitlines()]
-                })
-
-            # Capture Matplotlib Figures/Plots if generated
-            try:
-                import matplotlib.pyplot as _plt
-                fig_nums = _plt.get_fignums()
-                for num in fig_nums:
-                    fig = _plt.figure(num)
-                    buf = io.BytesIO()
-                    fig.savefig(buf, format='png', bbox_inches='tight', dpi=100)
-                    buf.seek(0)
-                    img_b64 = base64.b64encode(buf.read()).decode('utf-8')
-                    outputs.append({
-                        "output_type": "display_data",
-                        "data": {
-                            "image/png": img_b64,
-                            "text/plain": "<Figure size ...>"
-                        },
-                        "metadata": {}
-                    })
-                _plt.close('all')
-            except Exception as fig_err:
-                logger.warning(f"[Figure Capture Notice]: {fig_err}")
-
-            # Capture runtime errors
-            if stderr_text and not stdout_text:
-                outputs.append({
-                    "output_type": "error",
-                    "ename": "RuntimeError",
-                    "evalue": stderr_text.strip().splitlines()[-1] if stderr_text.strip() else "Error",
-                    "traceback": [line + "\n" for line in stderr_text.splitlines()[-6:]]
-                })
 
             executed_cells.append({
                 "cell_type": "code",
@@ -1083,7 +1027,12 @@ def execute_code_cells(cells: List[Dict[str, Any]], work_dir: Optional[str] = No
             })
             execution_counter += 1
     finally:
-        os.chdir(orig_cwd)
+        kernel.shutdown()
+        if ephemeral_dir is not None:
+            try:
+                ephemeral_dir.cleanup()
+            except Exception:
+                pass
 
     return executed_cells
 
@@ -1205,16 +1154,18 @@ def render_notebook_to_html(notebook: Dict[str, Any], course_name: str, title: s
                 elif out_type in ("display_data", "execute_result"):
                     data = out.get("data", {})
                     if "image/png" in data:
-                        png_b64 = data["image/png"]
-                        outputs_html.append(f"""
+                        from backend.assignment_auth import validate_base64_image
+                        png_b64 = validate_base64_image(str(data["image/png"]))
+                        if png_b64:
+                            outputs_html.append(f"""
                         <div class="colab-output colab-plot" style="margin: 12px 0; text-align: center;">
                             <img src="data:image/png;base64,{png_b64}" style="max-width: 100%; height: auto; border: 1px solid #dadce0; border-radius: 6px; box-shadow: 0 1px 3px rgba(0,0,0,0.08);" alt="Plot output" />
                         </div>
                         """)
                     elif "text/html" in data:
+                        from backend.assignment_auth import sanitize_notebook_html
                         html_val = "".join(data["text/html"]) if isinstance(data["text/html"], list) else str(data["text/html"])
-                        # Strip <script> tags defensively while preserving Pandas/Styler tables & inline styles
-                        safe_html = re.sub(r"<script\b[^>]*>[\s\S]*?</script>", "", html_val, flags=re.IGNORECASE)
+                        safe_html = sanitize_notebook_html(html_val)
                         outputs_html.append(f"""
                         <div class="colab-output colab-html-table">
                             {safe_html}
@@ -1399,10 +1350,11 @@ def render_notebook_to_html(notebook: Dict[str, Any], course_name: str, title: s
 
 def convert_html_to_pdf(html_content: str, course_name: str, title: str, notebook: Dict[str, Any]) -> bytes:
     """Convert HTML string to PDF bytes with weasyprint, reportlab, or built-in PDF writer."""
-    # 1. Try WeasyPrint first
+    # 1. Try WeasyPrint first (with SSRF/LFI-safe url_fetcher)
     try:
         import weasyprint
-        pdf_bytes = weasyprint.HTML(string=html_content).write_pdf()
+        from backend.assignment_auth import safe_weasyprint_url_fetcher
+        pdf_bytes = weasyprint.HTML(string=html_content, url_fetcher=safe_weasyprint_url_fetcher).write_pdf()
         if pdf_bytes:
             return pdf_bytes
     except Exception as wp_err:
@@ -1426,8 +1378,8 @@ def convert_html_to_pdf(html_content: str, course_name: str, title: str, noteboo
         stdout_style = ParagraphStyle('StdoutStyle', parent=styles['Code'], fontSize=7.5, leading=10, fontName='Courier', textColor=colors.HexColor('#047857'), backColor=colors.HexColor('#ecfdf5'))
 
         story = []
-        story.append(Paragraph(f"<b>{course_name}</b>", h2_style))
-        story.append(Paragraph(f"<b>{title}</b> (Solution Notebook)", title_style))
+        story.append(Paragraph(f"<b>{html.escape(str(course_name or ''))}</b>", h2_style))
+        story.append(Paragraph(f"<b>{html.escape(str(title or ''))}</b> (Solution Notebook)", title_style))
         story.append(Spacer(1, 10))
 
         cells = notebook.get("cells", [])
@@ -1686,6 +1638,10 @@ def execute_and_finish_assignment(
         error_message=None,
         response_time_ms=elapsed_ms
     )
+    try:
+        db_manager.update_studio_session(assignment_id=assignment_id, notebook_json=notebook)
+    except Exception as sync_err:
+        logger.warning(f"[Assignment Execution] Could not sync notebook_json for ID={assignment_id}: {sync_err}")
     logger.info(f"[Assignment Execution] Successfully completed ID={assignment_id} in {elapsed_ms}ms")
     return updated or {}
 
@@ -2082,43 +2038,46 @@ def evaluate_student_submission_with_ai(
     if isinstance(parsed, dict) and parsed.get("ai_suggested_score") is not None:
         try:
             raw_score = float(parsed["ai_suggested_score"])
+            from backend.ai_metadata import build_ai_metadata
             clamped_score = round(max(0.0, min(max_marks, raw_score)), 1)
             feedback = str(parsed.get("ai_feedback") or "AI SpeedGrader evaluated the submission.").strip()
+            elapsed_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
+            meta = build_ai_metadata(
+                response_time_ms=elapsed_ms,
+                use_router_meta=True,
+                fallback_model="AI SpeedGrader",
+            )
             return {
                 "ai_suggested_score": clamped_score,
                 "max_marks": max_marks,
                 "ai_feedback": feedback,
                 "rubric_breakdown": parsed.get("rubric_breakdown") or [],
-                "response_time_ms": max(1, int(round((time.perf_counter() - t_start) * 1000))),
+                **meta,
             }
         except Exception:
             pass
 
-    # Deterministic heuristic fallback when LLM keys are unavailable or rate-limited
+    # Conservative provisional fallback when LLM keys are unavailable (never auto-inflates to 82-88%)
     word_count = len(student_text.split())
-    has_code_or_math = bool(re.search(r"(def\s+\w+|import\s+\w+|=\s*|\btheta\b|\bmatrix\b|\bsum\b|\bint\b|\breturn\b)", student_text, re.IGNORECASE))
     if word_count == 0 and not file_name:
         ratio = 0.0
         fb = "No submission content or attachment detected."
-    elif word_count >= 40 or (file_name and word_count >= 10) or has_code_or_math:
-        ratio = 0.88 if has_code_or_math else 0.82
-        fb = (
-            f"AI SpeedGrader Review: Submission addresses the core problems in '{assignment_record.get('title', 'Assignment')}' "
-            f"({'includes mathematical/code derivations' if has_code_or_math else 'well-structured response'}). "
-            f"Recommended score: {round(max_marks * ratio, 1)} / {max_marks}."
-        )
     else:
-        ratio = 0.65
+        ratio = 0.50 if (word_count >= 25 or file_name) else 0.35
         fb = (
-            f"AI SpeedGrader Review: Partial submission received ({word_count} words"
-            f"{f', file: {file_name}' if file_name else ''}). Consider expanding step-by-step justifications for full credit."
+            f"Provisional Review Required (AI SpeedGrader unavailable): Received {word_count} words"
+            f"{f' + attachment ({file_name})' if file_name else ''} for '{assignment_record.get('title', 'Assignment')}'. "
+            "Manual instructor review is required before finalizing the grade."
         )
 
+    from backend.ai_metadata import build_ai_metadata
     suggested = round(max_marks * ratio, 1)
+    elapsed_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
     return {
         "ai_suggested_score": suggested,
         "max_marks": max_marks,
         "ai_feedback": fb,
         "rubric_breakdown": [],
-        "response_time_ms": max(1, int(round((time.perf_counter() - t_start) * 1000))),
+        "manual_review_required": True,
+        **build_ai_metadata(model="Heuristic-Provisional", response_time_ms=elapsed_ms),
     }

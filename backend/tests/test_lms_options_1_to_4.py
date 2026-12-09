@@ -10,9 +10,22 @@ from fastapi.testclient import TestClient
 
 from backend.main import app
 from backend.database import db_manager
+from backend.auth_dependencies import create_session_token
 
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _lms_test_auth(monkeypatch):
+    profiles = {
+        "prof@iiitdwd.ac.in": {"email": "prof@iiitdwd.ac.in", "name": "Prof Sharma", "role": "tutor", "system_role": "tutor"},
+        "alice@student.iiitdwd.ac.in": {"email": "alice@student.iiitdwd.ac.in", "name": "Alice Verma", "role": "student", "system_role": "student"},
+    }
+    monkeypatch.setattr(db_manager, "get_user_profile", lambda e: profiles.get((e or "").strip().lower()))
+    client.headers.update({"Authorization": f"Bearer {create_session_token('prof@iiitdwd.ac.in')}"})
+    yield
+    client.headers.pop("Authorization", None)
 
 
 def test_option_1_assignment_publish_calendar_sync_submission_and_ai_speedgrader():
@@ -48,7 +61,6 @@ def test_option_1_assignment_publish_calendar_sync_submission_and_ai_speedgrader
             "due_date": "2026-11-20T23:59:00+05:30",
             "max_marks": 50.0,
             "is_published": True,
-            "actor_email": "prof@iiitdwd.ac.in",
         },
     )
     assert pub_resp.status_code == 200
@@ -62,14 +74,15 @@ def test_option_1_assignment_publish_calendar_sync_submission_and_ai_speedgrader
     assert any(ev["id"] == f"cal_asgn_{asgn_id}" and ev["category"] == "assignment" for ev in cal_events)
 
     # 2. Student submits solution
+    alice_hdrs = {"Authorization": f"Bearer {create_session_token('alice@student.iiitdwd.ac.in')}"}
     sub_resp = client.post(
         f"/api/course/{course_name}/assignments/{asgn_id}/submit",
         json={
-            "student_email": "alice@student.iiitdwd.ac.in",
             "student_name": "Alice Verma",
             "submission_text": "For X_1..X_n ~ Poisson(lambda), log-likelihood l(lambda) = -n*lambda + sum(X_i)*ln(lambda). Setting derivative = 0 gives hat(lambda) = sum(X_i)/n.",
             "file_name": "alice_hw1.ipynb",
         },
+        headers=alice_hdrs,
     )
     assert sub_resp.status_code == 200
     sub_record = sub_resp.json()["submission"]
@@ -79,7 +92,7 @@ def test_option_1_assignment_publish_calendar_sync_submission_and_ai_speedgrader
 
     # 3. Tutor runs AI SpeedGrader
     ai_grade_resp = client.post(
-        f"/api/course/{course_name}/assignments/{asgn_id}/submissions/{sub_id}/ai-grade?actor_email=prof@iiitdwd.ac.in&apply_grade=false"
+        f"/api/course/{course_name}/assignments/{asgn_id}/submissions/{sub_id}/ai-grade?apply_grade=false"
     )
     assert ai_grade_resp.status_code == 200
     ai_data = ai_grade_resp.json()
@@ -92,7 +105,6 @@ def test_option_1_assignment_publish_calendar_sync_submission_and_ai_speedgrader
         json={
             "score": 47.5,
             "instructor_feedback": "Excellent derivation of the Poisson MLE and Fisher information.",
-            "actor_email": "prof@iiitdwd.ac.in",
         },
     )
     assert final_grade_resp.status_code == 200
@@ -128,7 +140,6 @@ def test_option_2_centralized_course_gradebook_and_overrides():
             "score": 18.0,
             "max_marks": 20.0,
             "feedback": "Clear conceptual answers",
-            "actor_email": "prof@iiitdwd.ac.in",
         },
     )
     assert ov_resp.status_code == 200

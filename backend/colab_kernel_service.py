@@ -20,6 +20,8 @@ import json
 import logging
 import os
 import re
+import resource
+import selectors
 import signal
 import subprocess
 import sys
@@ -27,6 +29,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+from backend.assignment_auth import sanitize_notebook_html
 from backend.gcs_storage import gcs_storage_service
 from backend.database import to_course_slug
 
@@ -36,6 +39,10 @@ COLAB_WORK_ROOT = os.path.join("/tmp", "lecturescribe_colab")
 DEFAULT_CELL_TIMEOUT_SEC = 45
 KERNEL_IDLE_TTL_SEC = 15 * 60  # 15 minutes
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_ACTIVE_KERNELS = int(os.getenv("COLAB_MAX_ACTIVE_KERNELS", "32"))
+KERNEL_REAPER_INTERVAL_SEC = 60
+KERNEL_MAX_MEMORY_BYTES = int(os.getenv("COLAB_KERNEL_MAX_MEM_MB", "8192")) * 1024 * 1024
+KERNEL_MAX_FILE_BYTES = int(os.getenv("COLAB_KERNEL_MAX_FILE_MB", "100")) * 1024 * 1024
 
 # Embedded persistent Python kernel worker script communicating over JSON-lines stdin/stdout
 _KERNEL_WORKER_SCRIPT = r"""
@@ -136,7 +143,11 @@ except Exception:
 
 
 def _run_shell_magic(cmd: str):
-    # Execute a Jupyter/Colab !shell or %pip command and stream output into cell stdout/stderr.
+    # Execute a Jupyter/Colab !shell or %pip command only when explicitly enabled.
+    if os.environ.get("LS_ALLOW_SHELL_MAGICS", "false").strip().lower() != "true":
+        raise PermissionError(
+            "Shell magics (!cmd, %%bash, %pip) are disabled by sandbox policy."
+        )
     cmd_str = (cmd or "").strip()
     if not cmd_str:
         return
@@ -501,7 +512,48 @@ def _build_kernel_env(work_dir: str) -> Dict[str, str]:
     os.makedirs(site_dir, exist_ok=True)
     env["LS_SESSION_SITE_PACKAGES"] = site_dir
     env["PYTHONPATH"] = site_dir
+    env.setdefault("OPENBLAS_NUM_THREADS", "2")
+    env.setdefault("OMP_NUM_THREADS", "2")
+    env.setdefault("MKL_NUM_THREADS", "2")
+    allow_shell = os.getenv("COLAB_ALLOW_SHELL_MAGICS", "false").strip().lower() in ("1", "true", "yes")
+    env["LS_ALLOW_SHELL_MAGICS"] = "true" if allow_shell else "false"
     return env
+
+
+def _apply_kernel_rlimits() -> None:
+    """Apply defensive POSIX resource limits inside the child kernel process."""
+    for lim_name, soft_cap in (
+        ("RLIMIT_CORE", 0),
+        ("RLIMIT_FSIZE", KERNEL_MAX_FILE_BYTES),
+        ("RLIMIT_AS", KERNEL_MAX_MEMORY_BYTES),
+    ):
+        lim_const = getattr(resource, lim_name, None)
+        if lim_const is None:
+            continue
+        try:
+            cur_soft, cur_hard = resource.getrlimit(lim_const)
+            new_soft = soft_cap if cur_hard == resource.RLIM_INFINITY else min(soft_cap, cur_hard)
+            resource.setrlimit(lim_const, (new_soft, cur_hard))
+        except (ValueError, OSError):
+            pass
+
+
+def _sanitize_kernel_outputs(outputs: Any) -> List[Dict[str, Any]]:
+    """Sanitize any text/html display payloads emitted by the kernel subprocess."""
+    if not isinstance(outputs, list):
+        return []
+    cleaned: List[Dict[str, Any]] = []
+    for out in outputs:
+        if not isinstance(out, dict):
+            continue
+        item = dict(out)
+        data = item.get("data")
+        if isinstance(data, dict) and "text/html" in data:
+            new_data = dict(data)
+            new_data["text/html"] = sanitize_notebook_html(str(data.get("text/html") or ""))
+            item["data"] = new_data
+        cleaned.append(item)
+    return cleaned
 
 
 class ColabKernelSession:
@@ -516,21 +568,24 @@ class ColabKernelSession:
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
         self._req_counter = 0
+        self._rx_buf = bytearray()
 
     def _start_locked(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
             return
         os.makedirs(self.work_dir, exist_ok=True)
         env = _build_kernel_env(self.work_dir)
+        self._rx_buf.clear()
         self._proc = subprocess.Popen(
             [sys.executable, "-u", "-c", _KERNEL_WORKER_SCRIPT],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             cwd=self.work_dir,
             env=env,
-            text=True,
-            bufsize=1,
+            bufsize=0,
+            start_new_session=True,
+            preexec_fn=_apply_kernel_rlimits,
         )
         # Wait for ready handshake
         ready_line = self._readline_with_timeout(10.0)
@@ -543,23 +598,46 @@ class ColabKernelSession:
     def _readline_with_timeout(self, timeout_sec: float) -> Optional[str]:
         if not self._proc or not self._proc.stdout:
             return None
-        result: List[Optional[str]] = [None]
+        nl = self._rx_buf.find(b"\n")
+        if nl != -1:
+            line = bytes(self._rx_buf[: nl + 1])
+            del self._rx_buf[: nl + 1]
+            return line.decode("utf-8", errors="replace")
 
-        def _reader():
-            try:
-                result[0] = self._proc.stdout.readline()
-            except Exception:
-                result[0] = None
-
-        t = threading.Thread(target=_reader, daemon=True)
-        t.start()
-        t.join(timeout=timeout_sec)
-        if t.is_alive():
+        fd = self._proc.stdout.fileno()
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(fd, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    if not sel.select(timeout=remaining):
+                        return None
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        if self._rx_buf:
+                            line = bytes(self._rx_buf)
+                            self._rx_buf.clear()
+                            return line.decode("utf-8", errors="replace")
+                        return None
+                    self._rx_buf.extend(chunk)
+                    nl = self._rx_buf.find(b"\n")
+                    if nl != -1:
+                        line = bytes(self._rx_buf[: nl + 1])
+                        del self._rx_buf[: nl + 1]
+                        return line.decode("utf-8", errors="replace")
+        except Exception:
             return None
-        return result[0]
 
     def _kill_locked(self) -> None:
         if self._proc is not None:
+            try:
+                pgid = os.getpgid(self._proc.pid)
+                os.killpg(pgid, signal.SIGKILL)
+            except Exception:
+                pass
             try:
                 self._proc.kill()
                 self._proc.wait(timeout=3)
@@ -587,7 +665,7 @@ class ColabKernelSession:
 
             try:
                 assert self._proc is not None and self._proc.stdin is not None
-                self._proc.stdin.write(payload)
+                self._proc.stdin.write(payload.encode("utf-8"))
                 self._proc.stdin.flush()
             except Exception as write_err:
                 self._kill_locked()
@@ -629,7 +707,7 @@ class ColabKernelSession:
                     "status": resp.get("status", "ok"),
                     "execution_count": resp.get("execution_count", exec_num),
                     "elapsed_ms": elapsed_ms,
-                    "outputs": resp.get("outputs", [])
+                    "outputs": _sanitize_kernel_outputs(resp.get("outputs", []))
                 }
             except Exception as parse_err:
                 return {
@@ -665,7 +743,7 @@ class ColabKernelSession:
 
             try:
                 assert self._proc is not None and self._proc.stdin is not None
-                self._proc.stdin.write(payload)
+                self._proc.stdin.write(payload.encode("utf-8"))
                 self._proc.stdin.flush()
             except Exception as write_err:
                 self._kill_locked()
@@ -743,7 +821,7 @@ class ColabKernelSession:
                     "status": msg.get("status", "ok"),
                     "execution_count": msg.get("execution_count", exec_num),
                     "elapsed_ms": elapsed_ms,
-                    "outputs": msg.get("outputs", []),
+                    "outputs": _sanitize_kernel_outputs(msg.get("outputs", [])),
                 }
                 return
 
@@ -784,6 +862,17 @@ class ColabKernelManager:
     def __init__(self):
         self._sessions: Dict[str, ColabKernelSession] = {}
         self._guard = threading.Lock()
+        self._reaper = threading.Thread(target=self._reaper_loop, daemon=True, name="colab-kernel-reaper")
+        self._reaper.start()
+
+    def _reaper_loop(self) -> None:
+        while True:
+            time.sleep(KERNEL_REAPER_INTERVAL_SEC)
+            try:
+                with self._guard:
+                    self._cleanup_idle_locked()
+            except Exception as err:
+                logger.debug(f"[ColabKernel] Idle reaper notice: {err}")
 
     def _cleanup_idle_locked(self) -> None:
         now = time.time()
@@ -801,6 +890,16 @@ class ColabKernelManager:
             self._cleanup_idle_locked()
             ks = self._sessions.get(session_id)
             if ks is None:
+                if len(self._sessions) >= MAX_ACTIVE_KERNELS:
+                    idle_candidates = sorted(
+                        ((s, k) for s, k in self._sessions.items() if k.state != "running"),
+                        key=lambda pair: pair[1].last_used,
+                    )
+                    if not idle_candidates:
+                        raise RuntimeError("Maximum concurrent notebook kernels reached. Please retry shortly.")
+                    evict_sid, evict_ks = idle_candidates[0]
+                    self._sessions.pop(evict_sid, None)
+                    evict_ks.shutdown()
                 work_dir = get_session_work_dir(session_id)
                 ks = ColabKernelSession(session_id, work_dir)
                 self._sessions[session_id] = ks
@@ -918,11 +1017,30 @@ def rehydrate_session_files_from_gcs(session_id: str, course_name: str = "") -> 
     return restored
 
 
+def _resolve_contained_workspace_path(work_dir: str, filename: str) -> tuple[str, str]:
+    """Return (safe_name, resolved_path) after rejecting symlinks and path escapes."""
+    safe_name = _safe_filename(filename)
+    real_root = os.path.realpath(work_dir)
+    candidate = os.path.join(real_root, safe_name)
+    if os.path.islink(candidate):
+        raise ValueError("Symlink access in workspace is forbidden.")
+    real_target = os.path.realpath(candidate)
+    if os.path.commonpath([real_root, real_target]) != real_root:
+        raise ValueError("Invalid workspace file path.")
+    return safe_name, candidate
+
+
 def list_session_files(session_id: str, course_name: str = "") -> List[Dict[str, Any]]:
     """List all uploaded and code-generated files in the session kernel workspace."""
     work_dir = get_session_work_dir(session_id)
+    real_root = os.path.realpath(work_dir)
     try:
-        user_entries = [n for n in os.listdir(work_dir) if n not in _IGNORED_WORKSPACE_ENTRIES and os.path.isfile(os.path.join(work_dir, n))]
+        user_entries = [
+            n for n in os.listdir(work_dir)
+            if n not in _IGNORED_WORKSPACE_ENTRIES
+            and not os.path.islink(os.path.join(work_dir, n))
+            and os.path.isfile(os.path.join(work_dir, n))
+        ]
         if not user_entries and course_name:
             rehydrate_session_files_from_gcs(session_id, course_name)
     except Exception:
@@ -934,7 +1052,9 @@ def list_session_files(session_id: str, course_name: str = "") -> List[Dict[str,
             if name in _IGNORED_WORKSPACE_ENTRIES or name.startswith("."):
                 continue
             full = os.path.join(work_dir, name)
-            if not os.path.isfile(full):
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            if os.path.commonpath([real_root, os.path.realpath(full)]) != real_root:
                 continue
             stat = os.stat(full)
             entry: Dict[str, Any] = {
@@ -962,9 +1082,8 @@ def upload_session_file(
     """Save an uploaded dataset/file into the session kernel workspace and back it up to GCS."""
     if len(content_bytes) > MAX_UPLOAD_BYTES:
         raise ValueError(f"File exceeds maximum size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
-    safe_name = _safe_filename(filename)
     work_dir = get_session_work_dir(session_id)
-    dest = os.path.join(work_dir, safe_name)
+    safe_name, dest = _resolve_contained_workspace_path(work_dir, filename)
     with open(dest, "wb") as f:
         f.write(content_bytes)
 
@@ -990,9 +1109,8 @@ def upload_session_file(
 
 def get_session_file_bytes(session_id: str, course_name: str, filename: str) -> Optional[bytes]:
     """Read a workspace or generated file from local work_dir (falling back to GCS)."""
-    safe_name = _safe_filename(filename)
     work_dir = get_session_work_dir(session_id)
-    full = os.path.join(work_dir, safe_name)
+    safe_name, full = _resolve_contained_workspace_path(work_dir, filename)
     if os.path.isfile(full):
         with open(full, "rb") as f:
             return f.read()
@@ -1010,14 +1128,20 @@ def get_session_file_bytes(session_id: str, course_name: str, filename: str) -> 
 
 
 def delete_session_file(session_id: str, course_name: str, filename: str) -> bool:
-    """Delete a file from the session workspace."""
-    safe_name = _safe_filename(filename)
+    """Delete a file from the session workspace and its GCS backup."""
     work_dir = get_session_work_dir(session_id)
-    full = os.path.join(work_dir, safe_name)
+    safe_name, full = _resolve_contained_workspace_path(work_dir, filename)
+    removed_local = False
     if os.path.isfile(full):
         os.remove(full)
-        return True
-    return False
+        removed_local = True
+    prefix = _session_files_blob_prefix(session_id, course_name or "course")
+    blob_path = f"{prefix}{safe_name}"
+    try:
+        gcs_storage_service.delete_blob(blob_path)
+    except Exception as gcs_err:
+        logger.warning(f"[Colab Files GCS Delete Notice] Could not delete '{blob_path}': {gcs_err}")
+    return removed_local
 
 
 def get_dataset_schema_context(session_id: str) -> str:

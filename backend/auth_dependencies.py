@@ -31,8 +31,27 @@ _WARNED_EPHEMERAL_SECRET = False
 _GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
 
 
+_DEV_SECRET_FILE = "/tmp/.lecturescribe_dev_session_secret"
+
+
+def _load_or_create_dev_secret() -> str:
+    """Persist a stable local dev signing secret across Uvicorn hot-reloads (mode 0600)."""
+    try:
+        if os.path.isfile(_DEV_SECRET_FILE):
+            with open(_DEV_SECRET_FILE, "r", encoding="utf-8") as fh:
+                existing = fh.read().strip()
+                if len(existing) >= 32:
+                    return existing
+        fd = os.open(_DEV_SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(_EPHEMERAL_DEV_SECRET)
+        return _EPHEMERAL_DEV_SECRET
+    except OSError:
+        return _EPHEMERAL_DEV_SECRET
+
+
 def _get_signing_secret() -> bytes:
-    """Return HMAC signing key from env (falls back to per-process ephemeral key, never DATABASE_URL)."""
+    """Return HMAC signing key from env (falls back to stable local dev key, never DATABASE_URL)."""
     global _WARNED_EPHEMERAL_SECRET
     secret = (
         os.getenv("LECTURESCRIBE_SESSION_SECRET")
@@ -42,9 +61,9 @@ def _get_signing_secret() -> bytes:
         if not _WARNED_EPHEMERAL_SECRET:
             _WARNED_EPHEMERAL_SECRET = True
             logger.warning(
-                "[AuthToken] LECTURESCRIBE_SESSION_SECRET is not set; using ephemeral per-process signing key."
+                "[AuthToken] LECTURESCRIBE_SESSION_SECRET is not set; using local dev signing key."
             )
-        secret = _EPHEMERAL_DEV_SECRET
+        secret = _load_or_create_dev_secret()
     return secret.encode("utf-8")
 
 
@@ -144,6 +163,17 @@ def get_current_user(authorization: Optional[str] = Header(default=None)) -> Dic
         logger.warning(f"[AuthToken] Verified token for unknown user '{email}'.")
         raise HTTPException(status_code=401, detail="User session is no longer valid.")
     return profile
+
+
+def get_optional_current_user(authorization: Optional[str] = Header(default=None)) -> Optional[Dict[str, Any]]:
+    """FastAPI dependency: return verified user profile if a valid Bearer token is present, else None."""
+    token = _extract_bearer_token(authorization)
+    if not token:
+        return None
+    email = verify_session_token(token)
+    if not email:
+        return None
+    return db_manager.get_user_profile(email)
 
 
 def require_teacher_user(current_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:

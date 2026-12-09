@@ -302,18 +302,24 @@ def verify_reference_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
                 ]
                 issued = (msg.get("issued", {}).get("date-parts") or [[None]])[0]
                 year = str(issued[0]) if issued and issued[0] else ""
-                logger.info(f"[Studio Verify Ref] Verified via crossref_doi: '{title[:60]}' ({year}) doi={doi}")
-                return {
-                    **entry,
-                    "status": "verified",
-                    "source": "crossref_doi",
-                    "matched_title": title,
-                    "matched_authors": authors[:5],
-                    "matched_year": year,
-                    "verified_doi": doi,
-                    "verified_url": f"https://doi.org/{doi}",
-                    "abstract": re.sub(r"<[^>]+>", "", msg.get("abstract") or "").strip()[:500],
-                }
+                has_metadata = bool((entry.get("title_hint") or "").strip() or (entry.get("author_hint") or "").strip())
+                if not title or not has_metadata or _match_candidate(entry, title, authors, year):
+                    logger.info(f"[Studio Verify Ref] Verified via crossref_doi: '{title[:60]}' ({year}) doi={doi}")
+                    return {
+                        **entry,
+                        "status": "verified",
+                        "source": "crossref_doi",
+                        "matched_title": title,
+                        "matched_authors": authors[:5],
+                        "matched_year": year,
+                        "verified_doi": doi,
+                        "verified_url": f"https://doi.org/{doi}",
+                        "abstract": re.sub(r"<[^>]+>", "", msg.get("abstract") or "").strip()[:500],
+                    }
+                logger.warning(
+                    f"[Studio Verify Ref] DOI mismatch detected for doi={doi}: "
+                    f"Crossref title='{title[:60]}' did not match reference metadata."
+                )
         except Exception as exc:
             logger.warning(f"[Verify DOI Crossref Notice]: {exc}")
 
@@ -535,6 +541,7 @@ def _run_llm_faithfulness_critic(
             user_prompt=user_prompt,
             task_type=TaskType.ASSIGNMENT,
             max_tokens=1800,
+            json_mode=True,
             preferred_model=model_name,
         )
         parsed = safe_json_loads_with_latex(raw)
@@ -567,6 +574,37 @@ def _run_llm_faithfulness_critic(
         return []
 
 
+def run_constraint_verifier(
+    draft_markdown: str,
+    chat_history: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Deterministic check for cumulative negative student constraints (e.g., no code / no equations)."""
+    issues: List[Dict[str, Any]] = []
+    user_msgs = " ".join(
+        str(m.get("content") or "")
+        for m in (chat_history or [])
+        if isinstance(m, dict) and m.get("role") == "user"
+    ).lower()
+    if not user_msgs:
+        return issues
+
+    if re.search(r"\b(no|without|remove\s+all)\s+(python\s+)?code\b", user_msgs):
+        if re.search(r"```", draft_markdown or ""):
+            issues.append({
+                "type": "constraint_violation",
+                "severity": "error",
+                "message": "Draft still contains fenced code blocks despite user instruction requesting no code.",
+            })
+    if re.search(r"\b(no|without|remove\s+all)\s+(math|mathematical)\s+(formulas|equations)\b", user_msgs):
+        if re.search(r"\$\$[\s\S]+?\$\$", draft_markdown or ""):
+            issues.append({
+                "type": "constraint_violation",
+                "severity": "error",
+                "message": "Draft still contains display math equations despite user instruction requesting no formulas.",
+            })
+    return issues
+
+
 def verify_draft_content(
     course_name: str,
     title: str,
@@ -574,20 +612,28 @@ def verify_draft_content(
     course_context: str = "",
     model_name: Optional[str] = None,
     include_llm_critic: bool = True,
+    chat_history: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Run the full authenticity & correctness audit on a Studio draft:
     - Inline citation extraction & reconciliation against ## References
-    - External Crossref / OpenAlex verification for every listed reference
-    - Structural & placeholder hygiene checks
+    - Parallel Crossref / OpenAlex verification for every listed reference
+    - Structural, placeholder & negative-constraint hygiene checks
     - Optional LLM claim-faithfulness critic pass
     """
+    from concurrent.futures import ThreadPoolExecutor
+
     draft = (draft_markdown or "").strip()
     inline_cits = parse_inline_citations(draft)
     parsed_refs = parse_references_section(draft)
-    verified_refs = [verify_reference_entry(ref) for ref in parsed_refs]
+    if len(parsed_refs) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(parsed_refs))) as pool:
+            verified_refs = list(pool.map(verify_reference_entry, parsed_refs))
+    else:
+        verified_refs = [verify_reference_entry(ref) for ref in parsed_refs]
     orphan_cits, unused_refs = reconcile_citations(inline_cits, verified_refs)
     structural_issues = _detect_structural_issues(draft, course_name=course_name)
+    structural_issues.extend(run_constraint_verifier(draft, chat_history=chat_history))
 
     claims: List[Dict[str, Any]] = []
     if include_llm_critic and draft:

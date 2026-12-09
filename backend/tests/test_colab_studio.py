@@ -3,9 +3,12 @@ persistent kernel, workspace files, cell-aware Co-Pilot, and LMS submission.
 """
 import io
 import json
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import app
+from backend.database import db_manager
+from backend.auth_dependencies import create_session_token
 from backend.colab_kernel_service import (
     colab_kernel_manager,
     upload_session_file,
@@ -18,6 +21,19 @@ from backend.assignment_studio_service import start_studio_session
 
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _colab_test_auth(monkeypatch):
+    token = create_session_token("student@iiitdwd.ac.in")
+    monkeypatch.setattr(
+        db_manager,
+        "get_user_profile",
+        lambda e: {"email": (e or "").strip().lower(), "name": "Dipesh", "role": "tutor", "system_role": "tutor"},
+    )
+    client.headers.update({"Authorization": f"Bearer {token}"})
+    yield
+    client.headers.pop("Authorization", None)
 
 
 def test_persistent_kernel_preserves_state_and_restarts_cleanly():
@@ -156,7 +172,6 @@ def test_colab_api_endpoints_execute_assist_files_and_lms_submit(monkeypatch):
         sub_resp = client.post(
             f"/api/course/Data%20Science%20Lab/assignments/studio/{sid}/notebook/submit-lms",
             json={
-                "student_email": "student@iiitdwd.ac.in",
                 "student_name": "Dipesh",
                 "title": "Assignment_7_26mda017",
                 "draft_markdown": "# Assignment 7\n\n```python\nprint('done')\n```",
@@ -176,7 +191,7 @@ def test_colab_api_endpoints_execute_assist_files_and_lms_submit(monkeypatch):
 def test_create_blank_notebook_session_endpoint():
     resp = client.post(
         "/api/course/Data%20Science%20Lab/assignments/studio/notebook/new",
-        json={"user_email": "student@iiitdwd.ac.in", "title": "Lab_Scratchpad.ipynb"},
+        json={"title": "Lab_Scratchpad.ipynb"},
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -241,7 +256,7 @@ def test_kernel_control_state_files_and_all_assist_actions(monkeypatch):
 
     init = client.post(
         "/api/course/Data%20Science%20Lab/assignments/studio/notebook/new",
-        json={"user_email": "student@iiitdwd.ac.in", "title": "Full_Feature_Test.ipynb"},
+        json={"title": "Full_Feature_Test.ipynb"},
     ).json()
     sid = init["session_id"]
 
@@ -317,7 +332,8 @@ def test_kernel_control_state_files_and_all_assist_actions(monkeypatch):
             ks.shutdown()
 
 
-def test_kernel_supports_ipython_shell_bang_and_line_magics():
+def test_kernel_supports_ipython_shell_bang_and_line_magics(monkeypatch):
+    monkeypatch.setenv("COLAB_ALLOW_SHELL_MAGICS", "true")
     sid = "colab_test_magics_01"
     try:
         code = (
@@ -358,7 +374,15 @@ def test_kernel_streaming_cell_magics_env_isolation_and_gcs_rehydrate(monkeypatc
 
     monkeypatch.setenv("GEMINI_API_KEY", "secret-do-not-leak")
     sid = "colab_test_stream_iso_01"
-    client = TestClient(app)
+    db_manager.create_assignment(
+        assignment_id=sid,
+        course_name="DS-101",
+        user_email="student@iiitdwd.ac.in",
+        title="Stream Iso Test",
+        source_filename="stream.ipynb",
+        source_blob_name="courses/ds-101/stream.ipynb",
+        status="drafting",
+    )
 
     try:
         # 1. Verify sensitive server keys are stripped inside kernel
@@ -451,7 +475,7 @@ def test_kernel_streaming_cell_magics_env_isolation_and_gcs_rehydrate(monkeypatc
 def test_notebook_state_persists_content_title_and_chat_history():
     init = client.post(
         "/api/course/Data%20Science%20Lab/assignments/studio/notebook/new",
-        json={"user_email": "persist@iiitdwd.ac.in", "title": "Untitled_Notebook.ipynb", "force_new": True},
+        json={"title": "Untitled_Notebook.ipynb", "force_new": True},
     )
     assert init.status_code == 200
     init_data = init.json()

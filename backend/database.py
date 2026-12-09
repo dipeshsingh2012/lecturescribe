@@ -1470,6 +1470,29 @@ class RelationalDBManager:
                         ALTER TABLE lecturescribe_assignment_submissions ADD COLUMN IF NOT EXISTS response_time_ms INTEGER;
                         ALTER TABLE lecturescribe_workshop_reviews ADD COLUMN IF NOT EXISTS response_time_ms INTEGER;
 
+                        ALTER TABLE lecturescribe_quiz_explanations ADD COLUMN IF NOT EXISTS model VARCHAR(128);
+                        ALTER TABLE lecturescribe_quiz_explanations ADD COLUMN IF NOT EXISTS response_time_ms INTEGER;
+                        ALTER TABLE lecturescribe_quiz_explanations ADD COLUMN IF NOT EXISTS generated_at TIMESTAMP;
+
+                        ALTER TABLE lecturescribe_course_quiz_explanations ADD COLUMN IF NOT EXISTS model VARCHAR(128);
+                        ALTER TABLE lecturescribe_course_quiz_explanations ADD COLUMN IF NOT EXISTS response_time_ms INTEGER;
+                        ALTER TABLE lecturescribe_course_quiz_explanations ADD COLUMN IF NOT EXISTS generated_at TIMESTAMP;
+
+                        ALTER TABLE lecturescribe_quick_solves ADD COLUMN IF NOT EXISTS model VARCHAR(128);
+                        ALTER TABLE lecturescribe_quick_solves ADD COLUMN IF NOT EXISTS response_time_ms INTEGER;
+
+                        ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS model VARCHAR(128);
+                        ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS generated_at TIMESTAMP;
+
+                        ALTER TABLE lecturescribe_assignment_submissions ADD COLUMN IF NOT EXISTS model VARCHAR(128);
+                        ALTER TABLE lecturescribe_assignment_submissions ADD COLUMN IF NOT EXISTS ai_graded_at TIMESTAMP;
+
+                        ALTER TABLE lecturescribe_forum_replies ADD COLUMN IF NOT EXISTS model VARCHAR(128);
+                        ALTER TABLE lecturescribe_transcript_reviews ADD COLUMN IF NOT EXISTS model VARCHAR(128);
+                        ALTER TABLE lecturescribe_transcript_annotations ADD COLUMN IF NOT EXISTS model VARCHAR(128);
+                        ALTER TABLE lecturescribe_transcript_annotations ADD COLUMN IF NOT EXISTS ai_generated_at TIMESTAMP;
+                        ALTER TABLE lecturescribe_workshop_reviews ADD COLUMN IF NOT EXISTS model VARCHAR(128);
+
                         ALTER TABLE lecturescribe_course_notes ADD COLUMN IF NOT EXISTS course_id UUID;
                         ALTER TABLE lecturescribe_course_notes ADD COLUMN IF NOT EXISTS course_slug VARCHAR(255);
 
@@ -3167,8 +3190,16 @@ class RelationalDBManager:
             if conn:
                 conn.close()
 
-    def save_course_quiz_explanation(self, course_name: str, question_id: Union[int, str], detailed_explanation: str) -> bool:
-        """Persist detailed course quiz explanation to PostgreSQL and In-Memory cache."""
+    def save_course_quiz_explanation(
+        self,
+        course_name: str,
+        question_id: Union[int, str],
+        detailed_explanation: str,
+        model: Optional[str] = None,
+        response_time_ms: Optional[int] = None,
+        generated_at: Optional[str] = None,
+    ) -> bool:
+        """Persist detailed course quiz explanation and AI metadata to PostgreSQL and In-Memory cache."""
         if not course_name or not detailed_explanation:
             return False
 
@@ -3177,10 +3208,18 @@ class RelationalDBManager:
         if not course_slug:
             return False
         q_id = str(question_id or "").strip()
+        clean_model = (model or "").strip() or None
+        clean_ms = int(response_time_ms) if response_time_ms is not None else None
+        clean_gen_at = generated_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         if course_slug not in self._course_quiz_explanations_memory:
             self._course_quiz_explanations_memory[course_slug] = {}
-        self._course_quiz_explanations_memory[course_slug][q_id] = detailed_explanation
+        self._course_quiz_explanations_memory[course_slug][q_id] = {
+            "detailed_explanation": detailed_explanation,
+            "model": clean_model,
+            "response_time_ms": clean_ms,
+            "generated_at": clean_gen_at,
+        }
 
         if not self.postgres_url:
             return True
@@ -3191,13 +3230,18 @@ class RelationalDBManager:
             with conn:
                 with conn.cursor() as cursor:
                     cursor.execute("""
-                        INSERT INTO lecturescribe_course_quiz_explanations (course_slug, question_id, detailed_explanation, updated_at)
-                        VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                        INSERT INTO lecturescribe_course_quiz_explanations (
+                            course_slug, question_id, detailed_explanation, model, response_time_ms, generated_at, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, COALESCE(%s::timestamp, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP)
                         ON CONFLICT (course_slug, question_id)
                         DO UPDATE SET
                             detailed_explanation = EXCLUDED.detailed_explanation,
+                            model = COALESCE(EXCLUDED.model, lecturescribe_course_quiz_explanations.model),
+                            response_time_ms = COALESCE(EXCLUDED.response_time_ms, lecturescribe_course_quiz_explanations.response_time_ms),
+                            generated_at = COALESCE(EXCLUDED.generated_at, CURRENT_TIMESTAMP),
                             updated_at = CURRENT_TIMESTAMP;
-                    """, (course_slug, q_id, detailed_explanation))
+                    """, (course_slug, q_id, detailed_explanation, clean_model, clean_ms, clean_gen_at))
                     conn.commit()
             return True
         except Exception as e:
@@ -3207,8 +3251,10 @@ class RelationalDBManager:
             if conn:
                 conn.close()
 
-    def get_course_quiz_explanation(self, course_name: str, question_id: Union[int, str]) -> Optional[str]:
-        """Retrieve detailed course quiz explanation from In-Memory cache or PostgreSQL."""
+    def get_course_quiz_explanation_with_meta(
+        self, course_name: str, question_id: Union[int, str]
+    ) -> Optional[Dict[str, Any]]:
+        """Retrieve detailed course quiz explanation along with original AI metadata."""
         if not course_name:
             return None
 
@@ -3219,8 +3265,11 @@ class RelationalDBManager:
         q_id = str(question_id or "").strip()
 
         if course_slug in self._course_quiz_explanations_memory:
-            if q_id in self._course_quiz_explanations_memory[course_slug]:
-                return self._course_quiz_explanations_memory[course_slug][q_id]
+            cached = self._course_quiz_explanations_memory[course_slug].get(q_id)
+            if cached:
+                if isinstance(cached, dict):
+                    return dict(cached)
+                return {"detailed_explanation": cached, "model": None, "response_time_ms": None, "generated_at": None}
 
         if not self.postgres_url:
             return None
@@ -3231,18 +3280,25 @@ class RelationalDBManager:
             with conn:
                 with conn.cursor() as cursor:
                     cursor.execute("""
-                        SELECT detailed_explanation
+                        SELECT detailed_explanation, model, response_time_ms,
+                               COALESCE(generated_at, updated_at, created_at) AS generated_at
                         FROM lecturescribe_course_quiz_explanations
                         WHERE course_slug = %s AND question_id = %s
                         LIMIT 1;
                     """, (course_slug, q_id))
                     row = cursor.fetchone()
                     if row and row.get("detailed_explanation"):
-                        exp = row["detailed_explanation"]
+                        gen_ts = row.get("generated_at")
+                        record = {
+                            "detailed_explanation": row["detailed_explanation"],
+                            "model": row.get("model"),
+                            "response_time_ms": row.get("response_time_ms"),
+                            "generated_at": gen_ts.isoformat() if hasattr(gen_ts, "isoformat") else gen_ts,
+                        }
                         if course_slug not in self._course_quiz_explanations_memory:
                             self._course_quiz_explanations_memory[course_slug] = {}
-                        self._course_quiz_explanations_memory[course_slug][q_id] = exp
-                        return exp
+                        self._course_quiz_explanations_memory[course_slug][q_id] = record
+                        return dict(record)
             return None
         except Exception as e:
             print(f"[PostgreSQL Warning] get_course_quiz_explanation error for '{course_slug}' question {q_id}: {e}")
@@ -3250,6 +3306,11 @@ class RelationalDBManager:
         finally:
             if conn:
                 conn.close()
+
+    def get_course_quiz_explanation(self, course_name: str, question_id: Union[int, str]) -> Optional[str]:
+        """Retrieve detailed course quiz explanation text from In-Memory cache or PostgreSQL."""
+        rec = self.get_course_quiz_explanation_with_meta(course_name, question_id)
+        return rec.get("detailed_explanation") if rec else None
 
         return None
 
@@ -3385,17 +3446,33 @@ class RelationalDBManager:
             if conn:
                 conn.close()
 
-    def save_quiz_explanation(self, video_id: str, question_id: int, detailed_explanation: str) -> bool:
-        """Persist detailed quiz explanation to PostgreSQL and In-Memory cache."""
+    def save_quiz_explanation(
+        self,
+        video_id: str,
+        question_id: int,
+        detailed_explanation: str,
+        model: Optional[str] = None,
+        response_time_ms: Optional[int] = None,
+        generated_at: Optional[str] = None,
+    ) -> bool:
+        """Persist detailed quiz explanation and AI metadata to PostgreSQL and In-Memory cache."""
         if not video_id or not detailed_explanation:
             return False
 
         clean_vid = str(video_id).strip()
         q_id = int(question_id or 0)
+        clean_model = (model or "").strip() or None
+        clean_ms = int(response_time_ms) if response_time_ms is not None else None
+        clean_gen_at = generated_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         if clean_vid not in self._quiz_explanations_memory_cache:
             self._quiz_explanations_memory_cache[clean_vid] = {}
-        self._quiz_explanations_memory_cache[clean_vid][q_id] = detailed_explanation
+        self._quiz_explanations_memory_cache[clean_vid][q_id] = {
+            "detailed_explanation": detailed_explanation,
+            "model": clean_model,
+            "response_time_ms": clean_ms,
+            "generated_at": clean_gen_at,
+        }
 
         if not self.postgres_url:
             return True
@@ -3406,13 +3483,18 @@ class RelationalDBManager:
             with conn:
                 with conn.cursor() as cursor:
                     cursor.execute("""
-                        INSERT INTO lecturescribe_quiz_explanations (video_id, question_id, detailed_explanation, updated_at)
-                        VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                        INSERT INTO lecturescribe_quiz_explanations (
+                            video_id, question_id, detailed_explanation, model, response_time_ms, generated_at, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, COALESCE(%s::timestamp, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP)
                         ON CONFLICT (video_id, question_id)
                         DO UPDATE SET
                             detailed_explanation = EXCLUDED.detailed_explanation,
+                            model = COALESCE(EXCLUDED.model, lecturescribe_quiz_explanations.model),
+                            response_time_ms = COALESCE(EXCLUDED.response_time_ms, lecturescribe_quiz_explanations.response_time_ms),
+                            generated_at = COALESCE(EXCLUDED.generated_at, CURRENT_TIMESTAMP),
                             updated_at = CURRENT_TIMESTAMP;
-                    """, (clean_vid, q_id, detailed_explanation))
+                    """, (clean_vid, q_id, detailed_explanation, clean_model, clean_ms, clean_gen_at))
                     conn.commit()
             return True
         except Exception as e:
@@ -3422,8 +3504,10 @@ class RelationalDBManager:
             if conn:
                 conn.close()
 
-    def get_quiz_explanation(self, video_id: str, question_id: int) -> Optional[str]:
-        """Retrieve detailed quiz explanation from In-Memory cache or PostgreSQL."""
+    def get_quiz_explanation_with_meta(
+        self, video_id: str, question_id: int
+    ) -> Optional[Dict[str, Any]]:
+        """Retrieve detailed quiz explanation along with original AI metadata."""
         if not video_id:
             return None
 
@@ -3431,8 +3515,11 @@ class RelationalDBManager:
         q_id = int(question_id or 0)
 
         if clean_vid in self._quiz_explanations_memory_cache:
-            if q_id in self._quiz_explanations_memory_cache[clean_vid]:
-                return self._quiz_explanations_memory_cache[clean_vid][q_id]
+            cached = self._quiz_explanations_memory_cache[clean_vid].get(q_id)
+            if cached:
+                if isinstance(cached, dict):
+                    return dict(cached)
+                return {"detailed_explanation": cached, "model": None, "response_time_ms": None, "generated_at": None}
 
         if not self.postgres_url:
             return None
@@ -3443,18 +3530,25 @@ class RelationalDBManager:
             with conn:
                 with conn.cursor() as cursor:
                     cursor.execute("""
-                        SELECT detailed_explanation
+                        SELECT detailed_explanation, model, response_time_ms,
+                               COALESCE(generated_at, updated_at, created_at) AS generated_at
                         FROM lecturescribe_quiz_explanations
                         WHERE video_id = %s AND question_id = %s
                         LIMIT 1;
                     """, (clean_vid, q_id))
                     row = cursor.fetchone()
                     if row and row.get("detailed_explanation"):
-                        explanation = row["detailed_explanation"]
+                        gen_ts = row.get("generated_at")
+                        record = {
+                            "detailed_explanation": row["detailed_explanation"],
+                            "model": row.get("model"),
+                            "response_time_ms": row.get("response_time_ms"),
+                            "generated_at": gen_ts.isoformat() if hasattr(gen_ts, "isoformat") else gen_ts,
+                        }
                         if clean_vid not in self._quiz_explanations_memory_cache:
                             self._quiz_explanations_memory_cache[clean_vid] = {}
-                        self._quiz_explanations_memory_cache[clean_vid][q_id] = explanation
-                        return explanation
+                        self._quiz_explanations_memory_cache[clean_vid][q_id] = record
+                        return dict(record)
         except Exception as e:
             print(f"[PostgreSQL Warning] get_quiz_explanation error for video '{clean_vid}' question {q_id}: {e}")
             return None
@@ -3462,6 +3556,11 @@ class RelationalDBManager:
             if conn:
                 conn.close()
         return None
+
+    def get_quiz_explanation(self, video_id: str, question_id: int) -> Optional[str]:
+        """Retrieve detailed quiz explanation text from In-Memory cache or PostgreSQL."""
+        rec = self.get_quiz_explanation_with_meta(video_id, question_id)
+        return rec.get("detailed_explanation") if rec else None
 
     def save_quiz_feedback(
         self,
@@ -7755,9 +7854,12 @@ class RelationalDBManager:
         ai_response: Optional[str] = None,
         created_at: Optional[str] = None,
         updated_at: Optional[str] = None,
-        response_time_ms: Optional[int] = None
+        response_time_ms: Optional[int] = None,
+        model: Optional[str] = None,
+        generated_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Produce consistent annotation dictionary with both camelCase and snake_case properties."""
+        eff_gen_at = generated_at or created_at
         return {
             "id": str(ann_id),
             "videoId": video_id,
@@ -7772,6 +7874,8 @@ class RelationalDBManager:
             "aiPrompt": ai_prompt,
             "aiResponse": ai_response,
             "responseTimeMs": response_time_ms,
+            "model": model,
+            "generatedAt": eff_gen_at,
             "createdAt": created_at,
             "updatedAt": updated_at,
             # snake_case properties for full API parity
@@ -7786,6 +7890,7 @@ class RelationalDBManager:
             "ai_prompt": ai_prompt,
             "ai_response": ai_response,
             "response_time_ms": response_time_ms,
+            "generated_at": eff_gen_at,
             "created_at": created_at,
             "updated_at": updated_at
         }
@@ -7803,7 +7908,9 @@ class RelationalDBManager:
         note_text: Optional[str] = None,
         ai_prompt: Optional[str] = None,
         ai_response: Optional[str] = None,
-        response_time_ms: Optional[int] = None
+        response_time_ms: Optional[int] = None,
+        model: Optional[str] = None,
+        generated_at: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Save a new highlight, margin note, or embedded AI explanation."""
         clean_email = (user_email or "anonymous").strip().lower()
@@ -7848,20 +7955,24 @@ class RelationalDBManager:
                         INSERT INTO lecturescribe_transcript_annotations (
                             video_id, user_email, cue_id, start_seconds, end_seconds,
                             selected_text, annotation_type, color, note_text,
-                            ai_prompt, ai_response, response_time_ms, created_at, updated_at
+                            ai_prompt, ai_response, response_time_ms, model, ai_generated_at, created_at, updated_at
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::timestamp, NOW(), NOW())
                         RETURNING id, video_id, user_email, cue_id, start_seconds, end_seconds,
                                   selected_text, annotation_type, color, note_text,
-                                  ai_prompt, ai_response, response_time_ms, created_at, updated_at;
+                                  ai_prompt, ai_response, response_time_ms, model, ai_generated_at, created_at, updated_at;
                     """, (
                         video_id, clean_email, clean_cue_id, float(start_seconds), float(end_seconds),
                         selected_text, clean_type, color, note_text,
-                        ai_prompt, ai_response, int(response_time_ms) if response_time_ms is not None else None
+                        ai_prompt, ai_response,
+                        int(response_time_ms) if response_time_ms is not None else None,
+                        (model or "").strip() or None,
+                        generated_at,
                     ))
                     row = cursor.fetchone()
                     conn.commit()
                     if row:
+                        gen_ts = row.get("ai_generated_at") or row.get("created_at")
                         return self._format_annotation_dict(
                             ann_id=str(row["id"]),
                             video_id=row["video_id"],
@@ -7877,7 +7988,9 @@ class RelationalDBManager:
                             ai_response=row.get("ai_response"),
                             created_at=row["created_at"].isoformat() if row.get("created_at") else now_iso,
                             updated_at=row["updated_at"].isoformat() if row.get("updated_at") else now_iso,
-                            response_time_ms=row.get("response_time_ms")
+                            response_time_ms=row.get("response_time_ms"),
+                            model=row.get("model"),
+                            generated_at=gen_ts.isoformat() if hasattr(gen_ts, "isoformat") else (generated_at or now_iso),
                         )
         except Exception as e:
             print(f"[PostgreSQL Notice] add_annotation error: {e}")
@@ -7901,7 +8014,9 @@ class RelationalDBManager:
             ai_response=ai_response,
             created_at=now_iso,
             updated_at=now_iso,
-            response_time_ms=int(response_time_ms) if response_time_ms is not None else None
+            response_time_ms=int(response_time_ms) if response_time_ms is not None else None,
+            model=(model or "").strip() or None,
+            generated_at=generated_at or now_iso,
         )
         self._annotations_memory_cache.append(fallback_ann)
         return fallback_ann
@@ -7919,7 +8034,7 @@ class RelationalDBManager:
                         cursor.execute("""
                             SELECT id, video_id, user_email, cue_id, start_seconds, end_seconds,
                                    selected_text, annotation_type, color, note_text,
-                                   ai_prompt, ai_response, response_time_ms, created_at, updated_at
+                                   ai_prompt, ai_response, response_time_ms, model, ai_generated_at, created_at, updated_at
                             FROM lecturescribe_transcript_annotations
                             WHERE video_id = %s AND user_email = %s
                             ORDER BY start_seconds ASC, created_at ASC;
@@ -7928,13 +8043,14 @@ class RelationalDBManager:
                         cursor.execute("""
                             SELECT id, video_id, user_email, cue_id, start_seconds, end_seconds,
                                    selected_text, annotation_type, color, note_text,
-                                   ai_prompt, ai_response, response_time_ms, created_at, updated_at
+                                   ai_prompt, ai_response, response_time_ms, model, ai_generated_at, created_at, updated_at
                             FROM lecturescribe_transcript_annotations
                             WHERE video_id = %s
                             ORDER BY start_seconds ASC, created_at ASC;
                         """, (video_id,))
                     rows = cursor.fetchall() or []
                     for row in rows:
+                        gen_ts = row.get("ai_generated_at") or row.get("created_at")
                         annotations.append(self._format_annotation_dict(
                             ann_id=str(row["id"]),
                             video_id=row["video_id"],
@@ -7950,7 +8066,9 @@ class RelationalDBManager:
                             ai_response=row.get("ai_response"),
                             created_at=row["created_at"].isoformat() if row.get("created_at") else None,
                             updated_at=row["updated_at"].isoformat() if row.get("updated_at") else None,
-                            response_time_ms=row.get("response_time_ms")
+                            response_time_ms=row.get("response_time_ms"),
+                            model=row.get("model"),
+                            generated_at=gen_ts.isoformat() if hasattr(gen_ts, "isoformat") else None,
                         ))
                     return annotations
         except Exception as e:
@@ -8824,7 +8942,7 @@ class RelationalDBManager:
                             notebook_json = CASE WHEN %s IS NOT NULL THEN %s::jsonb ELSE notebook_json END,
                             title = COALESCE(%s, title),
                             selected_model = COALESCE(%s, selected_model),
-                            error_message = %s,
+                            error_message = COALESCE(%s, error_message),
                             updated_at = NOW()
                         WHERE assignment_id = %s
                         RETURNING id, assignment_id, course_name, user_email, title, source_filename,
@@ -9000,7 +9118,7 @@ class RelationalDBManager:
                             questions_summary = CASE WHEN %s IS NOT NULL THEN %s::jsonb ELSE questions_summary END,
                             required_files = CASE WHEN %s IS NOT NULL THEN %s::jsonb ELSE required_files END,
                             dataset_files = CASE WHEN %s IS NOT NULL THEN %s::jsonb ELSE dataset_files END,
-                            error_message = %s,
+                            error_message = COALESCE(%s, error_message),
                             response_time_ms = COALESCE(%s, response_time_ms),
                             problem_statement = COALESCE(%s, problem_statement),
                             citations = CASE WHEN %s IS NOT NULL THEN %s::jsonb ELSE citations END,
@@ -9263,6 +9381,7 @@ class RelationalDBManager:
             conn = self._get_connection()
             with conn:
                 with conn.cursor() as cursor:
+                    cursor.execute("DELETE FROM lecturescribe_assignment_submissions WHERE assignment_id = %s;", (clean_id,))
                     cursor.execute("DELETE FROM lecturescribe_course_assignments WHERE assignment_id = %s;", (clean_id,))
                     deleted = cursor.rowcount > 0
         except Exception as e:
@@ -9273,6 +9392,7 @@ class RelationalDBManager:
 
         before_len = len(self._assignments_memory_cache)
         self._assignments_memory_cache = [x for x in self._assignments_memory_cache if x.get("assignment_id") != clean_id]
+        self._assignment_submissions_memory = [s for s in self._assignment_submissions_memory if s.get("assignment_id") != clean_id]
         if len(self._assignments_memory_cache) < before_len:
             deleted = True
 
@@ -10791,6 +10911,8 @@ class RelationalDBManager:
         graded_by_email: Optional[str] = None,
         apply_grade: bool = True,
         response_time_ms: Optional[int] = None,
+        model: Optional[str] = None,
+        ai_graded_at: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Update AI suggested score/feedback or finalize instructor grade on a student submission."""
         clean_sid = (submission_id or "").strip()
@@ -10799,29 +10921,30 @@ class RelationalDBManager:
 
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         existing: Optional[Dict[str, Any]] = None
-        for s in self._assignment_submissions_memory:
-            if s.get("submission_id") == clean_sid:
-                existing = s
-                break
 
         conn = None
+        try:
+            conn = self._get_connection()
+            with conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT * FROM lecturescribe_assignment_submissions WHERE submission_id = %s;",
+                        (clean_sid,),
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        existing = dict(row)
+        except Exception:
+            pass
+        finally:
+            if conn:
+                conn.close()
+
         if not existing:
-            try:
-                conn = self._get_connection()
-                with conn:
-                    with conn.cursor() as cursor:
-                        cursor.execute(
-                            "SELECT * FROM lecturescribe_assignment_submissions WHERE submission_id = %s;",
-                            (clean_sid,),
-                        )
-                        row = cursor.fetchone()
-                        if row:
-                            existing = dict(row)
-            except Exception:
-                pass
-            finally:
-                if conn:
-                    conn.close()
+            for s in self._assignment_submissions_memory:
+                if s.get("submission_id") == clean_sid:
+                    existing = s
+                    break
 
         if not existing:
             return None
@@ -10834,6 +10957,8 @@ class RelationalDBManager:
         new_graded_by = (graded_by_email or existing.get("graded_by_email") or "").strip().lower()
         new_graded_at = now_iso if new_status == "graded" else existing.get("graded_at")
         new_rt = int(response_time_ms) if response_time_ms is not None else existing.get("response_time_ms")
+        new_model = (model or "").strip() or existing.get("model")
+        new_ai_graded_at = ai_graded_at or (now_iso if ai_feedback is not None else existing.get("ai_graded_at"))
 
         updated = {
             **existing,
@@ -10845,6 +10970,9 @@ class RelationalDBManager:
             "graded_by_email": new_graded_by,
             "graded_at": new_graded_at,
             "response_time_ms": new_rt,
+            "model": new_model,
+            "ai_graded_at": new_ai_graded_at,
+            "generated_at": new_ai_graded_at,
         }
 
         conn = None
@@ -10862,6 +10990,8 @@ class RelationalDBManager:
                             status = %s,
                             graded_by_email = %s,
                             response_time_ms = COALESCE(%s, response_time_ms),
+                            model = COALESCE(%s, model),
+                            ai_graded_at = COALESCE(%s::timestamp, ai_graded_at),
                             graded_at = CASE WHEN %s = 'graded' THEN NOW() ELSE graded_at END
                         WHERE submission_id = %s
                         RETURNING *;
@@ -10874,6 +11004,8 @@ class RelationalDBManager:
                             new_status,
                             new_graded_by,
                             new_rt,
+                            new_model,
+                            new_ai_graded_at,
                             new_status,
                             clean_sid,
                         ),
@@ -10881,9 +11013,11 @@ class RelationalDBManager:
                     row = cursor.fetchone()
                     if row:
                         db_rec = dict(row)
-                        for k in ("submitted_at", "graded_at"):
+                        for k in ("submitted_at", "graded_at", "ai_graded_at"):
                             if hasattr(db_rec.get(k), "isoformat"):
                                 db_rec[k] = db_rec[k].isoformat()
+                        if db_rec.get("ai_graded_at"):
+                            db_rec["generated_at"] = db_rec["ai_graded_at"]
                         updated = db_rec
                     conn.commit()
         except Exception as e:
@@ -11661,6 +11795,7 @@ class RelationalDBManager:
         is_ai_generated: bool = False,
         citations: Optional[List[Dict[str, Any]]] = None,
         response_time_ms: Optional[int] = None,
+        model: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Append a reply (student, tutor, or AI TA) to a discussion thread."""
         clean_tid = (thread_id or "").strip()
@@ -11674,6 +11809,7 @@ class RelationalDBManager:
         resolved_name = (author_name or "").strip() or (self._users_memory_cache.get(clean_email, {}).get("name") or clean_email.split("@")[0])
         norm_role = "ai_ta" if is_ai_generated else self._normalize_role(author_role, "student")
         clean_rt = int(response_time_ms) if response_time_ms is not None else None
+        clean_model = (model or "").strip() or None
 
         reply_rec = {
             "reply_id": rid,
@@ -11686,6 +11822,8 @@ class RelationalDBManager:
             "is_ai_generated": bool(is_ai_generated),
             "citations_json": citations or [],
             "response_time_ms": clean_rt,
+            "model": clean_model,
+            "generated_at": now_iso if is_ai_generated else None,
             "created_at": now_iso,
         }
 
@@ -11698,9 +11836,9 @@ class RelationalDBManager:
                         """
                         INSERT INTO lecturescribe_forum_replies (
                             reply_id, thread_id, author_email, author_name, author_role,
-                            body, is_instructor_endorsed, is_ai_generated, citations_json, response_time_ms, created_at
+                            body, is_instructor_endorsed, is_ai_generated, citations_json, response_time_ms, model, created_at
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, NOW())
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, NOW())
                         RETURNING *;
                         """,
                         (
@@ -11714,6 +11852,7 @@ class RelationalDBManager:
                             reply_rec["is_ai_generated"],
                             json.dumps(citations or []),
                             clean_rt,
+                            clean_model,
                         ),
                     )
                     row = cursor.fetchone()
@@ -13787,14 +13926,20 @@ class RelationalDBManager:
         prompt: str = "",
         detailed_solution: str = "",
         execution_time_sec: float = 0.0,
-        solve_id: Optional[str] = None
+        solve_id: Optional[str] = None,
+        model: Optional[str] = None,
+        response_time_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Persist a quick solve problem and answer to PostgreSQL / memory cache."""
+        """Persist a quick solve problem, answer, and AI metadata to PostgreSQL / memory cache."""
         clean_email = (user_email or "anonymous").strip().lower()
         clean_course = (course_name or "General").strip() or "General"
         clean_slug = to_course_slug(clean_course)
         sid = solve_id or f"solve_{uuid.uuid4().hex[:12]}"
-        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        clean_model = (model or "").strip() or None
+        clean_ms = int(response_time_ms) if response_time_ms is not None else (
+            max(1, int(round(float(execution_time_sec) * 1000))) if execution_time_sec else None
+        )
 
         record = {
             "id": len(self._quick_solves_memory) + 1,
@@ -13807,7 +13952,10 @@ class RelationalDBManager:
             "final_answer": (final_answer or "").strip(),
             "detailed_solution": (detailed_solution or "").strip(),
             "execution_time_sec": float(execution_time_sec or 0.0),
-            "created_at": now_iso
+            "model": clean_model,
+            "response_time_ms": clean_ms,
+            "generated_at": now_iso,
+            "created_at": now_iso,
         }
 
         conn = None
@@ -13818,8 +13966,8 @@ class RelationalDBManager:
                     cursor.execute(
                         """
                         INSERT INTO lecturescribe_quick_solves
-                        (solve_id, course_name, course_slug, user_email, image_data, prompt, final_answer, detailed_solution, execution_time_sec, created_at)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                        (solve_id, course_name, course_slug, user_email, image_data, prompt, final_answer, detailed_solution, execution_time_sec, model, response_time_ms, created_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
                         """,
                         (
                             sid,
@@ -13831,7 +13979,9 @@ class RelationalDBManager:
                             (final_answer or "").strip(),
                             (detailed_solution or "").strip(),
                             float(execution_time_sec or 0.0),
-                            now_iso
+                            clean_model,
+                            clean_ms,
+                            now_iso,
                         )
                     )
                     conn.commit()
@@ -13860,7 +14010,11 @@ class RelationalDBManager:
             conn = self._get_connection()
             with conn:
                 with conn.cursor() as cursor:
-                    query = "SELECT solve_id, course_name, course_slug, user_email, image_data, prompt, final_answer, detailed_solution, execution_time_sec, created_at FROM lecturescribe_quick_solves WHERE 1=1"
+                    query = (
+                        "SELECT solve_id, course_name, course_slug, user_email, image_data, prompt, "
+                        "final_answer, detailed_solution, execution_time_sec, created_at, model, response_time_ms "
+                        "FROM lecturescribe_quick_solves WHERE 1=1"
+                    )
                     params = []
                     if clean_slug and clean_slug != "all":
                         query += " AND (course_slug = %s OR LOWER(course_name) = LOWER(%s))"
@@ -13875,20 +14029,28 @@ class RelationalDBManager:
                     rows = cursor.fetchall()
                     result = []
                     for row in rows:
-                        created = row[9]
+                        is_map = isinstance(row, dict)
+                        created = row.get("created_at") if is_map else row[9]
                         if hasattr(created, "isoformat"):
                             created = created.isoformat()
+                        exec_sec = float((row.get("execution_time_sec") if is_map else row[8]) or 0)
+                        rt_ms = row.get("response_time_ms") if is_map else (row[11] if len(row) > 11 else None)
+                        if rt_ms is None and exec_sec > 0:
+                            rt_ms = max(1, int(round(exec_sec * 1000)))
                         result.append({
-                            "solve_id": row[0],
-                            "course_name": row[1],
-                            "course_slug": row[2],
-                            "user_email": row[3],
-                            "image_data": row[4],
-                            "prompt": row[5],
-                            "final_answer": row[6],
-                            "detailed_solution": row[7],
-                            "execution_time_sec": float(row[8] or 0),
-                            "created_at": created
+                            "solve_id": row.get("solve_id") if is_map else row[0],
+                            "course_name": row.get("course_name") if is_map else row[1],
+                            "course_slug": row.get("course_slug") if is_map else row[2],
+                            "user_email": row.get("user_email") if is_map else row[3],
+                            "image_data": row.get("image_data") if is_map else row[4],
+                            "prompt": row.get("prompt") if is_map else row[5],
+                            "final_answer": row.get("final_answer") if is_map else row[6],
+                            "detailed_solution": row.get("detailed_solution") if is_map else row[7],
+                            "execution_time_sec": exec_sec,
+                            "model": row.get("model") if is_map else (row[10] if len(row) > 10 else None),
+                            "response_time_ms": rt_ms,
+                            "generated_at": created,
+                            "created_at": created,
                         })
                     return result
         except Exception:

@@ -278,6 +278,8 @@ class CreateAnnotationRequest(BaseModel):
     ai_prompt: Optional[str] = Field(default=None, validation_alias=AliasChoices("ai_prompt", "aiPrompt"))
     ai_response: Optional[str] = Field(default=None, validation_alias=AliasChoices("ai_response", "aiResponse"))
     response_time_ms: Optional[int] = Field(default=None, validation_alias=AliasChoices("response_time_ms", "responseTimeMs"))
+    model: Optional[str] = Field(default=None, validation_alias=AliasChoices("model", "model_used", "modelUsed"))
+    generated_at: Optional[str] = Field(default=None, validation_alias=AliasChoices("generated_at", "generatedAt"))
 
 
 class ExplainSelectionRequest(BaseModel):
@@ -1147,20 +1149,33 @@ def get_detailed_quiz_explanation(video_id: str, req: QuizExplanationRequest):
     clean_vid = str(video_id or "").strip()
 
     # 1. Check cache first if not regenerating
+    from backend.ai_metadata import attach_ai_metadata, resolve_model_display_name, utc_now_iso
     if not req.regenerate:
-        cached = db_manager.get_quiz_explanation(clean_vid, req.question_id)
-        if cached:
+        cached_rec = db_manager.get_quiz_explanation_with_meta(clean_vid, req.question_id)
+        if cached_rec and cached_rec.get("detailed_explanation"):
+            cached = cached_rec["detailed_explanation"]
             healed = repair_corrupted_latex_text(cached)
             if healed != cached:
                 try:
-                    db_manager.save_quiz_explanation(clean_vid, req.question_id, healed)
+                    db_manager.save_quiz_explanation(
+                        clean_vid,
+                        req.question_id,
+                        healed,
+                        model=cached_rec.get("model"),
+                        response_time_ms=cached_rec.get("response_time_ms"),
+                        generated_at=cached_rec.get("generated_at"),
+                    )
                 except Exception:
                     pass
-            return {
-                "detailed_explanation": healed,
-                "cached": True,
-                "model": "Cached"
-            }
+            return attach_ai_metadata(
+                {
+                    "detailed_explanation": healed,
+                    "model": cached_rec.get("model"),
+                    "response_time_ms": cached_rec.get("response_time_ms"),
+                    "generated_at": cached_rec.get("generated_at"),
+                },
+                cached=True,
+            )
 
     # 2. Get lecture data
     saved = db_manager.get_saved_video(clean_vid)
@@ -1187,13 +1202,23 @@ def get_detailed_quiz_explanation(video_id: str, req: QuizExplanationRequest):
             cues=cues
         )
         explanation_data = dict(explanation_data)
-        explanation_data["response_time_ms"] = max(1, int(round((time.perf_counter() - t_exp) * 1000)))
+        elapsed_ms = max(1, int(round((time.perf_counter() - t_exp) * 1000)))
+        attach_ai_metadata(
+            explanation_data,
+            model=resolve_model_display_name(explanation_data.get("model")),
+            response_time_ms=elapsed_ms,
+            generated_at=utc_now_iso(),
+            cached=False,
+        )
 
         # 4. Save to database
         db_manager.save_quiz_explanation(
             clean_vid,
             req.question_id,
-            explanation_data["detailed_explanation"]
+            explanation_data["detailed_explanation"],
+            model=explanation_data.get("model"),
+            response_time_ms=explanation_data.get("response_time_ms"),
+            generated_at=explanation_data.get("generated_at"),
         )
 
         return explanation_data
@@ -2184,6 +2209,11 @@ def create_transcript_annotation_endpoint(video_id: str, req: CreateAnnotationRe
     )
     if req.response_time_ms is not None:
         add_kwargs["response_time_ms"] = req.response_time_ms
+    if req.model:
+        from backend.ai_metadata import resolve_model_display_name
+        add_kwargs["model"] = resolve_model_display_name(req.model)
+    if req.generated_at:
+        add_kwargs["generated_at"] = req.generated_at
     annotation = db_manager.add_annotation(**add_kwargs)
     if not annotation:
         raise HTTPException(status_code=500, detail="Failed to save annotation.")
@@ -2266,6 +2296,9 @@ def explain_selection_endpoint(video_id: str, req: ExplainSelectionRequest):
         ]
         context_window = " ".join(nearby)
 
+    from backend.ai_metadata import attach_ai_metadata
+    from backend.llm_router import llm_router
+    llm_router.reset_last_call_meta()
     t_exp = time.perf_counter()
     explanation = explain_selected_transcript_text(
         selected_text=req.selected_text.strip(),
@@ -2276,14 +2309,17 @@ def explain_selection_endpoint(video_id: str, req: ExplainSelectionRequest):
     )
     response_time_ms = max(1, int(round((time.perf_counter() - t_exp) * 1000)))
 
-    return {
-        "status": "success",
-        "video_id": vid,
-        "selected_text": req.selected_text.strip(),
-        "prompt_type": req.prompt_type,
-        "explanation": explanation,
-        "response_time_ms": response_time_ms,
-    }
+    return attach_ai_metadata(
+        {
+            "status": "success",
+            "video_id": vid,
+            "selected_text": req.selected_text.strip(),
+            "prompt_type": req.prompt_type,
+            "explanation": explanation,
+        },
+        response_time_ms=response_time_ms,
+        use_router_meta=True,
+    )
 
 
 # ==============================================================================
@@ -2374,6 +2410,9 @@ def trigger_transcript_review_endpoint(video_id: str, req: ReviewTranscriptReque
     job_id = db_manager.create_review_job(vid, review_mode=req.review_mode or "audio_grounded")
 
     audio_path = None
+    from backend.ai_metadata import attach_ai_metadata
+    from backend.llm_router import llm_router
+    llm_router.reset_last_call_meta()
     t_rev = time.perf_counter()
     try:
         audio_path = resolve_lecture_audio_file(vid, course_name=saved.get("course_name"))
@@ -2387,17 +2426,28 @@ def trigger_transcript_review_endpoint(video_id: str, req: ReviewTranscriptReque
         saved_suggs = db_manager.save_review_suggestions(job_id, vid, suggestions)
         db_manager.update_review_job(job_id, "completed", response_time_ms=response_time_ms)
         job_obj = db_manager.get_review_job(job_id=job_id, video_id=vid)
-        return {
-            "status": "completed",
-            "job_id": job_id,
-            "job": job_obj,
-            "video_id": vid,
-            "review_mode": req.review_mode,
-            "audio_verified": bool(audio_path is not None),
-            "count": len(saved_suggs),
-            "suggestions": saved_suggs,
-            "response_time_ms": response_time_ms,
-        }
+        payload = attach_ai_metadata(
+            {
+                "status": "completed",
+                "job_id": job_id,
+                "job": job_obj,
+                "video_id": vid,
+                "review_mode": req.review_mode,
+                "audio_verified": bool(audio_path is not None),
+                "count": len(saved_suggs),
+                "suggestions": saved_suggs,
+            },
+            response_time_ms=response_time_ms,
+            use_router_meta=True,
+        )
+        if isinstance(payload.get("job"), dict):
+            payload["job"] = attach_ai_metadata(
+                dict(payload["job"]),
+                model=payload.get("model"),
+                response_time_ms=response_time_ms,
+                generated_at=payload.get("generated_at"),
+            )
+        return payload
     except Exception as e:
         db_manager.update_review_job(job_id, "failed", error_message=str(e))
         raise HTTPException(status_code=500, detail=f"Transcript review failed: {e}")
@@ -2564,9 +2614,8 @@ def rag_query(req: RAGQueryRequest):
             print(f"⚡ [API /api/rag/query Cache HIT] Returned from Hosted Redis in {elapsed*1000:.2f}ms")
             print("=" * 60 + "\n")
             cached_out = dict(cached_result)
-            if not cached_out.get("response_time_ms"):
-                cached_out["response_time_ms"] = max(1, int(round(elapsed * 1000)))
-            return cached_out
+            from backend.ai_metadata import attach_ai_metadata
+            return attach_ai_metadata(cached_out, cached=True)
 
     # 2. Direct Conversational RAG Query (Router Decoupled)
     print("🔍 [API /api/rag/query] Executing conversational RAG via Hybrid Search + RRF pipeline")
@@ -2616,9 +2665,16 @@ def rag_query(req: RAGQueryRequest):
         result["submission_text"] = ""
         result["submission_word_count"] = 0
 
+    from backend.ai_metadata import attach_ai_metadata, resolve_model_display_name, utc_now_iso
     elapsed = time.time() - t_start
     response_time_ms = max(1, int(round(elapsed * 1000)))
-    result["response_time_ms"] = response_time_ms
+    attach_ai_metadata(
+        result,
+        model=resolve_model_display_name(result.get("model")),
+        response_time_ms=response_time_ms,
+        generated_at=utc_now_iso(),
+        cached=False,
+    )
 
     if req.video_id:
         try:
@@ -2727,16 +2783,21 @@ def process_chat_message(
             elapsed = time.time() - t_start
             print(f"⚡ [Chat Engine Cache HIT] Returned from Hosted Redis in {elapsed*1000:.2f}ms")
             print("=" * 60 + "\n")
-            return {
-                "reply": cached_result.get("answer", ""),
-                "citations": cached_result.get("citations", []),
-                "web_sources": cached_result.get("web_sources", []),
-                "model": cached_result.get("model", ""),
-                "submission_text": cached_result.get("submission_text", ""),
-                "submission_word_count": cached_result.get("submission_word_count", 0),
-                "response_time_ms": cached_result.get("response_time_ms") or max(1, int(round(elapsed * 1000))),
-                "cached": True
-            }
+            from backend.ai_metadata import attach_ai_metadata
+            return attach_ai_metadata(
+                {
+                    "reply": cached_result.get("answer", ""),
+                    "citations": cached_result.get("citations", []),
+                    "web_sources": cached_result.get("web_sources", []),
+                    "model": cached_result.get("model", ""),
+                    "submission_text": cached_result.get("submission_text", ""),
+                    "submission_word_count": cached_result.get("submission_word_count", 0),
+                    "response_time_ms": cached_result.get("response_time_ms"),
+                    "generated_at": cached_result.get("generated_at") or cached_result.get("cached_at"),
+                    "request_id": cached_result.get("request_id"),
+                },
+                cached=True,
+            )
 
     # 2. Conversational RAG execution
     # Hydrate the process-local chunk store only. Pinecone vectors and the Algolia index are written
@@ -2791,8 +2852,11 @@ def process_chat_message(
         except Exception as e:
             print(f"⚠️ [Submission Gen Notice]: {e}")
 
+    from backend.ai_metadata import attach_ai_metadata, resolve_model_display_name, utc_now_iso
     elapsed = time.time() - t_start
     response_time_ms = max(1, int(round(elapsed * 1000)))
+    resolved_model = resolve_model_display_name(rag_res.get("model", "")) or rag_res.get("model", "")
+    generated_at = utc_now_iso()
 
     # Save to Chat History DB
     if save_to_db:
@@ -2804,7 +2868,7 @@ def process_chat_message(
                 citations=citations,
                 user_email=user_email,
                 submission_text=sub_text,
-                model=rag_res.get("model", ""),
+                model=resolved_model,
                 web_sources=rag_res.get("web_sources", []),
                 response_time_ms=response_time_ms,
             )
@@ -2817,27 +2881,32 @@ def process_chat_message(
             "answer": reply,
             "citations": citations,
             "web_sources": rag_res.get("web_sources", []),
-            "model": rag_res.get("model", ""),
+            "model": resolved_model,
             "submission_text": sub_text,
             "submission_word_count": sub_word_count,
             "response_time_ms": response_time_ms,
+            "generated_at": generated_at,
             "lecture_title": title,
             "video_id": vid
         }
         redis_cache.set_query(vid, user_prompt, "auto", cache_data)
 
-    print(f"✅ [Chat Engine] Completed in {elapsed:.2f}s | Citations: {len(citations)} | Model: {rag_res.get('model')}")
+    print(f"✅ [Chat Engine] Completed in {elapsed:.2f}s | Citations: {len(citations)} | Model: {resolved_model}")
     print("=" * 60 + "\n")
 
-    return {
-        "reply": reply,
-        "citations": citations,
-        "web_sources": rag_res.get("web_sources", []),
-        "model": rag_res.get("model", ""),
-        "submission_text": sub_text,
-        "submission_word_count": sub_word_count,
-        "response_time_ms": response_time_ms,
-    }
+    return attach_ai_metadata(
+        {
+            "reply": reply,
+            "citations": citations,
+            "web_sources": rag_res.get("web_sources", []),
+            "submission_text": sub_text,
+            "submission_word_count": sub_word_count,
+        },
+        model=resolved_model,
+        response_time_ms=response_time_ms,
+        generated_at=generated_at,
+        cached=False,
+    )
 
 
 @app.post("/api/chat")
@@ -3138,6 +3207,7 @@ def generate_short_submission_summary_endpoint(req: ShortSubmissionSummaryReques
         }
 
     source_text = (existing.get("submissionText") or existing.get("markdownText") or "").strip()
+    t_short = time.perf_counter()
     try:
         short_res = pinecone_rag_engine.generate_short_submission_summary(
             original_text=source_text,
@@ -3147,6 +3217,7 @@ def generate_short_submission_summary_endpoint(req: ShortSubmissionSummaryReques
     except Exception as e:
         print(f"❌ [Short Submission API] Generation failed for '{vid}': {e}")
         raise HTTPException(status_code=502, detail=f"100-word summary generation failed: {e}")
+    short_ms = max(1, int(round((time.perf_counter() - t_short) * 1000)))
 
     short_text = (short_res.get("submission_summary_100") or "").strip()
     if not short_text:
@@ -3172,14 +3243,19 @@ def generate_short_submission_summary_endpoint(req: ShortSubmissionSummaryReques
     if not updated_summary.get("submissionSummary100"):
         updated_summary = {**updated_summary, "submissionSummary100": short_text}
 
-    return {
-        "status": "success",
-        "video_id": vid,
-        "submission_summary_100": short_text,
-        "word_count": len([w for w in short_text.split() if w]),
-        "summary": updated_summary,
-        "cached": False,
-    }
+    from backend.ai_metadata import attach_ai_metadata
+    return attach_ai_metadata(
+        {
+            "status": "success",
+            "video_id": vid,
+            "submission_summary_100": short_text,
+            "word_count": len([w for w in short_text.split() if w]),
+            "summary": updated_summary,
+        },
+        model=short_res.get("model"),
+        response_time_ms=short_ms,
+        cached=False,
+    )
 
 
 class SaveCustomSummaryRequest(BaseModel):
@@ -4560,20 +4636,33 @@ def get_detailed_course_quiz_explanation(course_name: str, req: CourseQuizExplan
     q_id = str(req.question_id)
 
     # 1. Check cache first if not regenerating
+    from backend.ai_metadata import attach_ai_metadata, resolve_model_display_name, utc_now_iso
     if not req.regenerate:
-        cached = db_manager.get_course_quiz_explanation(clean_course, q_id)
-        if cached:
+        cached_rec = db_manager.get_course_quiz_explanation_with_meta(clean_course, q_id)
+        if cached_rec and cached_rec.get("detailed_explanation"):
+            cached = cached_rec["detailed_explanation"]
             healed = repair_corrupted_latex_text(cached)
             if healed != cached:
                 try:
-                    db_manager.save_course_quiz_explanation(clean_course, q_id, healed)
+                    db_manager.save_course_quiz_explanation(
+                        clean_course,
+                        q_id,
+                        healed,
+                        model=cached_rec.get("model"),
+                        response_time_ms=cached_rec.get("response_time_ms"),
+                        generated_at=cached_rec.get("generated_at"),
+                    )
                 except Exception:
                     pass
-            return {
-                "detailed_explanation": healed,
-                "cached": True,
-                "model": "Cached"
-            }
+            return attach_ai_metadata(
+                {
+                    "detailed_explanation": healed,
+                    "model": cached_rec.get("model"),
+                    "response_time_ms": cached_rec.get("response_time_ms"),
+                    "generated_at": cached_rec.get("generated_at"),
+                },
+                cached=True,
+            )
 
     # 2. Find relevant lecture cues
     lecture_title = clean_course
@@ -4610,13 +4699,23 @@ def get_detailed_course_quiz_explanation(course_name: str, req: CourseQuizExplan
             cues=cues
         )
         explanation_data = dict(explanation_data)
-        explanation_data["response_time_ms"] = max(1, int(round((time.perf_counter() - t_cexp) * 1000)))
+        elapsed_ms = max(1, int(round((time.perf_counter() - t_cexp) * 1000)))
+        attach_ai_metadata(
+            explanation_data,
+            model=resolve_model_display_name(explanation_data.get("model")),
+            response_time_ms=elapsed_ms,
+            generated_at=utc_now_iso(),
+            cached=False,
+        )
 
         # 4. Save to database
         db_manager.save_course_quiz_explanation(
             clean_course,
             q_id,
-            explanation_data["detailed_explanation"]
+            explanation_data["detailed_explanation"],
+            model=explanation_data.get("model"),
+            response_time_ms=explanation_data.get("response_time_ms"),
+            generated_at=explanation_data.get("generated_at"),
         )
 
         return explanation_data
@@ -4683,9 +4782,16 @@ def course_tutor_chat(course_name: str, req: CourseTutorChatRequest):
             user_email=req.user_email,
             chat_history=req.chat_history
         )
+        from backend.ai_metadata import attach_ai_metadata, resolve_model_display_name, utc_now_iso
         res = dict(res)
         response_time_ms = max(1, int(round((time.perf_counter() - t_ctut) * 1000)))
-        res["response_time_ms"] = response_time_ms
+        attach_ai_metadata(
+            res,
+            model=resolve_model_display_name(res.get("model")),
+            response_time_ms=response_time_ms,
+            generated_at=utc_now_iso(),
+            cached=False,
+        )
     except Exception as e:
         print(f"❌ [Course Tutor Error]: {e}")
         raise HTTPException(status_code=500, detail=f"Course Tutor query failed: {str(e)}")
@@ -4817,15 +4923,18 @@ def quick_solve_endpoint(req: QuickSolveRequest):
                 saved_record = db_manager.save_quick_solve(
                     course_name=effective_course or "General",
                     user_email=req.user_email or "anonymous",
-                    final_answer=res.get("final_answer", ""),
+                    final_answer=res.get("final_answer") or res.get("answer", ""),
                     image_data=thumb_data,
                     prompt=req.prompt or "",
                     detailed_solution=res.get("detailed_solution") if req.detailed else "",
-                    execution_time_sec=res.get("execution_time_sec", 0.0)
+                    execution_time_sec=res.get("execution_time_sec", 0.0),
+                    model=res.get("model"),
+                    response_time_ms=res.get("response_time_ms"),
                 )
                 res["solve_id"] = saved_record.get("solve_id")
                 res["course_name"] = saved_record.get("course_name")
                 res["created_at"] = saved_record.get("created_at")
+                res["generated_at"] = res.get("generated_at") or saved_record.get("created_at")
             except Exception as save_err:
                 logger.warning(f"[QuickSolver History Warning] Failed to save to history: {save_err}")
 
@@ -5525,15 +5634,20 @@ def extract_course_readings(course_name: str, regenerate: bool = Query(False, de
             f"[ExtractReadings] Extraction complete for '{cname}'. "
             f"Newly extracted: {len(saved_items)}, Total in catalog: {len(all_readings)}"
         )
+        from backend.ai_metadata import attach_ai_metadata
         response_time_ms = max(1, int(round((time.perf_counter() - t_read) * 1000)))
-        return {
-            "status": "success",
-            "course_name": cname,
-            "newly_extracted_count": len(saved_items),
-            "readings": all_readings,
-            "count": len(all_readings),
-            "response_time_ms": response_time_ms,
-        }
+        return attach_ai_metadata(
+            {
+                "status": "success",
+                "course_name": cname,
+                "newly_extracted_count": len(saved_items),
+                "readings": all_readings,
+                "count": len(all_readings),
+            },
+            response_time_ms=response_time_ms,
+            use_router_meta=True,
+            fallback_model="AI Extractor",
+        )
     except Exception as e:
         full_err = traceback.format_exc()
         logger.error(f"[ExtractReadings] CRITICAL: extract_course_readings failed for course '{raw_name}': {e}\n{full_err}")
@@ -5754,14 +5868,19 @@ def scan_course_mentioned_links_endpoint(
         f"{len(lectures_payload)} lectures, {len(slide_decks)} slide decks ({total_embedded_links} embedded hyperlinks), "
         f"{len(saved_items)} newly saved, {len(all_links)} total."
     )
-    return {
-        "status": "success",
-        "course_name": clean_course,
-        "newly_extracted_count": len(saved_items),
-        "count": len(all_links),
-        "links": all_links,
-        "response_time_ms": response_time_ms,
-    }
+    from backend.ai_metadata import attach_ai_metadata
+    return attach_ai_metadata(
+        {
+            "status": "success",
+            "course_name": clean_course,
+            "newly_extracted_count": len(saved_items),
+            "count": len(all_links),
+            "links": all_links,
+        },
+        response_time_ms=response_time_ms,
+        use_router_meta=True,
+        fallback_model="AI Extractor",
+    )
 
 
 @app.delete("/api/course/mentioned-links/{link_id}")
@@ -6521,6 +6640,9 @@ def extract_calendar_from_pdf_endpoint(
     if not pdf_bytes:
         raise HTTPException(status_code=400, detail="Uploaded PDF file is empty.")
 
+    from backend.ai_metadata import attach_ai_metadata
+    from backend.llm_router import llm_router
+    llm_router.reset_last_call_meta()
     t_pdf = time.perf_counter()
     try:
         extracted = extract_calendar_events_from_pdf(
@@ -6533,14 +6655,18 @@ def extract_calendar_from_pdf_endpoint(
             approval_status="approved",
         )
         response_time_ms = max(1, int(round((time.perf_counter() - t_pdf) * 1000)))
-        return {
-            "status": "success",
-            "filename": filename,
-            "auto_saved": auto_save,
-            "count": len(extracted),
-            "events": extracted,
-            "response_time_ms": response_time_ms,
-        }
+        return attach_ai_metadata(
+            {
+                "status": "success",
+                "filename": filename,
+                "auto_saved": auto_save,
+                "count": len(extracted),
+                "events": extracted,
+            },
+            response_time_ms=response_time_ms,
+            use_router_meta=True,
+            fallback_model="Calendar AI",
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to extract dates from PDF: {str(e)}")
 
@@ -6601,15 +6727,20 @@ def extract_calendar_from_transcript_endpoint(payload: Dict[str, Any]):
         )
         extracted_all.extend(evts)
 
+    from backend.ai_metadata import attach_ai_metadata
     response_time_ms = max(1, int(round((time.perf_counter() - t_scan) * 1000)))
-    return {
-        "status": "success",
-        "scanned_lectures": len(videos_to_scan),
-        "auto_saved": auto_save,
-        "count": len(extracted_all),
-        "events": extracted_all,
-        "response_time_ms": response_time_ms,
-    }
+    return attach_ai_metadata(
+        {
+            "status": "success",
+            "scanned_lectures": len(videos_to_scan),
+            "auto_saved": auto_save,
+            "count": len(extracted_all),
+            "events": extracted_all,
+        },
+        response_time_ms=response_time_ms,
+        use_router_meta=True,
+        fallback_model="Calendar AI",
+    )
 
 
 @app.get("/api/calendar/export.ics")
@@ -6961,10 +7092,31 @@ def stream_video_direct(video_id: str, request: Request):
 # ==============================================================================
 # Course Assignment Planner & Solution Generator Endpoints
 # ==============================================================================
+from backend.auth_dependencies import (
+    get_current_user as _get_current_user,
+    get_optional_current_user as _get_optional_current_user,
+    require_teacher_user as _require_teacher_user,
+)
+from backend.assignment_auth import (
+    MAX_DATASET_UPLOAD_BYTES,
+    MAX_IPYNB_UPLOAD_BYTES,
+    MAX_PDF_UPLOAD_BYTES,
+    MAX_SUBMISSION_FILE_BYTES,
+    is_course_tutor as _is_course_tutor,
+    is_verified_teacher as _is_verified_teacher,
+    read_upload_async_bounded as _read_upload_async_bounded,
+    read_upload_sync_bounded as _read_upload_sync_bounded,
+    require_assignment_access as _require_assignment_access,
+    require_course_tutor as _require_course_tutor,
+    require_studio_session_access as _require_studio_session_access,
+    safe_join_within as _safe_join_within,
+    sanitize_safe_filename as _sanitize_safe_filename,
+)
+
 
 class AssignmentApproveRequest(BaseModel):
-    user_email: Optional[str] = None
-    custom_instructions: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    custom_instructions: Optional[str] = Field(default=None, max_length=10000)
 
 
 @app.post("/api/course/{course_name}/assignments/upload")
@@ -6972,27 +7124,25 @@ def upload_course_assignment(
     course_name: str,
     file: UploadFile = File(...),
     dataset_file: Optional[UploadFile] = File(None),
-    user_email: Optional[str] = Form(None),
     title: Optional[str] = Form(None),
     require_approval: bool = Form(True),
-    background_tasks: BackgroundTasks = BackgroundTasks()
+    background_tasks: BackgroundTasks = BackgroundTasks(),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
     """Upload assignment PDF, extract problems with pypdf, enrich with Course RAG, and pause for user acknowledgement (Co-Pilot)."""
     from backend.assignment_service import process_assignment_pipeline, get_assignment_workspace
 
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
     course_slug = to_course_slug(clean_course)
-    clean_email = (user_email or "").strip().lower() if user_email else None
-    if not clean_email:
-        raise HTTPException(status_code=403, detail="Tutor email is required to upload and solve assignments.")
-    require_tutor_role(clean_email, clean_course, action_label="upload and solve assignments")
+    clean_email = (current_user.get("email") or "").strip().lower()
+    _require_course_tutor(clean_course, current_user, action_label="upload and solve assignments")
 
     # Validate filename and PDF extension
-    fname = os.path.basename(file.filename or "assignment.pdf")
+    fname = _sanitize_safe_filename(file.filename or "assignment.pdf", default="assignment.pdf")
     if not fname.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF assignment documents (.pdf) are supported.")
 
-    pdf_bytes = file.file.read()
+    pdf_bytes = _read_upload_sync_bounded(file.file, MAX_PDF_UPLOAD_BYTES, label="PDF")
     if not pdf_bytes or len(pdf_bytes) < 10:
         raise HTTPException(status_code=400, detail="Uploaded PDF file is empty or unreadable.")
 
@@ -7003,7 +7153,8 @@ def upload_course_assignment(
     # Keep a local source copy so regeneration can work when cloud storage is unavailable.
     workspace = get_assignment_workspace(assignment_id)
     try:
-        with open(os.path.join(workspace, fname), "wb") as source_file:
+        safe_pdf_path = _safe_join_within(workspace, fname)
+        with open(safe_pdf_path, "wb") as source_file:
             source_file.write(pdf_bytes)
     except OSError as source_err:
         logger.warning(
@@ -7020,18 +7171,19 @@ def upload_course_assignment(
     # Optional dataset file attached during initial upload
     dataset_files_list = []
     if dataset_file and dataset_file.filename:
-        ds_name = dataset_file.filename
-        try:
-            ds_bytes = dataset_file.file.read()
-            if ds_bytes:
-                ws = get_assignment_workspace(assignment_id)
-                with open(os.path.join(ws, ds_name), "wb") as f:
+        ds_name = _sanitize_safe_filename(dataset_file.filename, default="dataset.csv")
+        ds_bytes = _read_upload_sync_bounded(dataset_file.file, MAX_DATASET_UPLOAD_BYTES, label="dataset")
+        if ds_bytes:
+            ws = get_assignment_workspace(assignment_id)
+            safe_ds_path = _safe_join_within(ws, ds_name)
+            try:
+                with open(safe_ds_path, "wb") as f:
                     f.write(ds_bytes)
                 ds_blob = gcs_storage_service.get_assignment_blob_path(course_slug, assignment_id, ds_name)
                 gcs_storage_service.upload_blob_bytes(ds_blob, ds_bytes, content_type="application/octet-stream")
                 dataset_files_list.append(ds_name)
-        except Exception as ds_err:
-            logger.warning(f"[Assignment Upload Notice] Error saving initial dataset file: {ds_err}")
+            except Exception as ds_err:
+                logger.warning(f"[Assignment Upload Notice] Error saving initial dataset file: {ds_err}")
 
     # Record in database as pending
     record = db_manager.create_assignment(
@@ -7077,27 +7229,26 @@ def provide_assignment_dataset(
     course_name: str,
     assignment_id: str,
     file: UploadFile = File(...),
-    background_tasks: BackgroundTasks = BackgroundTasks()
+    background_tasks: BackgroundTasks = BackgroundTasks(),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
     """Provide a missing dataset file for a paused assignment and resume code execution."""
     from backend.assignment_service import resume_assignment_pipeline, get_assignment_workspace
 
     clean_id = assignment_id.strip()
-    record = db_manager.get_assignment_by_id(clean_id)
-    if not record:
-        raise HTTPException(status_code=404, detail=f"Assignment '{clean_id}' not found.")
-
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
-    course_slug = to_course_slug(clean_course)
-    fname = file.filename or "dataset.csv"
+    record = _require_assignment_access(clean_course, clean_id, current_user, require_write=True)
 
-    file_bytes = file.file.read()
+    course_slug = to_course_slug(clean_course)
+    fname = _sanitize_safe_filename(file.filename or "dataset.csv", default="dataset.csv")
+
+    file_bytes = _read_upload_sync_bounded(file.file, MAX_DATASET_UPLOAD_BYTES, label="dataset")
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded dataset file is empty.")
 
-    # 1. Save locally in assignment workspace
+    # 1. Save locally in assignment workspace (path-traversal & symlink safe)
     ws = get_assignment_workspace(clean_id)
-    local_path = os.path.join(ws, fname)
+    local_path = _safe_join_within(ws, fname)
     with open(local_path, "wb") as f:
         f.write(file_bytes)
 
@@ -7115,18 +7266,19 @@ def provide_assignment_dataset(
 
     missing_req = [
         rf for rf in (record.get("required_files") or [])
-        if rf not in existing_datasets and not os.path.exists(os.path.join(ws, rf))
+        if rf not in existing_datasets and not os.path.exists(os.path.join(ws, os.path.basename(rf)))
     ]
     if len(missing_req) == 1 and fname != missing_req[0]:
-        alias_name = missing_req[0]
         try:
-            with open(os.path.join(ws, alias_name), "wb") as af:
+            alias_name = _sanitize_safe_filename(missing_req[0], default=fname)
+            alias_path = _safe_join_within(ws, alias_name)
+            with open(alias_path, "wb") as af:
                 af.write(file_bytes)
             alias_blob = gcs_storage_service.get_assignment_blob_path(course_slug, clean_id, alias_name)
             gcs_storage_service.upload_blob_bytes(alias_blob, file_bytes, content_type="application/octet-stream")
             existing_datasets.append(alias_name)
         except Exception as alias_err:
-            logger.warning(f"[Dataset Alias Notice] Could not alias '{fname}' to '{alias_name}': {alias_err}")
+            logger.warning(f"[Dataset Alias Notice] Could not alias '{fname}': {alias_err}")
 
     db_manager.update_assignment(
         clean_id,
@@ -7154,17 +7306,16 @@ def provide_assignment_dataset(
 def skip_assignment_dataset(
     course_name: str,
     assignment_id: str,
-    background_tasks: BackgroundTasks = BackgroundTasks()
+    background_tasks: BackgroundTasks = BackgroundTasks(),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
     """Bypass missing dataset prompt and generate/execute solution using synthetic/in-memory fallback data."""
     from backend.assignment_service import resume_assignment_pipeline
 
     clean_id = assignment_id.strip()
-    record = db_manager.get_assignment_by_id(clean_id)
-    if not record:
-        raise HTTPException(status_code=404, detail=f"Assignment '{clean_id}' not found.")
-
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_assignment_access(clean_course, clean_id, current_user, require_write=True)
+
     db_manager.update_assignment(
         clean_id,
         status="processing",
@@ -7191,16 +7342,15 @@ def approve_course_assignment_endpoint(
     course_name: str,
     assignment_id: str,
     payload: AssignmentApproveRequest = AssignmentApproveRequest(),
-    background_tasks: BackgroundTasks = BackgroundTasks()
+    background_tasks: BackgroundTasks = BackgroundTasks(),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
     """Receive user acknowledgement/go-ahead to execute solution generation and code verification in sandbox."""
     from backend.assignment_service import approve_and_execute_assignment
 
     clean_id = assignment_id.strip()
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
-    record = db_manager.get_assignment_by_id(clean_id)
-    if not record:
-        raise HTTPException(status_code=404, detail=f"Assignment '{clean_id}' not found.")
+    record = _require_assignment_access(clean_course, clean_id, current_user, require_write=True)
 
     if record.get("status") == "completed":
         return {
@@ -7227,15 +7377,17 @@ def approve_course_assignment_endpoint(
 
 
 @app.get("/api/course/{course_name}/assignments/{assignment_id}/analysis")
-def get_assignment_analysis_endpoint(course_name: str, assignment_id: str):
+def get_assignment_analysis_endpoint(
+    course_name: str,
+    assignment_id: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Retrieve full analysis transparency details (raw extracted text, problem breakdown, citations, word counts)."""
     from backend.assignment_service import get_assignment_workspace
 
     clean_id = assignment_id.strip()
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
-    record = db_manager.get_assignment_by_id(clean_id)
-    if not record:
-        raise HTTPException(status_code=404, detail=f"Assignment '{clean_id}' not found.")
+    record = _require_assignment_access(clean_course, clean_id, current_user, require_write=False)
 
     raw_text = record.get("raw_extracted_text") or ""
     if not raw_text:
@@ -7272,42 +7424,30 @@ def get_assignment_analysis_endpoint(course_name: str, assignment_id: str):
 @app.get("/api/course/{course_name}/assignments")
 def list_course_assignments(
     course_name: str,
-    user_email: Optional[str] = Query(None, description="Optional filter by student Google email"),
-    background_tasks: BackgroundTasks = BackgroundTasks()
+    current_user: Optional[Dict[str, Any]] = Depends(_get_optional_current_user),
 ):
-    """List all assignment solutions for the specified course."""
-    from backend.assignment_service import is_output_or_generated_dataset, resume_assignment_pipeline
-
+    """List assignment solutions for the specified course (pure read-only GET, scoped by verified role)."""
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
-    clean_email = (user_email or "").strip().lower() if user_email else None
+    caller_email = ((current_user or {}).get("email") or "").strip().lower()
+    is_tutor = bool(current_user and _is_course_tutor(clean_course, current_user))
 
-    assignments = db_manager.get_course_assignments(clean_course, clean_email)
-    
-    # Decorate with download endpoints and auto-recover assignments paused on output/cleaned filenames
+    assignments = db_manager.get_course_assignments(clean_course, None)
+
     decorated = []
     for asgn in assignments:
         item = dict(asgn)
+        owner = (item.get("user_email") or "").strip().lower()
+        asgn_type = (item.get("assignment_type") or "").strip().lower()
+        # Guests & students never see other users' private studio/notebook sessions or unpublished drafts
+        if not is_tutor:
+            if asgn_type == "studio" and (not caller_email or (owner and owner != caller_email)):
+                continue
+            if item.get("is_published") is False and (not caller_email or owner != caller_email):
+                continue
         aid = item.get("assignment_id")
         if aid:
             item["download_ipynb_url"] = f"/api/course/assignment/{aid}/download/ipynb"
             item["download_pdf_url"] = f"/api/course/assignment/{aid}/download/pdf"
-            if item.get("status") == "needs_input":
-                req_files = item.get("required_files") or []
-                remaining_req = [
-                    rf for rf in req_files
-                    if not is_output_or_generated_dataset(rf, "", item.get("questions_summary"))
-                ]
-                if req_files and not remaining_req:
-                    item["status"] = "processing"
-                    item["required_files"] = []
-                    item["error_message"] = None
-                    db_manager.update_assignment(aid, status="processing", required_files=[], error_message=None)
-                    background_tasks.add_task(
-                        resume_assignment_pipeline,
-                        assignment_id=aid,
-                        course_name=clean_course,
-                        skip_missing=True
-                    )
         decorated.append(item)
 
     return {
@@ -7319,12 +7459,15 @@ def list_course_assignments(
 
 
 @app.get("/api/course/{course_name}/assignments/{assignment_id}")
-def get_course_assignment_status(course_name: str, assignment_id: str):
+def get_course_assignment_status(
+    course_name: str,
+    assignment_id: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Check the real-time processing status of a specific assignment."""
     clean_id = assignment_id.strip()
-    record = db_manager.get_assignment_by_id(clean_id)
-    if not record:
-        raise HTTPException(status_code=404, detail=f"Assignment '{clean_id}' not found.")
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    record = _require_assignment_access(clean_course, clean_id, current_user, require_write=False)
 
     res = dict(record)
     res["download_ipynb_url"] = f"/api/course/assignment/{clean_id}/download/ipynb"
@@ -7336,16 +7479,18 @@ def get_course_assignment_status(course_name: str, assignment_id: str):
 
 
 @app.get("/api/course/assignment/{assignment_id}/download/{file_type}")
-def download_assignment_file(assignment_id: str, file_type: str):
+def download_assignment_file(
+    assignment_id: str,
+    file_type: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Directly stream the generated .ipynb or .pdf deliverable to the client."""
     clean_id = assignment_id.strip()
     ft = file_type.lower().strip()
     if ft not in ("ipynb", "pdf"):
         raise HTTPException(status_code=400, detail="file_type must be 'ipynb' or 'pdf'.")
 
-    record = db_manager.get_assignment_by_id(clean_id)
-    if not record:
-        raise HTTPException(status_code=404, detail=f"Assignment '{clean_id}' not found.")
+    record = _require_assignment_access(None, clean_id, current_user, require_write=False)
 
     if record.get("status") != "completed":
         raise HTTPException(
@@ -7388,12 +7533,15 @@ def download_assignment_file(assignment_id: str, file_type: str):
 
 
 @app.get("/api/course/{course_name}/assignments/{assignment_id}/notebook")
-def get_assignment_notebook_json(course_name: str, assignment_id: str):
+def get_assignment_notebook_json(
+    course_name: str,
+    assignment_id: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Retrieve executed notebook JSON for in-browser inspection and preview."""
     clean_id = assignment_id.strip()
-    record = db_manager.get_assignment_by_id(clean_id)
-    if not record:
-        raise HTTPException(status_code=404, detail=f"Assignment '{clean_id}' not found.")
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    record = _require_assignment_access(clean_course, clean_id, current_user, require_write=False)
     blob_name = record.get("notebook_blob_name")
     if not blob_name:
         raise HTTPException(status_code=404, detail="Notebook deliverable is not available yet.")
@@ -7419,7 +7567,8 @@ def get_assignment_notebook_json(course_name: str, assignment_id: str):
 def regenerate_course_assignment_endpoint(
     course_name: str,
     assignment_id: str,
-    background_tasks: BackgroundTasks = BackgroundTasks()
+    background_tasks: BackgroundTasks = BackgroundTasks(),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
     """Re-run generation and code execution for an existing assignment."""
     from backend.assignment_service import (
@@ -7429,10 +7578,8 @@ def regenerate_course_assignment_endpoint(
     )
 
     clean_id = assignment_id.strip()
-    record = db_manager.get_assignment_by_id(clean_id)
-    if not record:
-        logger.warning(f"[Assignment Regeneration] Assignment record not found for ID={clean_id}.")
-        raise HTTPException(status_code=404, detail=f"Assignment '{clean_id}' not found.")
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    record = _require_assignment_access(clean_course, clean_id, current_user, require_write=True)
 
     source_filename = os.path.basename(record.get("source_filename") or "assignment.pdf")
     source_blob = record.get("source_blob_name")
@@ -7493,16 +7640,13 @@ def regenerate_course_assignment_endpoint(
 def delete_course_assignment_route(
     course_name: str,
     assignment_id: str,
-    user_email: Optional[str] = Query(None, description="User email for role verification")
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
     """Delete an assignment and its generated files."""
-    if not user_email or not user_email.strip():
-        raise HTTPException(status_code=403, detail="Tutor role is required to delete assignments.")
-    require_tutor_role(user_email.strip(), course_name, action_label="delete assignments")
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_course_tutor(clean_course, current_user, action_label="delete assignments")
     clean_id = assignment_id.strip()
-    record = db_manager.get_assignment_by_id(clean_id)
-    if not record:
-        raise HTTPException(status_code=404, detail=f"Assignment '{clean_id}' not found.")
+    record = _require_assignment_access(clean_course, clean_id, current_user, require_write=True)
 
     # Delete blobs if any
     for b in (record.get("source_blob_name"), record.get("notebook_blob_name"), record.get("pdf_blob_name")):
@@ -7521,9 +7665,14 @@ def delete_course_assignment_route(
 # ==============================================================================
 
 @app.get("/api/llm/available-models")
-def get_available_llm_models(refresh: bool = False):
+def get_available_llm_models(
+    refresh: bool = False,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Retrieve live LLM models discovered and cached in Redis for client selection."""
     from backend.llm_router import llm_router
+    if refresh and not _is_verified_teacher(current_user):
+        raise HTTPException(status_code=403, detail="Tutor or teacher role is required to refresh live LLM models.")
     models = llm_router.sync_available_models_to_redis() if refresh else llm_router.get_available_models_for_client()
     rec = next((m["id"] for m in models if m.get("isRecommended")), llm_router.get_recommended_assignment_model())
     return {
@@ -7536,7 +7685,7 @@ def get_available_llm_models(refresh: bool = False):
 
 # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Zero UI callers; possible manual operational endpoint for Redis LLM model cache refresh.
 @app.post("/api/llm/available-models/refresh")
-def refresh_available_llm_models():
+def refresh_available_llm_models(current_user: Dict[str, Any] = Depends(_require_teacher_user)):
     """Force re-probe Gemini & Groq model endpoints and refresh the Redis cache."""
     logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of refresh_available_llm_models in backend/main.py")
     from backend.llm_router import llm_router
@@ -7555,49 +7704,57 @@ def refresh_available_llm_models():
 # ==============================================================================
 
 class StudioStartRequest(BaseModel):
-    prompt: str
-    title: Optional[str] = None
-    role: Optional[str] = "student"
-    user_email: Optional[str] = None
-    model_name: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    prompt: str = Field(..., min_length=1, max_length=50000)
+    title: Optional[str] = Field(default=None, max_length=300)
+    model_name: Optional[str] = Field(default=None, max_length=120)
 
 
 class StudioChatRequest(BaseModel):
-    message: str
-    user_email: Optional[str] = None
-    model_name: Optional[str] = None
-    action: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(..., min_length=1, max_length=30000)
+    model_name: Optional[str] = Field(default=None, max_length=120)
+    action: Optional[str] = Field(default=None, max_length=60)
 
 
 class StudioDraftUpdateRequest(BaseModel):
-    draft_markdown: str
+    model_config = ConfigDict(extra="forbid")
+    draft_markdown: str = Field(..., max_length=500000)
 
 
 class StudioCompilePdfRequest(BaseModel):
-    title: Optional[str] = None
-    author: Optional[str] = None
-    draft_markdown: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    title: Optional[str] = Field(default=None, max_length=300)
+    author: Optional[str] = Field(default=None, max_length=200)
+    draft_markdown: Optional[str] = Field(default=None, max_length=500000)
 
 
 class StudioVerifyRequest(BaseModel):
-    draft_markdown: Optional[str] = None
-    model_name: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    draft_markdown: Optional[str] = Field(default=None, max_length=500000)
+    model_name: Optional[str] = Field(default=None, max_length=120)
     include_llm_critic: bool = True
 
 
 @app.post("/api/course/{course_name}/assignments/studio/start")
-def start_assignment_studio_endpoint(course_name: str, payload: StudioStartRequest):
+def start_assignment_studio_endpoint(
+    course_name: str,
+    payload: StudioStartRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Initialize a new Interactive Assignment Studio session from free-text problem statement or prompt."""
     from backend.assignment_studio_service import start_studio_session
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
     if not payload.prompt or not payload.prompt.strip():
         raise HTTPException(status_code=400, detail="Problem statement or prompt cannot be empty.")
 
-    logger.info(f"[API Studio Start] course='{clean_course}' role={payload.role or 'student'} model={payload.model_name or 'auto'}")
+    caller_email = (current_user.get("email") or "").strip().lower()
+    derived_role = "tutor" if _is_course_tutor(clean_course, current_user) else "student"
+    logger.info(f"[API Studio Start] course='{clean_course}' role={derived_role} model={payload.model_name or 'auto'}")
     res = start_studio_session(
         course_name=clean_course,
-        user_email=payload.user_email,
-        role=payload.role or "student",
+        user_email=caller_email,
+        role=derived_role,
         prompt=payload.prompt,
         title=payload.title,
         model_name=payload.model_name
@@ -7606,20 +7763,27 @@ def start_assignment_studio_endpoint(course_name: str, payload: StudioStartReque
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/chat")
-def studio_chat_turn_endpoint(course_name: str, session_id: str, payload: StudioChatRequest):
+def studio_chat_turn_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: StudioChatRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Handle a conversational turn: scoping discussion, draft generation, or iterative critique."""
     from backend.assignment_studio_service import studio_chat_turn
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     if not payload.message or not payload.message.strip():
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
+    caller_email = (current_user.get("email") or "").strip().lower()
     logger.info(f"[API Studio Chat] session_id={session_id.strip()} course='{clean_course}' action={payload.action or 'auto'} model={payload.model_name or 'auto'}")
     try:
         res = studio_chat_turn(
             session_id=session_id.strip(),
             course_name=clean_course,
             user_message=payload.message,
-            user_email=payload.user_email,
+            user_email=caller_email,
             model_name=payload.model_name,
             action=payload.action
         )
@@ -7632,19 +7796,32 @@ def studio_chat_turn_endpoint(course_name: str, session_id: str, payload: Studio
 
 
 @app.put("/api/course/{course_name}/assignments/studio/{session_id}/draft")
-def update_studio_draft_endpoint(course_name: str, session_id: str, payload: StudioDraftUpdateRequest):
+def update_studio_draft_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: StudioDraftUpdateRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Save direct manual edits to the draft markdown."""
     from backend.assignment_studio_service import update_studio_draft
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     logger.info(f"[API Studio Draft Save] session_id={session_id.strip()} chars={len(payload.draft_markdown or '')}")
     res = update_studio_draft(session_id.strip(), payload.draft_markdown)
     return res
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/compile-pdf")
-def compile_studio_pdf_endpoint(course_name: str, session_id: str, payload: StudioCompilePdfRequest):
+def compile_studio_pdf_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: StudioCompilePdfRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Compile the current draft into an academic PDF, persist to GCS, and update status."""
     from backend.assignment_studio_service import compile_studio_pdf
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     logger.info(f"[API Studio PDF] session_id={session_id.strip()} course='{clean_course}' title='{payload.title or ''}'")
     res = compile_studio_pdf(
         session_id=session_id.strip(),
@@ -7657,10 +7834,16 @@ def compile_studio_pdf_endpoint(course_name: str, session_id: str, payload: Stud
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/verify")
-def verify_studio_draft_endpoint(course_name: str, session_id: str, payload: StudioVerifyRequest):
+def verify_studio_draft_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: StudioVerifyRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Audit draft citations against Crossref/OpenAlex and verify claim faithfulness against course context."""
     from backend.assignment_studio_service import verify_studio_session_draft
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     logger.info(f"[API Studio Verify] session_id={session_id.strip()} course='{clean_course}' include_llm_critic={payload.include_llm_critic}")
     return verify_studio_session_draft(
         session_id=session_id.strip(),
@@ -7672,16 +7855,23 @@ def verify_studio_draft_endpoint(course_name: str, session_id: str, payload: Stu
 
 
 class StudioCompileIpynbRequest(BaseModel):
-    title: Optional[str] = None
-    draft_markdown: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    title: Optional[str] = Field(default=None, max_length=300)
+    draft_markdown: Optional[str] = Field(default=None, max_length=500000)
     execute: bool = True
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/compile-ipynb")
-def compile_studio_ipynb_endpoint(course_name: str, session_id: str, payload: StudioCompileIpynbRequest):
+def compile_studio_ipynb_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: StudioCompileIpynbRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Compile and execute the current draft into a complete .ipynb notebook, persist to GCS, and update status."""
     from backend.assignment_studio_service import compile_studio_ipynb
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     logger.info(f"[API Studio IPYNB] session_id={session_id.strip()} course='{clean_course}' execute={payload.execute}")
     res = compile_studio_ipynb(
         session_id=session_id.strip(),
@@ -7694,66 +7884,81 @@ def compile_studio_ipynb_endpoint(course_name: str, session_id: str, payload: St
 
 
 class ColabExecuteCellRequest(BaseModel):
-    cell_index: int = 0
-    code: str = ""
+    model_config = ConfigDict(extra="forbid")
+    cell_index: int = Field(default=0, ge=0, le=500)
+    code: str = Field(default="", max_length=200000)
     notebook_json: Optional[Dict[str, Any]] = None
-    timeout_sec: int = 45
+    timeout_sec: int = Field(default=45, ge=5, le=120)
 
 
 class ColabExecuteAllRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     cells: Optional[List[Dict[str, Any]]] = None
-    draft_markdown: Optional[str] = None
+    draft_markdown: Optional[str] = Field(default=None, max_length=500000)
     restart_first: bool = False
-    timeout_sec: int = 45
+    timeout_sec: int = Field(default=45, ge=5, le=120)
 
 
 class ColabStateSaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     notebook_json: Optional[Dict[str, Any]] = None
-    draft_markdown: Optional[str] = None
-    title: Optional[str] = None
+    draft_markdown: Optional[str] = Field(default=None, max_length=500000)
+    title: Optional[str] = Field(default=None, max_length=300)
     chat_history: Optional[List[Dict[str, Any]]] = None
 
 
 class ColabCellAssistRequest(BaseModel):
-    cell_source: str
-    action: str = "fix"
-    error_traceback: Optional[str] = ""
+    model_config = ConfigDict(extra="forbid")
+    cell_source: str = Field(..., max_length=200000)
+    action: str = Field(default="fix", max_length=40)
+    error_traceback: Optional[str] = Field(default="", max_length=50000)
     surrounding_cells: Optional[List[Dict[str, Any]]] = None
-    model_name: Optional[str] = None
+    model_name: Optional[str] = Field(default=None, max_length=120)
 
 
 class ColabSubmitLmsRequest(BaseModel):
-    student_email: str
-    student_name: Optional[str] = ""
-    title: Optional[str] = None
-    draft_markdown: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    student_name: Optional[str] = Field(default="", max_length=200)
+    title: Optional[str] = Field(default=None, max_length=300)
+    draft_markdown: Optional[str] = Field(default=None, max_length=500000)
     notebook_json: Optional[Dict[str, Any]] = None
 
 
 class BlankNotebookRequest(BaseModel):
-    user_email: Optional[str] = None
-    title: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    title: Optional[str] = Field(default=None, max_length=300)
     force_new: bool = False
 
 
 @app.post("/api/course/{course_name}/assignments/studio/notebook/new")
-def create_blank_notebook_endpoint(course_name: str, payload: BlankNotebookRequest):
+def create_blank_notebook_endpoint(
+    course_name: str,
+    payload: BlankNotebookRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Instantly create (or reuse an untouched empty) standalone LectureScribe Notebook session."""
     from backend.assignment_studio_service import create_blank_notebook_session, warm_notebook_course_context
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    caller_email = (current_user.get("email") or "").strip().lower()
     warm_notebook_course_context(clean_course)
     return create_blank_notebook_session(
         course_name=clean_course,
-        user_email=payload.user_email,
+        user_email=caller_email,
         title=payload.title,
         force_new=payload.force_new,
     )
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/execute-cell")
-def colab_execute_cell_endpoint(course_name: str, session_id: str, payload: ColabExecuteCellRequest):
+def colab_execute_cell_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabExecuteCellRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.assignment_studio_service import execute_studio_notebook_cell
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     return execute_studio_notebook_cell(
         session_id=session_id.strip(),
         course_name=clean_course,
@@ -7765,9 +7970,15 @@ def colab_execute_cell_endpoint(course_name: str, session_id: str, payload: Cola
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/execute-cell-stream")
-def colab_execute_cell_stream_endpoint(course_name: str, session_id: str, payload: ColabExecuteCellRequest):
+def colab_execute_cell_stream_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabExecuteCellRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.assignment_studio_service import stream_studio_notebook_cell
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     return StreamingResponse(
         stream_studio_notebook_cell(
             session_id=session_id.strip(),
@@ -7783,15 +7994,21 @@ def colab_execute_cell_stream_endpoint(course_name: str, session_id: str, payloa
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/import-ipynb")
-async def colab_import_ipynb_endpoint(course_name: str, session_id: str, file: UploadFile = File(...)):
+async def colab_import_ipynb_endpoint(
+    course_name: str,
+    session_id: str,
+    file: UploadFile = File(...),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.assignment_studio_service import import_studio_notebook_ipynb
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
-    content = await file.read()
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
+    content = await _read_upload_async_bounded(file, MAX_IPYNB_UPLOAD_BYTES, label="notebook")
     try:
         return import_studio_notebook_ipynb(
             session_id=session_id.strip(),
             course_name=clean_course,
-            filename=file.filename or "Imported_Notebook.ipynb",
+            filename=_sanitize_safe_filename(file.filename or "Imported_Notebook.ipynb", default="Imported_Notebook.ipynb"),
             content_bytes=content,
         )
     except ValueError as ve:
@@ -7799,9 +8016,15 @@ async def colab_import_ipynb_endpoint(course_name: str, session_id: str, file: U
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/execute-all")
-def colab_execute_all_endpoint(course_name: str, session_id: str, payload: ColabExecuteAllRequest):
+def colab_execute_all_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabExecuteAllRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.assignment_studio_service import execute_studio_notebook_all
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     return execute_studio_notebook_all(
         session_id=session_id.strip(),
         course_name=clean_course,
@@ -7813,28 +8036,53 @@ def colab_execute_all_endpoint(course_name: str, session_id: str, payload: Colab
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/kernel/restart")
-def colab_kernel_restart_endpoint(course_name: str, session_id: str):
+def colab_kernel_restart_endpoint(
+    course_name: str,
+    session_id: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.colab_kernel_service import colab_kernel_manager
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     return {"status": "restarted", "kernel": colab_kernel_manager.restart_kernel(session_id.strip())}
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/kernel/interrupt")
-def colab_kernel_interrupt_endpoint(course_name: str, session_id: str):
+def colab_kernel_interrupt_endpoint(
+    course_name: str,
+    session_id: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.colab_kernel_service import colab_kernel_manager
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     return colab_kernel_manager.interrupt_kernel(session_id.strip())
 
 
 # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers in ColabNotebookEditor.jsx or elsewhere.
 @app.get("/api/course/{course_name}/assignments/studio/{session_id}/notebook/kernel/status")
-def colab_kernel_status_endpoint(course_name: str, session_id: str):
+def colab_kernel_status_endpoint(
+    course_name: str,
+    session_id: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of colab_kernel_status_endpoint in backend/main.py")
     from backend.colab_kernel_service import colab_kernel_manager
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     return {"status": "success", "kernel": colab_kernel_manager.get_status(session_id.strip())}
 
 
 @app.put("/api/course/{course_name}/assignments/studio/{session_id}/notebook/state")
-def colab_save_state_endpoint(course_name: str, session_id: str, payload: ColabStateSaveRequest):
+def colab_save_state_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabStateSaveRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.assignment_studio_service import notebook_json_to_markdown
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     if payload.draft_markdown is not None:
         synced_md = payload.draft_markdown
     elif payload.notebook_json is not None:
@@ -7860,17 +8108,28 @@ def colab_save_state_endpoint(course_name: str, session_id: str, payload: ColabS
 
 
 @app.get("/api/course/{course_name}/assignments/studio/{session_id}/notebook/files")
-def colab_list_files_endpoint(course_name: str, session_id: str):
+def colab_list_files_endpoint(
+    course_name: str,
+    session_id: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.colab_kernel_service import list_session_files
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     return {"status": "success", "files": list_session_files(session_id.strip(), clean_course)}
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/files")
-async def colab_upload_file_endpoint(course_name: str, session_id: str, file: UploadFile = File(...)):
+async def colab_upload_file_endpoint(
+    course_name: str,
+    session_id: str,
+    file: UploadFile = File(...),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.colab_kernel_service import upload_session_file, list_session_files
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
-    content = await file.read()
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
+    content = await _read_upload_async_bounded(file, MAX_DATASET_UPLOAD_BYTES, label="workspace file")
     try:
         uploaded = upload_session_file(session_id.strip(), clean_course, file.filename or "dataset.csv", content)
     except ValueError as ve:
@@ -7879,9 +8138,15 @@ async def colab_upload_file_endpoint(course_name: str, session_id: str, file: Up
 
 
 @app.get("/api/course/{course_name}/assignments/studio/{session_id}/notebook/files/{filename}")
-def colab_download_file_endpoint(course_name: str, session_id: str, filename: str):
+def colab_download_file_endpoint(
+    course_name: str,
+    session_id: str,
+    filename: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.colab_kernel_service import get_session_file_bytes
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     try:
         data = get_session_file_bytes(session_id.strip(), clean_course, filename)
     except ValueError as ve:
@@ -7897,9 +8162,15 @@ def colab_download_file_endpoint(course_name: str, session_id: str, filename: st
 
 
 @app.delete("/api/course/{course_name}/assignments/studio/{session_id}/notebook/files/{filename}")
-def colab_delete_file_endpoint(course_name: str, session_id: str, filename: str):
+def colab_delete_file_endpoint(
+    course_name: str,
+    session_id: str,
+    filename: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.colab_kernel_service import delete_session_file, list_session_files
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     try:
         deleted = delete_session_file(session_id.strip(), clean_course, filename)
     except ValueError as ve:
@@ -7908,9 +8179,15 @@ def colab_delete_file_endpoint(course_name: str, session_id: str, filename: str)
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/cell-assist")
-def colab_cell_assist_endpoint(course_name: str, session_id: str, payload: ColabCellAssistRequest):
+def colab_cell_assist_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabCellAssistRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.assignment_studio_service import colab_cell_assist
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
     return colab_cell_assist(
         session_id=session_id.strip(),
         course_name=clean_course,
@@ -7923,17 +8200,25 @@ def colab_cell_assist_endpoint(course_name: str, session_id: str, payload: Colab
 
 
 class ColabNotebookChatRequest(BaseModel):
-    message: str
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(..., min_length=1, max_length=30000)
     chat_history: Optional[List[Dict[str, Any]]] = None
     cells: Optional[List[Dict[str, Any]]] = None
-    model_name: Optional[str] = None
-    active_cell_index: Optional[int] = None
+    model_name: Optional[str] = Field(default=None, max_length=120)
+    active_cell_index: Optional[int] = Field(default=None, ge=0, le=500)
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/chat")
-def colab_notebook_chat_endpoint(course_name: str, session_id: str, payload: ColabNotebookChatRequest):
+def colab_notebook_chat_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabNotebookChatRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     from backend.assignment_studio_service import colab_notebook_chat
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    if isinstance(current_user, dict):
+        _require_studio_session_access(clean_course, session_id.strip(), current_user, allow_missing=True)
     try:
         return colab_notebook_chat(
             session_id=session_id.strip(),
@@ -7950,16 +8235,23 @@ def colab_notebook_chat_endpoint(course_name: str, session_id: str, payload: Col
 
 # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers in ColabNotebookEditor.jsx or elsewhere.
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/submit-lms")
-def colab_submit_lms_endpoint(course_name: str, session_id: str, payload: ColabSubmitLmsRequest):
+def colab_submit_lms_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabSubmitLmsRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of colab_submit_lms_endpoint in backend/main.py")
     from backend.assignment_studio_service import submit_studio_notebook_to_lms
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
+    caller_email = (current_user.get("email") or "").strip().lower()
     try:
         return submit_studio_notebook_to_lms(
             session_id=session_id.strip(),
             course_name=clean_course,
-            student_email=payload.student_email,
-            student_name=payload.student_name or "",
+            student_email=caller_email,
+            student_name=payload.student_name or current_user.get("name") or "",
             title=payload.title,
             draft_markdown=payload.draft_markdown,
             notebook_json=payload.notebook_json,
@@ -7969,16 +8261,18 @@ def colab_submit_lms_endpoint(course_name: str, session_id: str, payload: ColabS
 
 
 @app.get("/api/course/{course_name}/assignments/studio/{session_id}")
-def get_studio_session_endpoint(course_name: str, session_id: str):
+def get_studio_session_endpoint(
+    course_name: str,
+    session_id: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
     """Retrieve existing studio session state (for resuming co-creation)."""
     t_start = time.perf_counter()
     clean_id = session_id.strip()
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
     t_db = time.perf_counter()
-    record = db_manager.get_assignment_by_id(clean_id)
+    record = _require_studio_session_access(clean_course, clean_id, current_user)
     db_ms = int(round((time.perf_counter() - t_db) * 1000))
-    if not record:
-        print(f"⏱️ [Notebook Load] GET studio/{clean_id} 404 db={db_ms}ms")
-        raise HTTPException(status_code=404, detail=f"Studio session '{clean_id}' not found.")
 
     try:
         from backend.assignment_studio_service import warm_notebook_course_context
@@ -8065,16 +8359,17 @@ class AuthSessionRequest(BaseModel):
 
 
 class SwitchRoleRequest(BaseModel):
-    email: str
-    role: str
+    model_config = ConfigDict(extra="forbid")
+    email: Optional[str] = Field(default=None, max_length=320)
+    role: str = Field(..., min_length=1, max_length=32)
     update_system_role: Optional[bool] = False
 
 
 class AssignCourseMemberRequest(BaseModel):
-    user_email: str
-    course_role: str = "student"
-    enrol_method: Optional[str] = "manual"
-    actor_email: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    user_email: str = Field(..., min_length=3, max_length=320)
+    course_role: str = Field(default="student", max_length=32)
+    enrol_method: Optional[str] = Field(default="manual", max_length=64)
 
 
 def require_tutor_role(
@@ -8298,37 +8593,51 @@ def get_user_profile_by_email_endpoint(
 
 @app.get("/api/auth/role")
 def get_user_role_endpoint(
-    email: Optional[str] = Query(None, description="User Google email"),
-    course: Optional[str] = Query(None, description="Optional course name or slug")
+    course: Optional[str] = Query(None, description="Optional course name or slug"),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
-    """Retrieve effective role ('tutor', 'student', or 'guest') for a user."""
-    role_info = db_manager.get_user_role_info(email, course_identifier=course)
+    """Retrieve effective role ('tutor', 'student', or 'guest') for the authenticated user."""
+    caller_email = (current_user.get("email") or "").strip().lower()
+    role_info = db_manager.get_user_role_info(caller_email, course_identifier=course)
     return {"status": "success", **role_info}
 
 
 @app.patch("/api/auth/role")
-def switch_user_role_endpoint(req: SwitchRoleRequest):
-    """Switch active view role (or system role) between 'tutor' and 'student'."""
-    clean_email = (req.email or "").strip().lower()
+def switch_user_role_endpoint(
+    req: SwitchRoleRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Switch active view role (or system role if already a verified teacher/tutor)."""
+    caller_email = (current_user.get("email") or "").strip().lower()
+    target_email = (req.email or caller_email).strip().lower()
     target_role = (req.role or "").strip().lower()
-    if not clean_email:
-        raise HTTPException(status_code=400, detail="email is required.")
     if target_role not in ("tutor", "student"):
         raise HTTPException(status_code=400, detail="role must be 'tutor' or 'student'.")
+
+    is_teacher = _is_verified_teacher(current_user)
+    if target_email != caller_email and not is_teacher:
+        raise HTTPException(status_code=403, detail="Only teachers/tutors can modify another user's role.")
+    if (target_role == "tutor" or req.update_system_role) and not is_teacher:
+        raise HTTPException(status_code=403, detail="Students cannot self-promote to tutor or modify system_role.")
+
     updated = db_manager.set_user_role(
-        email=clean_email,
+        email=target_email,
         role=target_role,
-        update_system_role=bool(req.update_system_role)
+        update_system_role=bool(req.update_system_role) and is_teacher,
     )
     if redis_cache:
-        redis_cache.invalidate_user(clean_email)
+        redis_cache.invalidate_user(target_email)
     return {"status": "success", **updated}
 
 
 @app.get("/api/course/{course_name}/members")
-def list_course_members_endpoint(course_name: str):
-    """Return list of Tutors and Students enrolled in a course."""
+def list_course_members_endpoint(
+    course_name: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Return list of Tutors and Students enrolled in a course (tutor/teacher only)."""
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_course_tutor(clean_course, current_user, action_label="view course roster")
     members = db_manager.get_course_members(clean_course)
     return {
         "status": "success",
@@ -8340,11 +8649,14 @@ def list_course_members_endpoint(course_name: str):
 
 
 @app.post("/api/course/{course_name}/members")
-def assign_course_member_endpoint(course_name: str, req: AssignCourseMemberRequest):
-    """Assign a user as 'tutor' or 'student' in a specific course."""
-    if req.actor_email:
-        require_tutor_role(req.actor_email, course_name, action_label="manage course members")
+def assign_course_member_endpoint(
+    course_name: str,
+    req: AssignCourseMemberRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Assign a user as 'tutor' or 'student' in a specific course (verified tutor only)."""
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_course_tutor(clean_course, current_user, action_label="manage course members")
     clean_email = (req.user_email or "").strip().lower()
     target_role = (req.course_role or "student").strip().lower()
     if not clean_email:
@@ -8373,24 +8685,24 @@ def assign_course_member_endpoint(course_name: str, req: AssignCourseMemberReque
 # ==============================================================================
 
 class PublishAssignmentSettingsRequest(BaseModel):
-    due_date: Optional[str] = None
-    max_marks: Optional[float] = 100.0
+    model_config = ConfigDict(extra="forbid")
+    due_date: Optional[str] = Field(default=None, max_length=64)
+    max_marks: Optional[float] = Field(default=100.0, gt=0.0, le=10000.0)
     is_published: Optional[bool] = True
-    actor_email: Optional[str] = None
 
 
 class StudentAssignmentSubmitRequest(BaseModel):
-    student_email: str
-    student_name: Optional[str] = ""
-    submission_text: Optional[str] = ""
-    file_name: Optional[str] = ""
-    file_content_base64: Optional[str] = ""
+    model_config = ConfigDict(extra="forbid")
+    student_name: Optional[str] = Field(default="", max_length=200)
+    submission_text: Optional[str] = Field(default="", max_length=200000)
+    file_name: Optional[str] = Field(default="", max_length=255)
+    file_content_base64: Optional[str] = Field(default="", max_length=35000000)
 
 
 class GradeSubmissionRequest(BaseModel):
-    score: Optional[float] = None
-    instructor_feedback: Optional[str] = ""
-    actor_email: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    score: Optional[float] = Field(default=None, ge=0.0, le=10000.0)
+    instructor_feedback: Optional[str] = Field(default="", max_length=20000)
 
 
 @app.patch("/api/course/{course_name}/assignments/{assignment_id}/publish")
@@ -8398,16 +8710,18 @@ def publish_course_assignment_settings_endpoint(
     course_name: str,
     assignment_id: str,
     req: PublishAssignmentSettingsRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
     """Tutor updates assignment due date, max marks, and publish status (auto-syncing deadline to Calendar)."""
-    if req.actor_email:
-        require_tutor_role(req.actor_email, course_name, action_label="publish assignment settings")
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_course_tutor(clean_course, current_user, action_label="publish assignment settings")
+    actor_email = (current_user.get("email") or "").strip().lower()
     updated = db_manager.publish_assignment_settings(
         assignment_id=assignment_id,
         due_date=req.due_date,
         max_marks=req.max_marks,
         is_published=req.is_published,
-        updated_by_email=req.actor_email,
+        updated_by_email=actor_email,
     )
     if not updated:
         raise HTTPException(status_code=404, detail=f"Assignment '{assignment_id}' not found.")
@@ -8423,35 +8737,37 @@ def submit_course_assignment_endpoint(
     course_name: str,
     assignment_id: str,
     req: StudentAssignmentSubmitRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
     """Student submits their solution text and/or attachment for a course assignment."""
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
-    clean_email = (req.student_email or "").strip().lower()
-    if not clean_email:
-        raise HTTPException(status_code=400, detail="student_email is required.")
-
-    asgn = db_manager.get_assignment_by_id(assignment_id.strip())
-    if not asgn:
-        raise HTTPException(status_code=404, detail=f"Assignment '{assignment_id}' not found.")
+    clean_email = (current_user.get("email") or "").strip().lower()
+    asgn = _require_assignment_access(clean_course, assignment_id.strip(), current_user, require_write=False)
 
     blob_name = ""
+    safe_fname = ""
     if req.file_name and req.file_content_base64:
+        import base64
+        safe_fname = _sanitize_safe_filename(req.file_name, default="submission.bin")
         try:
-            import base64
             raw_bytes = base64.b64decode(req.file_content_base64)
-            safe_fname = re.sub(r"[^a-zA-Z0-9._-]", "_", req.file_name.strip())
-            blob_name = f"courses/{to_course_slug(clean_course)}/submissions/{assignment_id.strip()}/{clean_email}_{safe_fname}"
-            gcs_storage_service.upload_bytes(raw_bytes, blob_name, content_type="application/octet-stream")
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid base64 attachment payload.")
+        if len(raw_bytes) > MAX_SUBMISSION_FILE_BYTES:
+            raise HTTPException(status_code=413, detail="Submission attachment exceeds 25 MB limit.")
+        blob_name = f"courses/{to_course_slug(clean_course)}/submissions/{assignment_id.strip()}/{clean_email}_{safe_fname}"
+        try:
+            gcs_storage_service.upload_blob_bytes(blob_name, raw_bytes, content_type="application/octet-stream")
         except Exception as e:
-            print(f"[Assignment Submission Upload Notice] {e}")
+            logger.warning(f"[Assignment Submission Upload Notice] {e}")
 
     sub = db_manager.submit_assignment(
         assignment_id=assignment_id.strip(),
         course_name=clean_course,
         student_email=clean_email,
-        student_name=req.student_name or "",
+        student_name=req.student_name or current_user.get("name") or "",
         submission_text=req.submission_text or "",
-        file_name=req.file_name or "",
+        file_name=safe_fname or (req.file_name or ""),
         file_blob_name=blob_name,
         max_marks=float(asgn.get("max_marks") or 100.0),
     )
@@ -8462,14 +8778,17 @@ def submit_course_assignment_endpoint(
 def list_assignment_submissions_endpoint(
     course_name: str,
     assignment_id: str,
-    student_email: Optional[str] = Query(None, description="Optional student email filter"),
+    student_email: Optional[str] = Query(None, description="Optional student email filter (tutors only)"),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
-    """List submissions for a specific assignment."""
+    """List submissions for a specific assignment (tutors see all; students see only their own)."""
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    caller_email = (current_user.get("email") or "").strip().lower()
+    target_email = student_email if _is_course_tutor(clean_course, current_user) else caller_email
     subs = db_manager.get_assignment_submissions(
         course_name=clean_course,
         assignment_id=assignment_id.strip(),
-        student_email=student_email,
+        student_email=target_email,
     )
     return {
         "status": "success",
@@ -8483,14 +8802,17 @@ def list_assignment_submissions_endpoint(
 @app.get("/api/course/{course_name}/submissions")
 def list_course_submissions_endpoint(
     course_name: str,
-    student_email: Optional[str] = Query(None, description="Optional student email filter"),
+    student_email: Optional[str] = Query(None, description="Optional student email filter (tutors only)"),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
-    """List all assignment submissions across a course (or for a single student)."""
+    """List all assignment submissions across a course (tutors see all; students see only their own)."""
     logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of list_course_submissions_endpoint in backend/main.py")
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    caller_email = (current_user.get("email") or "").strip().lower()
+    target_email = student_email if _is_course_tutor(clean_course, current_user) else caller_email
     subs = db_manager.get_assignment_submissions(
         course_name=clean_course,
-        student_email=student_email,
+        student_email=target_email,
     )
     return {
         "status": "success",
@@ -8505,12 +8827,13 @@ def ai_speedgrade_submission_endpoint(
     course_name: str,
     assignment_id: str,
     submission_id: str,
-    actor_email: Optional[str] = Query(None),
     apply_grade: bool = Query(False, description="Whether to immediately apply the AI suggested score as final grade"),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
-    """Run AI SpeedGrader on a student submission and store the suggested score & feedback."""
-    if actor_email:
-        require_tutor_role(actor_email, course_name, action_label="run AI SpeedGrader")
+    """Run AI SpeedGrader on a student submission and store the suggested score & feedback (tutor only)."""
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_course_tutor(clean_course, current_user, action_label="run AI SpeedGrader")
+    actor_email = (current_user.get("email") or "").strip().lower()
 
     from backend.assignment_service import evaluate_student_submission_with_ai
 
@@ -8523,6 +8846,7 @@ def ai_speedgrade_submission_endpoint(
     if not target_sub:
         raise HTTPException(status_code=404, detail=f"Submission '{submission_id}' not found.")
 
+    from backend.ai_metadata import attach_ai_metadata
     t_grade = time.perf_counter()
     ai_eval = evaluate_student_submission_with_ai(asgn, target_sub)
     response_time_ms = ai_eval.get("response_time_ms") or max(1, int(round((time.perf_counter() - t_grade) * 1000)))
@@ -8535,13 +8859,19 @@ def ai_speedgrade_submission_endpoint(
         graded_by_email=actor_email,
         apply_grade=apply_grade,
         response_time_ms=response_time_ms,
+        model=ai_eval.get("model"),
+        ai_graded_at=ai_eval.get("generated_at"),
     )
-    return {
-        "status": "success",
-        "submission": updated,
-        "ai_evaluation": ai_eval,
-        "response_time_ms": response_time_ms,
-    }
+    return attach_ai_metadata(
+        {
+            "status": "success",
+            "submission": updated,
+            "ai_evaluation": ai_eval,
+        },
+        model=ai_eval.get("model"),
+        response_time_ms=response_time_ms,
+        generated_at=ai_eval.get("generated_at"),
+    )
 
 
 @app.patch("/api/course/{course_name}/assignments/{assignment_id}/submissions/{submission_id}/grade")
@@ -8550,16 +8880,18 @@ def grade_assignment_submission_endpoint(
     assignment_id: str,
     submission_id: str,
     req: GradeSubmissionRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
     """Tutor approves or overrides the final score and feedback for a student submission."""
-    if req.actor_email:
-        require_tutor_role(req.actor_email, course_name, action_label="grade student submissions")
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_course_tutor(clean_course, current_user, action_label="grade student submissions")
+    actor_email = (current_user.get("email") or "").strip().lower()
 
     updated = db_manager.grade_assignment_submission(
         submission_id=submission_id.strip(),
         score=req.score,
         instructor_feedback=req.instructor_feedback,
-        graded_by_email=req.actor_email,
+        graded_by_email=actor_email,
         apply_grade=True,
     )
     if not updated:
@@ -8572,24 +8904,27 @@ def grade_assignment_submission_endpoint(
 # ==============================================================================
 
 class GradebookOverrideRequest(BaseModel):
-    student_email: str
-    item_id: str
-    score: float
-    max_marks: Optional[float] = 100.0
-    item_title: Optional[str] = ""
-    item_type: Optional[str] = "manual"
-    feedback: Optional[str] = ""
-    actor_email: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    student_email: str = Field(..., min_length=3, max_length=320)
+    item_id: str = Field(..., min_length=1, max_length=200)
+    score: float = Field(..., ge=0.0, le=10000.0)
+    max_marks: Optional[float] = Field(default=100.0, gt=0.0, le=10000.0)
+    item_title: Optional[str] = Field(default="", max_length=300)
+    item_type: Optional[str] = Field(default="manual", max_length=64)
+    feedback: Optional[str] = Field(default="", max_length=20000)
 
 
 @app.get("/api/course/{course_name}/gradebook")
 def get_course_gradebook_endpoint(
     course_name: str,
-    student_email: Optional[str] = Query(None, description="Optional student email to filter personal grade report"),
+    student_email: Optional[str] = Query(None, description="Optional student email filter (tutors only)"),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
     """Return the centralized Course Gradebook (Student Grade Report or Tutor Class Matrix)."""
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
-    gradebook = db_manager.get_course_gradebook(clean_course, student_email=student_email)
+    caller_email = (current_user.get("email") or "").strip().lower()
+    target_email = student_email if _is_course_tutor(clean_course, current_user) else caller_email
+    gradebook = db_manager.get_course_gradebook(clean_course, student_email=target_email)
     return {"status": "success", **gradebook}
 
 
@@ -8597,11 +8932,12 @@ def get_course_gradebook_endpoint(
 def upsert_course_gradebook_override_endpoint(
     course_name: str,
     req: GradebookOverrideRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
     """Tutor overrides a student's score on an assessment or adds a manual grade column."""
-    if req.actor_email:
-        require_tutor_role(req.actor_email, course_name, action_label="update gradebook scores")
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_course_tutor(clean_course, current_user, action_label="update gradebook scores")
+    actor_email = (current_user.get("email") or "").strip().lower()
     override = db_manager.upsert_gradebook_override(
         course_name=clean_course,
         student_email=req.student_email,
@@ -8611,7 +8947,7 @@ def upsert_course_gradebook_override_endpoint(
         item_title=req.item_title or "",
         item_type=req.item_type or "manual",
         feedback=req.feedback or "",
-        updated_by_email=req.actor_email or "",
+        updated_by_email=actor_email,
     )
     return {"status": "success", "override": override}
 
@@ -8834,7 +9170,9 @@ def generate_ai_ta_forum_reply_endpoint(
             f"*(An instructor can endorse or expand on this response below.)*"
         )
 
+    from backend.ai_metadata import attach_ai_metadata
     response_time_ms = max(1, int(round((time.perf_counter() - t_ta) * 1000)))
+    ta_model = "Fallback"
     reply = db_manager.add_forum_reply(
         thread_id=thread_id.strip(),
         author_email="ai-ta@lecturescribe.ai",
@@ -8844,8 +9182,13 @@ def generate_ai_ta_forum_reply_endpoint(
         is_ai_generated=True,
         citations=citations,
         response_time_ms=response_time_ms,
+        model=ta_model,
     )
-    return {"status": "success", "reply": reply, "response_time_ms": response_time_ms}
+    return attach_ai_metadata(
+        {"status": "success", "reply": reply},
+        model=ta_model,
+        response_time_ms=response_time_ms,
+    )
 
 
 @app.patch("/api/course/{course_name}/forum/{thread_id}/endorse/{reply_id}")
@@ -9054,13 +9397,17 @@ def ai_generate_question_bank_endpoint(
         bloom_level=req.bloom_level,
         created_by_email=req.actor_email or "",
     )
+    from backend.ai_metadata import attach_ai_metadata
     response_time_ms = max(1, int(round((time.perf_counter() - t_qb) * 1000)))
-    return {
-        "status": "success",
-        "generated_count": len(generated),
-        "questions": generated,
-        "response_time_ms": response_time_ms,
-    }
+    return attach_ai_metadata(
+        {
+            "status": "success",
+            "generated_count": len(generated),
+            "questions": generated,
+        },
+        model="Heuristic",
+        response_time_ms=response_time_ms,
+    )
 
 
 @app.post("/api/course/{course_name}/question-bank/publish-quiz")
@@ -9155,14 +9502,18 @@ def ai_auto_organize_syllabus_endpoint(
         require_tutor_role(req.actor_email, course_name, action_label="auto-organize the course syllabus")
     t_org = time.perf_counter()
     sections = db_manager.ai_auto_organize_course_syllabus(course_name.strip())
+    from backend.ai_metadata import attach_ai_metadata
     response_time_ms = max(1, int(round((time.perf_counter() - t_org) * 1000)))
-    return {
-        "status": "success",
-        "course_name": course_name.strip(),
-        "count": len(sections),
-        "sections": sections,
-        "response_time_ms": response_time_ms,
-    }
+    return attach_ai_metadata(
+        {
+            "status": "success",
+            "course_name": course_name.strip(),
+            "count": len(sections),
+            "sections": sections,
+        },
+        model="Heuristic",
+        response_time_ms=response_time_ms,
+    )
 
 
 @app.delete("/api/course/{course_name}/syllabus/sections/{section_id}")
@@ -9257,8 +9608,13 @@ def ai_generate_course_rubric_endpoint(
         max_marks=req.max_marks,
         created_by_email=req.actor_email or "",
     )
+    from backend.ai_metadata import attach_ai_metadata
     response_time_ms = max(1, int(round((time.perf_counter() - t_rub) * 1000)))
-    return {"status": "success", "rubric": rubric, "response_time_ms": response_time_ms}
+    return attach_ai_metadata(
+        {"status": "success", "rubric": rubric},
+        model="Heuristic",
+        response_time_ms=response_time_ms,
+    )
 
 
 # =========================================================================
@@ -9314,13 +9670,17 @@ def ai_extract_course_competencies_endpoint(
         require_tutor_role(actor_email, course_name, action_label="extract course competencies")
     t_comp = time.perf_counter()
     comps = db_manager.ai_extract_course_competencies(course_name.strip())
+    from backend.ai_metadata import attach_ai_metadata
     response_time_ms = max(1, int(round((time.perf_counter() - t_comp) * 1000)))
-    return {
-        "status": "success",
-        "count": len(comps),
-        "competencies": comps,
-        "response_time_ms": response_time_ms,
-    }
+    return attach_ai_metadata(
+        {
+            "status": "success",
+            "count": len(comps),
+            "competencies": comps,
+        },
+        model="Heuristic",
+        response_time_ms=response_time_ms,
+    )
 
 
 # =========================================================================
@@ -9414,7 +9774,14 @@ def submit_workshop_peer_review_endpoint(
         peer_score=req.peer_score,
         feedback=req.feedback,
     )
-    return {"status": "success", "review": rev, "response_time_ms": rev.get("response_time_ms")}
+    from backend.ai_metadata import attach_ai_metadata
+    if isinstance(rev, dict):
+        rev = attach_ai_metadata(dict(rev), model="Heuristic", response_time_ms=rev.get("response_time_ms"))
+    return attach_ai_metadata(
+        {"status": "success", "review": rev},
+        model="Heuristic",
+        response_time_ms=rev.get("response_time_ms") if isinstance(rev, dict) else None,
+    )
 
 
 # =========================================================================

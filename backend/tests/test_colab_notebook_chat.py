@@ -33,6 +33,7 @@ def test_colab_notebook_chat_includes_history_outputs_and_parses_structured_acti
             ],
         })
 
+    studio_svc._NOTEBOOK_COURSE_CTX_CACHE.clear()
     monkeypatch.setattr(studio_svc, "_call_studio_llm", fake_llm)
     monkeypatch.setattr(studio_svc, "gather_course_knowledge", lambda c, q: {"context_text": "Lecture 3 covers skewed distributions."})
     import backend.colab_kernel_service as kernel_svc
@@ -217,6 +218,7 @@ def test_colab_notebook_chat_marks_active_cell_and_preserves_insert_after(monkey
             ],
         })
 
+    studio_svc._NOTEBOOK_COURSE_CTX_CACHE.clear()
     monkeypatch.setattr(studio_svc, "_call_studio_llm", fake_llm)
     monkeypatch.setattr(studio_svc, "gather_course_knowledge", lambda c, q: {})
     import backend.colab_kernel_service as kernel_svc

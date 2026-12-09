@@ -354,7 +354,8 @@ def test_regenerate_uses_saved_text_when_source_pdf_is_unavailable(monkeypatch, 
     response = regenerate_course_assignment_endpoint(
         "data-science-lab",
         "asgn_missing_source_pdf",
-        background_tasks=background_tasks
+        background_tasks=background_tasks,
+        current_user={"email": "tutor@uni.edu", "role": "tutor", "system_role": "tutor"},
     )
 
     assert response["status"] == "success"
@@ -388,7 +389,8 @@ def test_regenerate_without_pdf_or_saved_text_does_not_mark_assignment_pending(m
         regenerate_course_assignment_endpoint(
             "data-science-lab",
             "asgn_no_source_or_text",
-            background_tasks=BackgroundTasks()
+            background_tasks=BackgroundTasks(),
+            current_user={"email": "tutor@uni.edu", "role": "tutor", "system_role": "tutor"},
         )
 
     assert error.value.status_code == 404
@@ -636,9 +638,16 @@ def test_copilot_pipeline_awaits_approval_and_executes(monkeypatch):
     assert len(record["questions_summary"]) >= 1
     assert len(record["citations"]) >= 1
 
-    # 2. Test analysis endpoint
+    # 2. Test analysis endpoint (with signed Bearer token)
+    from backend.auth_dependencies import create_session_token
+    monkeypatch.setattr(
+        db_manager,
+        "get_user_profile",
+        lambda e: {"email": e, "role": "tutor", "system_role": "tutor"},
+    )
+    auth_hdrs = {"Authorization": f"Bearer {create_session_token('tutor@uni.edu')}"}
     client = TestClient(app)
-    analysis_resp = client.get(f"/api/course/{course}/assignments/{aid}/analysis")
+    analysis_resp = client.get(f"/api/course/{course}/assignments/{aid}/analysis", headers=auth_hdrs)
     assert analysis_resp.status_code == 200
     data = analysis_resp.json()
     assert data["status"] == "success"
@@ -656,7 +665,7 @@ def test_copilot_pipeline_awaits_approval_and_executes(monkeypatch):
     assert final_record["pdf_blob_name"] is not None
 
     # 4. Test notebook json preview endpoint
-    nb_resp = client.get(f"/api/course/{course}/assignments/{aid}/notebook")
+    nb_resp = client.get(f"/api/course/{course}/assignments/{aid}/notebook", headers=auth_hdrs)
     assert nb_resp.status_code == 200
     nb_data = nb_resp.json()
     assert nb_data["status"] == "success"

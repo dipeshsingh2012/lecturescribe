@@ -102,10 +102,11 @@ def _call_studio_llm(
     logger.warning("[Studio LLM] All candidates exhausted or provider keys unavailable; returning offline fallback.")
     if json_mode:
         return json.dumps({
-            "explanation": "Draft updated according to requested revisions.",
-            "updated_draft": f"# Revised Document\n\n{user_prompt[:300]}"
+            "explanation": "LLM providers are temporarily unavailable. Your existing draft was preserved.",
+            "updated_draft": "",
+            "offline_fallback": True,
         })
-    return f"I have reviewed your request. Based on the course materials, here is the synthesis for:\n\n{user_prompt[:300]}"
+    return f"__STUDIO_OFFLINE_FALLBACK__: I have reviewed your request. Based on the course materials, here is the synthesis for:\n\n{user_prompt[:300]}"
 
 
 
@@ -162,6 +163,7 @@ def gather_course_knowledge(
 
     # Fallback to direct DB cues query if RAG engine returned few results
     if len(cues_list) < 2:
+        conn = None
         try:
             conn = db_manager._get_connection()
             with conn:
@@ -189,12 +191,22 @@ def gather_course_knowledge(
                         })
         except Exception as db_err:
             logger.warning(f"[Studio Knowledge Notice] DB cues query error: {db_err}")
+        finally:
+            if conn is not None:
+                if hasattr(db_manager, "_return_connection"):
+                    db_manager._return_connection(conn)
+                else:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     # 2. Lecture Summaries & Course Summary
+    conn_sum = None
     try:
-        conn = db_manager._get_connection()
-        with conn:
-            with conn.cursor() as cursor:
+        conn_sum = db_manager._get_connection()
+        with conn_sum:
+            with conn_sum.cursor() as cursor:
                 cursor.execute("""
                     SELECT s.video_id, v.title as video_title, s.markdown_text
                     FROM lecturescribe_lecture_summaries s
@@ -212,6 +224,15 @@ def gather_course_knowledge(
                     })
     except Exception as sum_err:
         logger.warning(f"[Studio Knowledge Notice] Summaries query error: {sum_err}")
+    finally:
+        if conn_sum is not None:
+            if hasattr(db_manager, "_return_connection"):
+                db_manager._return_connection(conn_sum)
+            else:
+                try:
+                    conn_sum.close()
+                except Exception:
+                    pass
 
     # 3. Slide Notes & Course Resources
     try:
@@ -332,19 +353,25 @@ def start_studio_session(
             "or do you have specific sections in mind? You can reply with adjustments or say **'Generate First Draft'** to begin drafting."
         )
 
+    from backend.ai_metadata import resolve_model_display_name, utc_now_iso
     response_time_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
+    gen_at = utc_now_iso()
+    friendly_model = resolve_model_display_name(model_name) or model_name
     initial_chat = [
         {
             "role": "user",
             "content": clean_prompt,
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
+            "timestamp": gen_at
         },
         {
             "role": "assistant",
             "content": co_pilot_reply,
+            "model": friendly_model,
+            "model_used": friendly_model,
             "response_time_ms": response_time_ms,
             "request_id": req_id,
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
+            "generated_at": gen_at,
+            "timestamp": gen_at
         }
     ]
 
@@ -374,6 +401,8 @@ def start_studio_session(
         "draft_markdown": "",
         "citations": citations,
         "selected_model": model_name,
+        "model": friendly_model,
+        "generated_at": gen_at,
         "response_time_ms": response_time_ms,
         "request_id": req_id,
         "record": record
@@ -756,6 +785,10 @@ def refine_existing_draft(
             logger.info(f"[Studio Refine] Parsed explanation-tag revision in {int(round((time.perf_counter() - t_refine) * 1000))}ms (updated_chars={len(updated)})")
             return updated, expl
 
+        if res_str.startswith("__STUDIO_OFFLINE_FALLBACK__:"):
+            logger.warning("[Studio Refine] LLM offline fallback detected; preserving existing draft.")
+            return current_draft, "LLM providers are temporarily unavailable or rate-limited. Your existing draft was preserved—please try again shortly."
+
         # If model returned markdown document directly with a conversational intro
         parts = res_str.split("\n\n", 1)
         if len(parts) == 2 and not parts[0].strip().startswith("#") and len(parts[0].strip()) < 500:
@@ -928,13 +961,19 @@ def studio_chat_turn(
         ai_reply = f"I encountered a temporary issue processing your request ({str(llm_err)[:120]}). Please click **'Preview'** or send your message again."
         current_status = "drafting" if current_draft.strip() else "discussing"
 
+    from backend.ai_metadata import resolve_model_display_name, utc_now_iso
     response_time_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
+    gen_at = utc_now_iso()
+    friendly_model = resolve_model_display_name(active_model) or active_model
     chat_history.append({
         "role": "assistant",
         "content": ai_reply,
+        "model": friendly_model,
+        "model_used": friendly_model,
         "response_time_ms": response_time_ms,
         "request_id": req_id,
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
+        "generated_at": gen_at,
+        "timestamp": gen_at
     })
 
     updated_record = db_manager.update_studio_session(
@@ -958,6 +997,8 @@ def studio_chat_turn(
         "draft_markdown": current_draft,
         "citations": citations,
         "selected_model": active_model,
+        "model": friendly_model,
+        "generated_at": gen_at,
         "studio_status": current_status,
         "response_time_ms": response_time_ms,
         "request_id": req_id,
@@ -1585,16 +1626,22 @@ def compile_studio_pdf(
     citations = record.get("citations") or []
     author_name = author or record.get("user_email") or "Student / Researcher"
 
-    # Render HTML: if this session is a Jupyter Notebook with code cells or notebook_json,
-    # render using the Colab-styled notebook HTML renderer so executed outputs & plots appear in PDF
+    # Render HTML: respect explicit draft_markdown edits over stale stored notebook_json
     stored_nb = record.get("notebook_json")
+    has_explicit_draft = bool(draft_markdown and draft_markdown.strip())
     has_code_fences = bool(re.search(r"```(?:python|py)\s*\n", content_to_compile, re.IGNORECASE))
-    render_mode = "notebook" if ((isinstance(stored_nb, dict) and stored_nb.get("cells")) or has_code_fences) else "academic_html"
+    use_stored_nb = (
+        isinstance(stored_nb, dict)
+        and bool(stored_nb.get("cells"))
+        and not has_explicit_draft
+        and (not content_to_compile or has_code_fences)
+    )
+    render_mode = "notebook" if (use_stored_nb or has_code_fences) else "academic_html"
     logger.info(
         f"[Studio PDF] Compiling PDF session_id={session_id} course='{clean_course}' "
         f"title='{doc_title}' mode={render_mode} chars={len(content_to_compile)}"
     )
-    if isinstance(stored_nb, dict) and stored_nb.get("cells"):
+    if use_stored_nb:
         from backend.assignment_service import render_notebook_to_html
         html_doc = render_notebook_to_html(stored_nb, clean_course, doc_title)
     elif has_code_fences:
@@ -1610,12 +1657,13 @@ def compile_studio_pdf(
             citations=citations
         )
 
-    # Convert to PDF bytes via WeasyPrint or ReportLab fallback
+    # Convert to PDF bytes via WeasyPrint (with SSRF/LFI-safe url_fetcher) or ReportLab fallback
     pdf_bytes = None
     try:
         import weasyprint
+        from backend.assignment_auth import safe_weasyprint_url_fetcher
         t_wp = time.perf_counter()
-        pdf_bytes = weasyprint.HTML(string=html_doc).write_pdf()
+        pdf_bytes = weasyprint.HTML(string=html_doc, url_fetcher=safe_weasyprint_url_fetcher).write_pdf()
         logger.info(
             f"[Studio PDF] WeasyPrint compiled {len(pdf_bytes)} bytes in "
             f"{int(round((time.perf_counter() - t_wp) * 1000))}ms (session_id={session_id})"
@@ -1673,30 +1721,32 @@ def compile_studio_pdf(
     # Persist PDF to GCS
     clean_filename = re.sub(r"[^\w\-]+", "_", doc_title.lower()) + ".pdf"
     pdf_blob = gcs_storage_service.get_assignment_blob_path(slug, session_id, clean_filename)
+    gcs_uploaded = True
     try:
         gcs_storage_service.upload_blob_bytes(pdf_blob, pdf_bytes, content_type="application/pdf")
     except Exception as gcs_err:
+        gcs_uploaded = False
         logger.warning(f"[Studio GCS Upload Notice]: {gcs_err}")
 
-    # Update database record status to completed
+    # Update database record status only with valid blob pointer
     updated = db_manager.update_studio_session(
         assignment_id=session_id,
-        pdf_blob_name=pdf_blob,
-        status="completed",
+        pdf_blob_name=pdf_blob if gcs_uploaded else None,
+        status="completed" if gcs_uploaded else "drafting",
         title=doc_title
     )
     logger.info(
-        f"[Studio PDF] Completed session_id={session_id} blob='{pdf_blob}' "
+        f"[Studio PDF] Completed session_id={session_id} blob='{pdf_blob}' uploaded={gcs_uploaded} "
         f"bytes={len(pdf_bytes)} elapsed={int(round((time.perf_counter() - t_pdf) * 1000))}ms"
     )
 
     return {
-        "status": "completed",
+        "status": "completed" if gcs_uploaded else "error",
         "session_id": session_id,
         "title": doc_title,
-        "pdf_blob_name": pdf_blob,
+        "pdf_blob_name": pdf_blob if gcs_uploaded else None,
         "pdf_filename": clean_filename,
-        "pdf_url": f"/api/course/{slug}/assignments/{session_id}/download/pdf",
+        "pdf_url": f"/api/course/{slug}/assignments/{session_id}/download/pdf" if gcs_uploaded else None,
         "record": updated
     }
 
@@ -1813,6 +1863,7 @@ def compile_studio_ipynb(
     clean_base = re.sub(r"[^\w\-]+", "_", stripped_title).strip("_") or "assignment_solution"
     ipynb_filename = f"{clean_base}.ipynb"
     ipynb_blob = gcs_storage_service.get_assignment_blob_path(slug, session_id, ipynb_filename)
+    gcs_uploaded = True
     try:
         gcs_storage_service.upload_blob_bytes(
             ipynb_blob,
@@ -1820,28 +1871,30 @@ def compile_studio_ipynb(
             content_type="application/x-ipynb+json",
         )
     except Exception as gcs_err:
+        gcs_uploaded = False
         logger.warning(f"[Studio IPYNB GCS Upload Notice]: {gcs_err}")
 
     updated = db_manager.update_studio_session(
         assignment_id=session_id,
         draft_markdown=content_to_compile,
-        notebook_blob_name=ipynb_blob,
-        status="completed",
+        notebook_json=notebook_obj,
+        notebook_blob_name=ipynb_blob if gcs_uploaded else None,
+        status="completed" if gcs_uploaded else "drafting",
         title=doc_title,
     )
 
     code_cell_count = sum(1 for c in final_cells if c.get("cell_type") == "code")
     logger.info(
         f"[Studio IPYNB] Completed session_id={session_id} cells={len(final_cells)} "
-        f"code_cells={code_cell_count} blob='{ipynb_blob}' elapsed={int(round((time.perf_counter() - t_nb) * 1000))}ms"
+        f"code_cells={code_cell_count} blob='{ipynb_blob}' uploaded={gcs_uploaded} elapsed={int(round((time.perf_counter() - t_nb) * 1000))}ms"
     )
     return {
-        "status": "completed",
+        "status": "completed" if gcs_uploaded else "error",
         "session_id": session_id,
         "title": doc_title,
-        "notebook_blob_name": ipynb_blob,
+        "notebook_blob_name": ipynb_blob if gcs_uploaded else None,
         "ipynb_filename": ipynb_filename,
-        "download_ipynb_url": f"/api/course/assignment/{session_id}/download/ipynb",
+        "download_ipynb_url": f"/api/course/assignment/{session_id}/download/ipynb" if gcs_uploaded else None,
         "notebook_json": notebook_obj,
         "cell_count": len(final_cells),
         "code_cell_count": code_cell_count,
@@ -2241,16 +2294,21 @@ def colab_cell_assist(
     except Exception:
         explanation = raw.strip()[:600] if raw else explanation
 
+    from backend.ai_metadata import resolve_model_display_name, utc_now_iso
     response_time_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
+    friendly_model = resolve_model_display_name(actual_model) or actual_model
+    gen_at = utc_now_iso()
     return {
         "status": "success",
         "action": clean_action,
         "explanation": explanation,
         "updated_source": updated_source,
+        "model": friendly_model,
         "model_used": actual_model,
         "pinned_model": pinned_model,
         "fallback_used": bool(pinned_model and actual_model and actual_model != pinned_model),
         "response_time_ms": response_time_ms,
+        "generated_at": gen_at,
         "request_id": req_id,
     }
 
@@ -2302,13 +2360,15 @@ def _notebook_course_cache_key(course_name: str) -> str:
 
 
 def _store_notebook_course_context(cache_key: str, context_text: str) -> None:
-    trimmed = (context_text or "")[:2200]
+    trimmed = (context_text or "").strip()[:2200]
+    if not trimmed:
+        return
     expires_at = time.monotonic() + _NOTEBOOK_COURSE_CTX_TTL_SECONDS
     with _NOTEBOOK_COURSE_CTX_LOCK:
         _NOTEBOOK_COURSE_CTX_CACHE[cache_key] = (expires_at, trimmed)
     try:
         from backend.redis_service import redis_cache
-        if redis_cache and getattr(redis_cache, "client", None) and trimmed:
+        if redis_cache and getattr(redis_cache, "client", None):
             redis_cache.client.set(
                 f"ls:nb_course_ctx:{cache_key}",
                 trimmed,
@@ -2326,7 +2386,7 @@ def warm_notebook_course_context(course_name: str, query: str = "") -> Optional[
     now = time.monotonic()
     with _NOTEBOOK_COURSE_CTX_LOCK:
         cached = _NOTEBOOK_COURSE_CTX_CACHE.get(cache_key)
-        if cached and cached[0] > now:
+        if cached and cached[0] > now and cached[1]:
             return None
         if cache_key in _NOTEBOOK_COURSE_CTX_INFLIGHT:
             return None
@@ -2335,7 +2395,9 @@ def warm_notebook_course_context(course_name: str, query: str = "") -> Optional[
     def _worker():
         try:
             knowledge = gather_course_knowledge(course_name, (query or course_name).strip())
-            ctx = str(knowledge.get("context_text") or "") if isinstance(knowledge, dict) else ""
+            ctx = ""
+            if isinstance(knowledge, dict):
+                ctx = str(knowledge.get("formatted_context") or knowledge.get("context_text") or "")
             _store_notebook_course_context(cache_key, ctx)
         except Exception as e:
             logger.debug(f"[Notebook Chat] Background course context warm failed for '{course_name}': {e}")
@@ -2602,15 +2664,20 @@ def colab_notebook_chat(
     if not reply:
         reply = "Here are the suggested notebook updates:" if actions else "I reviewed your notebook — how would you like to proceed?"
 
+    from backend.ai_metadata import resolve_model_display_name, utc_now_iso
     response_time_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
+    friendly_model = resolve_model_display_name(actual_model) or actual_model
+    gen_at = utc_now_iso()
     return {
         "status": "success",
         "reply": reply,
         "actions": actions,
+        "model": friendly_model,
         "model_used": actual_model,
         "pinned_model": pinned_model,
         "fallback_used": bool(pinned_model and actual_model and actual_model != pinned_model),
         "response_time_ms": response_time_ms,
+        "generated_at": gen_at,
         "request_id": req_id,
     }
 

@@ -975,4 +975,99 @@ describe('ColabNotebookEditor Component', () => {
       ]);
     });
   });
+
+  it('sanitizes <style>/<form> in text/html outputs, handles premature SSE EOF, and preserves batch outputs', async () => {
+    const editorRef = React.createRef();
+    let runCall = 0;
+
+    global.fetch = vi.fn().mockImplementation(async (url) => {
+      if (url.includes('/execute-cell-stream')) {
+        runCall += 1;
+        if (runCall === 1) {
+          // Premature SSE EOF without 'done' frame: must NOT crash calling res.json()
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode('data: {"type":"stream","name":"stdout","text":"partial_ok\\n","execution_count":1}\n\n'));
+              controller.close();
+            }
+          });
+          return {
+            ok: true,
+            headers: { get: () => 'text/event-stream' },
+            body: stream,
+            json: async () => {
+              throw new TypeError('Body already consumed');
+            }
+          };
+        }
+        return {
+          ok: true,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            status: 'ok',
+            execution_count: runCall,
+            elapsed_ms: 12,
+            outputs: [{ output_type: 'stream', name: 'stdout', text: [`cell_out_${runCall}\n`] }],
+            kernel: { state: 'idle' }
+          })
+        };
+      }
+      return { ok: true, json: async () => ({ status: 'success', files: [] }) };
+    });
+
+    const nbWithHtml = {
+      nbformat: 4,
+      nbformat_minor: 5,
+      metadata: {},
+      cells: [
+        {
+          cell_type: 'code',
+          execution_count: 1,
+          source: ['display(html_table)'],
+          outputs: [
+            {
+              output_type: 'display_data',
+              data: {
+                'text/html': '<style>body{display:none}</style><form><input type="password"/></form><table><tr><td>CleanCell</td></tr></table>'
+              },
+              metadata: {}
+            }
+          ]
+        }
+      ]
+    };
+
+    const { container } = render(
+      <ColabNotebookEditor
+        ref={editorRef}
+        courseSlug="data-science"
+        sessionId="asgn_sec_nb"
+        draftMarkdown={'```python\ndisplay(html_table)\n```'}
+        notebookJson={nbWithHtml}
+      />
+    );
+
+    // 1. Strict DOMPurify stripped <style> and <form> while keeping safe <table>
+    expect(container.querySelector('style')).toBeNull();
+    expect(container.querySelector('form')).toBeNull();
+    expect(screen.getByText('CleanCell')).toBeInTheDocument();
+
+    // 2. Batch run two code cells: cell 1 hits premature SSE EOF (partial_ok), cell 2 returns cell_out_2,
+    //    and cell 1's output must NOT be wiped by cell 2's execution.
+    await editorRef.current.applyActionsBatch(
+      [
+        { type: 'replace_cell', cell_index: 0, content: 'print("first")' },
+        { type: 'insert_code', insert_after: 0, content: 'print("second")' }
+      ],
+      true
+    );
+
+    await waitFor(() => {
+      const cells = editorRef.current.getCells();
+      expect(cells).toHaveLength(2);
+      expect(JSON.stringify(cells[0].outputs)).toContain('partial_ok');
+      expect(JSON.stringify(cells[1].outputs)).toContain('cell_out_2');
+    });
+  });
 });

@@ -59,6 +59,9 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
     setSessionToken(token);
     try {
       localStorage.setItem('lecturescribe_session_token', token);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('lecturescribe:auth-token-updated'));
+      }
     } catch {}
   };
 
@@ -412,6 +415,9 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
       localStorage.removeItem('lecturescribe_google_user');
       localStorage.removeItem('lecturescribe_user_role');
       localStorage.removeItem('lecturescribe_session_token');
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('lecturescribe:auth-token-updated'));
+      }
     } catch {}
   };
 

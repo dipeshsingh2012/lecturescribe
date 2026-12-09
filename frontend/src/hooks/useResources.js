@@ -24,8 +24,10 @@ export function useResources(activeVideoId, selectedCourse, googleUser) {
         } else {
           url.searchParams.delete('tab');
         }
-        url.searchParams.delete('notebook');
-        url.searchParams.delete('studio');
+        if (validTab !== 'assignments') {
+          url.searchParams.delete('notebook');
+          url.searchParams.delete('studio');
+        }
         if (validTab !== 'quiz') {
           url.searchParams.delete('quiz');
         }

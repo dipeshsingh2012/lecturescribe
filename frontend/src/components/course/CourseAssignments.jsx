@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { getAuthHeaders } from '../../utils/authHeaders';
 import {
   Box,
   Typography,
@@ -70,7 +71,7 @@ export default function CourseAssignments({
   onDeleteAssignment,
   onRefreshAssignments,
   currentTheme,
-  isTutor = true,
+  isTutor = false,
   userEmail = '',
   userName = '',
   resetSignal = 0
@@ -115,7 +116,7 @@ export default function CourseAssignments({
         url.searchParams.delete('notebook');
         url.searchParams.delete('studio');
       }
-      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+      window.history.pushState({}, '', `${url.pathname}${url.search}${url.hash}`);
     } catch {}
   };
 
@@ -231,9 +232,8 @@ export default function CourseAssignments({
           `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}/approve`,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({
-              user_email: userEmail || undefined,
               custom_instructions: guidance || undefined
             })
           }
@@ -295,7 +295,8 @@ export default function CourseAssignments({
     setLoadingNotebook(true);
     try {
       const res = await fetch(
-        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(asgn.assignment_id)}/notebook`
+        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(asgn.assignment_id)}/notebook`,
+        { headers: getAuthHeaders() }
       );
       if (res.ok) {
         const data = await res.json();
@@ -330,7 +331,8 @@ export default function CourseAssignments({
     setLoadingSubs((prev) => ({ ...prev, [assignmentId]: true }));
     try {
       const res = await fetch(
-        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}/submissions`
+        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}/submissions`,
+        { headers: getAuthHeaders() }
       );
       if (res.ok) {
         const data = await res.json();
@@ -371,12 +373,11 @@ export default function CourseAssignments({
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(aid)}/publish`,
         {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             due_date: dueDate || null,
             max_marks: maxMarks,
-            is_published: true,
-            actor_email: userEmail || undefined
+            is_published: true
           })
         }
       );
@@ -403,9 +404,8 @@ export default function CourseAssignments({
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(aid)}/submit`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
-            student_email: userEmail || 'student@iiitdwd.ac.in',
             student_name: getUserDisplayName(userName, userEmail, 'Student'),
             submission_text: draft.text || '',
             file_name: draft.fileName || ''
@@ -427,10 +427,9 @@ export default function CourseAssignments({
     setAiGradingSubId(submissionId);
     const t0 = performance.now();
     try {
-      const emailParam = userEmail ? `?actor_email=${encodeURIComponent(userEmail)}` : '';
       const res = await fetch(
-        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}/submissions/${encodeURIComponent(submissionId)}/ai-grade${emailParam}`,
-        { method: 'POST' }
+        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}/submissions/${encodeURIComponent(submissionId)}/ai-grade`,
+        { method: 'POST', headers: getAuthHeaders() }
       );
       if (res.ok) {
         const data = await res.json();
@@ -470,11 +469,10 @@ export default function CourseAssignments({
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}/submissions/${encodeURIComponent(submissionId)}/grade`,
         {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             score: Number(draft.score),
-            instructor_feedback: draft.feedback || '',
-            actor_email: userEmail || undefined
+            instructor_feedback: draft.feedback || ''
           })
         }
       );
@@ -560,7 +558,7 @@ export default function CourseAssignments({
     return (
       <AssignmentStudio
         courseName={courseName}
-        initialSessionId={activeStudioSessionId === 'new' ? null : activeStudioSessionId}
+        initialSessionId={activeStudioSessionId}
         onClose={handleCloseStudio}
         onSessionChange={handleSessionChange}
         onAssignmentUpdated={() => {
@@ -790,7 +788,11 @@ export default function CourseAssignments({
                             size="small"
                             sx={{ bgcolor: '#ecfdf5', color: '#047857', fontWeight: 700, fontSize: '0.72rem' }}
                           />
-                          <ResponseTimeBadge ms={asgn.response_time_ms} />
+                          <ResponseTimeBadge
+                            model={asgn.model || asgn.selected_model}
+                            generatedAt={asgn.generated_at || asgn.updated_at || asgn.created_at}
+                            ms={asgn.response_time_ms}
+                          />
                         </>
                       )}
                       {isNeedsInput && (
@@ -1287,6 +1289,7 @@ export default function CourseAssignments({
                     <Tooltip title="Inspect verbatim text (pypdf) & AI problem breakdown">
                       <IconButton
                         size="small"
+                        aria-label="Inspect assignment analysis"
                         onClick={() => handleOpenAnalysisModal(asgn)}
                         sx={{ border: `1px solid ${palette.cardBorder}`, borderRadius: 2, color: '#0284c7' }}
                       >
@@ -1297,6 +1300,7 @@ export default function CourseAssignments({
                     {questions.length > 0 && (
                       <IconButton
                         size="small"
+                        aria-label="Toggle problem breakdown"
                         onClick={() => toggleDetails(asgn.assignment_id)}
                         sx={{ border: `1px solid ${palette.cardBorder}`, borderRadius: 2 }}
                         title="Toggle Problem Breakdown"
@@ -1307,6 +1311,7 @@ export default function CourseAssignments({
 
                     <IconButton
                       size="small"
+                      aria-label="Regenerate assignment solution"
                       disabled={isProcessing}
                       onClick={() => {
                         if (window.confirm(`Regenerate solution for "${asgn.title}" with updated lecture citations?`)) {
@@ -1321,6 +1326,7 @@ export default function CourseAssignments({
 
                     <IconButton
                       size="small"
+                      aria-label="Delete assignment"
                       onClick={() => {
                         if (window.confirm(`Delete assignment "${asgn.title}"?`)) {
                           onDeleteAssignment(asgn.assignment_id);
@@ -1591,7 +1597,11 @@ export default function CourseAssignments({
                                     <span>
                                       <strong>AI SpeedGrader Suggestion:</strong> {sub.ai_suggested_score} / {sub.max_marks} — {sub.ai_feedback}
                                     </span>
-                                    <ResponseTimeBadge ms={sub.response_time_ms} />
+                                    <ResponseTimeBadge
+                                      model={sub.model}
+                                      generatedAt={sub.generated_at || sub.ai_graded_at || sub.graded_at}
+                                      ms={sub.response_time_ms}
+                                    />
                                   </Box>
                                 </Alert>
                               )}

@@ -624,7 +624,10 @@ describe('AssignmentStudio Component', () => {
     fireEvent.click(refreshBtn);
 
     await waitFor(() => {
-      expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/llm/available-models?refresh=true'));
+      expect(global.fetch).toHaveBeenCalledWith(
+        expect.stringContaining('/api/llm/available-models?refresh=true'),
+        expect.objectContaining({ headers: expect.any(Object) })
+      );
     });
   });
 
@@ -709,6 +712,89 @@ describe('AssignmentStudio Component', () => {
       expect(screen.getByText(/Score: 73\/100/i)).toBeInTheDocument();
       expect(screen.getByText(/Attention Is All You Need/i)).toBeInTheDocument();
       expect(screen.getByRole('button', { name: /Ask Co-Pilot to Fix Issues/i })).toBeInTheDocument();
+    });
+  });
+
+  it('blocks javascript: verified_url XSS, rolls back failed chat turns, and ignores stale localStorage for new sessions', async () => {
+    localStorage.setItem('lecturescribe_active_studio_session_research-methods', 'stale_session_old');
+
+    global.fetch = vi.fn().mockImplementation(async (url) => {
+      if (url.includes('/api/llm/available-models')) {
+        return { ok: true, json: async () => mockModelsData };
+      }
+      if (url.includes('/verify')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'success',
+            overall_status: 'issues_found',
+            authenticity_score: 50,
+            summary: { verified_references_count: 0, unverified_references_count: 1, orphan_citations_count: 0, flagged_claims_count: 0 },
+            references: [
+              { raw: 'Bad Ref', title_hint: 'Bad Ref', status: 'unverified', verified_url: 'javascript:alert(1)' }
+            ],
+            orphan_citations: [],
+            structural_issues: [],
+            claims: []
+          })
+        };
+      }
+      if (url.includes('/chat')) {
+        return { ok: false, status: 500, json: async () => ({ detail: 'Simulated outage' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          status: 'success',
+          session_id: 'asgn_xss_test',
+          title: 'XSS Check',
+          selected_model: 'gemini-3.8-flash',
+          problem_statement: 'Test',
+          chat_history: [],
+          draft_markdown: '# Draft\n\nBody text.',
+          citations: [],
+          studio_status: 'drafting'
+        })
+      };
+    });
+
+    // 1. initialSessionId="new" must NOT restore stale_session_old from localStorage
+    const { unmount } = render(
+      <AssignmentStudio
+        courseName="Research Methods"
+        initialSessionId="new"
+        onClose={vi.fn()}
+        currentTheme={mockTheme}
+      />
+    );
+    expect(screen.getByText(/Co-Create Grounded Assignment/i)).toBeInTheDocument();
+    unmount();
+
+    // 2. Render active session, verify javascript: URL is not rendered as an anchor, and chat rollback works
+    render(
+      <AssignmentStudio
+        courseName="Research Methods"
+        initialSessionId="asgn_xss_test"
+        onClose={vi.fn()}
+        currentTheme={mockTheme}
+      />
+    );
+
+    const verifyBtn = await screen.findByRole('button', { name: /Verify Content/i });
+    fireEvent.click(verifyBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/Bad Ref/i)).toBeInTheDocument();
+    });
+    expect(document.querySelector('a[href^="javascript:"]')).toBeNull();
+
+    // 3. Send a chat message that fails -> optimistic bubble rolled back & input restored
+    const chatBox = screen.getByPlaceholderText(/Ask Co-Pilot to refine/i);
+    fireEvent.change(chatBox, { target: { value: 'Please expand section 2' } });
+    fireEvent.click(screen.getByRole('button', { name: /Send message to Studio Co-Pilot/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Simulated outage/i)).toBeInTheDocument();
+      expect(chatBox.value).toBe('Please expand section 2');
     });
   });
 });

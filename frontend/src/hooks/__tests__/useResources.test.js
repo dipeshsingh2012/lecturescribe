@@ -371,5 +371,23 @@ describe('useResources hook functionality', () => {
 
       expect(result.current.courseViewTab).toBe('lectures');
     });
+
+    it('preserves notebook/studio query params on assignments tab and clears them on other tabs', async () => {
+      window.history.replaceState({}, '', '/course/data-science?tab=assignments&notebook=asgn_nb_1&studio=asgn_st_1');
+      const { result } = renderHook(() => useResources(null, 'Data Science', null));
+      await act(async () => {});
+
+      act(() => {
+        result.current.setCourseViewTab('assignments');
+      });
+      expect(new URLSearchParams(window.location.search).get('notebook')).toBe('asgn_nb_1');
+      expect(new URLSearchParams(window.location.search).get('studio')).toBe('asgn_st_1');
+
+      act(() => {
+        result.current.setCourseViewTab('lectures');
+      });
+      expect(new URLSearchParams(window.location.search).get('notebook')).toBeNull();
+      expect(new URLSearchParams(window.location.search).get('studio')).toBeNull();
+    });
   });
 });

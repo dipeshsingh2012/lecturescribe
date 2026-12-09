@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { API_BASE } from '../utils/constants';
 import { normalizeCourseSlug } from '../utils/routing';
+import { getAuthHeaders } from '../utils/authHeaders';
 
 export function useCourseAssignments(courseName, userEmail = null) {
   const cleanCourse = (courseName || '').trim();
@@ -13,65 +14,108 @@ export function useCourseAssignments(courseName, userEmail = null) {
   const [uploadError, setUploadError] = useState(null);
 
   const pollingRef = useRef(null);
+  const fetchAbortRef = useRef(null);
+  const activeCourseRef = useRef(courseSlug);
+  activeCourseRef.current = courseSlug;
+
+  const hasActiveJobs = assignments.some(
+    (a) => a.status === 'pending' || a.status === 'processing' || a.status === 'generating'
+  );
 
   const fetchAssignments = useCallback(async () => {
     if (!courseSlug) return;
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
     setLoading(true);
     setError(null);
     try {
-      const emailQuery = userEmail ? `?user_email=${encodeURIComponent(userEmail)}` : '';
-      const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments${emailQuery}`);
+      const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments`, {
+        headers: getAuthHeaders(),
+        signal: controller.signal,
+      });
       if (!res.ok) {
         throw new Error(`Failed to load assignments: ${res.statusText}`);
       }
       const data = await res.json();
-      setAssignments(data.assignments || []);
+      if (activeCourseRef.current === courseSlug) {
+        setAssignments(data.assignments || []);
+      }
     } catch (err) {
+      if (err?.name === 'AbortError') return;
       console.error('[useCourseAssignments] fetch error:', err);
       setError(err.message || 'Could not load assignments.');
     } finally {
-      setLoading(false);
+      if (activeCourseRef.current === courseSlug) {
+        setLoading(false);
+      }
     }
   }, [courseSlug, userEmail]);
 
-  // Initial fetch on course change
+  // Initial fetch on course/user change + re-fetch whenever Bearer session token is minted/refreshed
   useEffect(() => {
     fetchAssignments();
+    const handleAuthTokenUpdated = () => {
+      fetchAssignments();
+    };
+    const handleStorage = (e) => {
+      if (e.key === 'lecturescribe_session_token') {
+        fetchAssignments();
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('lecturescribe:auth-token-updated', handleAuthTokenUpdated);
+      window.addEventListener('storage', handleStorage);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('lecturescribe:auth-token-updated', handleAuthTokenUpdated);
+        window.removeEventListener('storage', handleStorage);
+      }
+      if (fetchAbortRef.current) {
+        fetchAbortRef.current.abort();
+      }
+    };
   }, [fetchAssignments]);
 
-  // Poll active assignments that are 'pending' or 'processing' or 'generating'
+  // Poll active assignments only while jobs are active (stable deps avoid interval churn)
   useEffect(() => {
-    const hasActiveJobs = assignments.some(
-      (a) => a.status === 'pending' || a.status === 'processing' || a.status === 'generating'
-    );
-
-    if (hasActiveJobs) {
-      if (!pollingRef.current) {
-        pollingRef.current = setInterval(async () => {
-          try {
-            const emailQuery = userEmail ? `?user_email=${encodeURIComponent(userEmail)}` : '';
-            const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments${emailQuery}`);
-            if (res.ok) {
-              const data = await res.json();
-              setAssignments(data.assignments || []);
-            }
-          } catch (e) {
-            console.warn('[useCourseAssignments] Polling update error:', e);
-          }
-        }, 3500);
+    if (!hasActiveJobs || !courseSlug) {
+      if (pollingRef.current) {
+        clearInterval(pollingRef.current);
+        pollingRef.current = null;
       }
-    } else if (pollingRef.current) {
-      clearInterval(pollingRef.current);
-      pollingRef.current = null;
+      return undefined;
     }
 
+    const pollController = new AbortController();
+    pollingRef.current = setInterval(async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments`, {
+          headers: getAuthHeaders(),
+          signal: pollController.signal,
+        });
+        if (res.ok && activeCourseRef.current === courseSlug) {
+          const data = await res.json();
+          setAssignments(data.assignments || []);
+        }
+      } catch (e) {
+        if (e?.name !== 'AbortError') {
+          console.warn('[useCourseAssignments] Polling update error:', e);
+        }
+      }
+    }, 3500);
+
     return () => {
+      pollController.abort();
       if (pollingRef.current) {
         clearInterval(pollingRef.current);
         pollingRef.current = null;
       }
     };
-  }, [assignments, courseSlug, userEmail]);
+  }, [hasActiveJobs, courseSlug]);
 
   // Upload Assignment PDF with optional initial dataset
   const uploadAssignment = useCallback(async (file, customTitle = '', datasetFile = null) => {
@@ -94,6 +138,7 @@ export function useCourseAssignments(courseName, userEmail = null) {
     try {
       const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/upload`, {
         method: 'POST',
+        headers: getAuthHeaders(),
         body: formData
       });
 
@@ -134,6 +179,7 @@ export function useCourseAssignments(courseName, userEmail = null) {
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}/provide-dataset`,
         {
           method: 'POST',
+          headers: getAuthHeaders(),
           body: formData
         }
       );
@@ -164,9 +210,8 @@ export function useCourseAssignments(courseName, userEmail = null) {
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}/approve`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
-            user_email: userEmail || undefined,
             custom_instructions: customInstructions || undefined
           })
         }
@@ -190,7 +235,8 @@ export function useCourseAssignments(courseName, userEmail = null) {
     if (!assignmentId || !courseSlug) return null;
     try {
       const res = await fetch(
-        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}/analysis`
+        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}/analysis`,
+        { headers: getAuthHeaders() }
       );
       if (res.ok) {
         return await res.json();
@@ -204,37 +250,45 @@ export function useCourseAssignments(courseName, userEmail = null) {
   // Delete Assignment
   const deleteAssignment = useCallback(async (assignmentId) => {
     if (!assignmentId || !courseSlug) return;
+    setError(null);
     try {
-      const emailQuery = userEmail ? `?user_email=${encodeURIComponent(userEmail)}` : '';
-      const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}${emailQuery}`, {
-        method: 'DELETE'
+      const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}`, {
+        method: 'DELETE',
+        headers: getAuthHeaders(),
       });
-      if (res.ok) {
-        setAssignments((prev) => prev.filter((a) => a.assignment_id !== assignmentId));
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Delete failed (${res.status})`);
       }
+      setAssignments((prev) => prev.filter((a) => a.assignment_id !== assignmentId));
     } catch (err) {
       console.error('[useCourseAssignments] delete error:', err);
+      setError(err.message || 'Could not delete assignment.');
     }
-  }, [courseSlug, userEmail]);
+  }, [courseSlug]);
 
   // Skip missing dataset prompt and proceed with synthetic/in-code data
   const skipDataset = useCallback(async (assignmentId) => {
     if (!assignmentId || !courseSlug) return null;
+    setError(null);
     setAssignments((prev) =>
       prev.map((a) => (a.assignment_id === assignmentId ? { ...a, status: 'processing', error_message: null } : a))
     );
     try {
       const res = await fetch(
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}/skip-dataset`,
-        { method: 'POST' }
+        { method: 'POST', headers: getAuthHeaders() }
       );
-      if (res.ok) {
-        const data = await res.json();
-        await fetchAssignments();
-        return data;
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Skip dataset failed (${res.status})`);
       }
+      const data = await res.json();
+      await fetchAssignments();
+      return data;
     } catch (err) {
       console.error('[useCourseAssignments] skipDataset error:', err);
+      setError(err.message || 'Could not skip dataset.');
       await fetchAssignments();
     }
     return null;
@@ -246,7 +300,8 @@ export function useCourseAssignments(courseName, userEmail = null) {
     setError(null);
     try {
       const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(assignmentId)}/regenerate`, {
-        method: 'POST'
+        method: 'POST',
+        headers: getAuthHeaders(),
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
@@ -278,7 +333,7 @@ export function useCourseAssignments(courseName, userEmail = null) {
     fetchAssignmentAnalysis,
     regenerateAssignment,
     deleteAssignment,
-    // @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Returned hook alias never destructured or consumed by any component.
+    fetchAssignments,
     refetchAssignments: fetchAssignments
   };
 }

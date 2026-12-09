@@ -164,6 +164,38 @@ describe('Shared Hooks and Utilities', () => {
     ).rejects.toThrow('Bad PDF');
   });
 
+  it('useCourseAssignments re-fetches with Bearer token when auth token updates after mount', async () => {
+    localStorage.removeItem('lecturescribe_session_token');
+    global.fetch.mockImplementation(async (_url, opts) => {
+      const auth = opts?.headers?.Authorization || '';
+      if (auth === 'Bearer fresh-token-xyz') {
+        return {
+          ok: true,
+          json: async () => ({ assignments: [{ assignment_id: 'studio_1', title: 'NLP HW', status: 'completed' }] })
+        };
+      }
+      return { ok: true, json: async () => ({ assignments: [] }) };
+    });
+
+    const { result } = renderHook(() => useCourseAssignments('1.3 Introduction to Speech and NLP', 'student@uni.edu'));
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+    expect(result.current.assignments).toHaveLength(0);
+
+    // Simulate useGoogleAuth persisting the freshly minted Bearer token after /api/auth/session
+    act(() => {
+      localStorage.setItem('lecturescribe_session_token', 'fresh-token-xyz');
+      window.dispatchEvent(new Event('lecturescribe:auth-token-updated'));
+    });
+
+    await waitFor(() => {
+      expect(result.current.assignments).toHaveLength(1);
+    });
+    expect(result.current.assignments[0].assignment_id).toBe('studio_1');
+    localStorage.removeItem('lecturescribe_session_token');
+  });
+
   it('notebookUtils detects, round-trips cells, builds nbformat v4, and triggers download', () => {
     const md = '# Title\n\n```python\nx = 10\nprint(x)\n```\n\nSummary text';
     expect(isNotebookContent(md)).toBe(true);

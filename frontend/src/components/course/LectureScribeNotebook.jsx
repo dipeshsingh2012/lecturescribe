@@ -10,7 +10,8 @@ import {
   Divider,
   CircularProgress,
   Alert,
-  Chip
+  Chip,
+  useMediaQuery
 } from '@mui/material';
 import {
   ArrowLeft,
@@ -43,7 +44,7 @@ import { normalizeCourseSlug } from '../../utils/routing';
 import { downloadDraftAsIpynb, downloadIpynbObject } from '../../utils/notebookUtils';
 import ColabNotebookEditor from './ColabNotebookEditor';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
-import ResponseIdBadge from '../common/ResponseIdBadge';
+import { getAuthHeaders } from '../../utils/authHeaders';
 import { sanitizeMarkdownMath } from '../common/MarkdownWithTimestamps';
 
 export default function LectureScribeNotebook({
@@ -75,8 +76,9 @@ export default function LectureScribeNotebook({
   const [downloadingIpynb, setDownloadingIpynb] = useState(false);
   const [importingIpynb, setImportingIpynb] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
+  const isCompactViewport = useMediaQuery('(max-width:899px)');
   const [tocOpen, setTocOpen] = useState(false);
-  const [aiOpen, setAiOpen] = useState(true);
+  const [aiOpen, setAiOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 900 : true));
   const [aiPanelWidth, setAiPanelWidth] = useState(() => {
     try {
       const saved = Number(localStorage.getItem('lecturescribe_nb_ai_width'));
@@ -118,9 +120,8 @@ export default function LectureScribeNotebook({
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          user_email: userEmail || undefined,
           title: 'Untitled_Notebook.ipynb',
           force_new: Boolean(forceNew)
         })
@@ -171,7 +172,7 @@ export default function LectureScribeNotebook({
         console.info('[Notebook Load] GET studio session start', { courseSlug, sessionId: initialSessionId });
         setLoading(true);
         try {
-          const res = await fetch(url);
+          const res = await fetch(url, { headers: getAuthHeaders() });
           const tHeaders = Math.round(performance.now() - t0);
           console.info('[Notebook Load] GET studio session response', {
             sessionId: initialSessionId,
@@ -219,7 +220,7 @@ export default function LectureScribeNotebook({
         bootstrappedKeyRef.current = null;
       }
     };
-  }, [courseSlug, initialSessionId]);
+  }, [courseSlug, initialSessionId, userEmail]);
 
   // Extract Markdown headings for the Colab-style Table of Contents sidebar
   const tocHeadings = useMemo(() => {
@@ -261,7 +262,7 @@ export default function LectureScribeNotebook({
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(targetSessionId)}/notebook/state`,
         {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(body)
         }
       );
@@ -297,7 +298,7 @@ export default function LectureScribeNotebook({
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/compile-ipynb`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             title: title.trim() || 'Untitled_Notebook.ipynb',
             draft_markdown: currentMd,
@@ -332,7 +333,7 @@ export default function LectureScribeNotebook({
       formData.append('file', file);
       const res = await fetch(
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook/import-ipynb`,
-        { method: 'POST', body: formData }
+        { method: 'POST', headers: getAuthHeaders(), body: formData }
       );
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
@@ -363,7 +364,7 @@ export default function LectureScribeNotebook({
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/compile-pdf`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             title: title.trim() || 'Untitled_Notebook',
             author: userName || userEmail || undefined,
@@ -420,7 +421,7 @@ export default function LectureScribeNotebook({
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook/chat`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             message: promptText,
             chat_history: priorHistory.slice(-12),
@@ -916,7 +917,7 @@ export default function LectureScribeNotebook({
       </Box>
 
       {/* MAIN WORKSPACE: LEFT DARK ICON RAIL + ROUNDED NOTEBOOK CARD + ROUNDED GEMINI/AI CARD */}
-      <Box sx={{ flex: 1, display: 'flex', overflow: 'hidden', p: 1, gap: 1, bgcolor: '#131314' }}>
+      <Box sx={{ flex: 1, display: 'flex', flexDirection: isCompactViewport ? 'column' : 'row', overflow: isCompactViewport ? 'auto' : 'hidden', p: 1, gap: 1, bgcolor: '#131314' }}>
         {/* Left Vertical Icon Rail (Google Colab Dark Pill Rail) */}
         <Box
           sx={{
@@ -997,20 +998,29 @@ export default function LectureScribeNotebook({
               </Typography>
             ) : (
               tocHeadings.map((h, i) => (
-                <Typography
+                <Button
                   key={i}
-                  variant="caption"
+                  size="small"
+                  onClick={() => {
+                    const target = canvasRef.current?.querySelectorAll('[data-testid="colab-cell-card"]')?.[h.cellIdx];
+                    target?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+                  }}
                   sx={{
                     display: 'block',
-                    pl: (h.level - 1) * 1.2,
+                    width: '100%',
+                    textAlign: 'left',
+                    justifyContent: 'flex-start',
+                    textTransform: 'none',
+                    pl: (h.level - 1) * 1.2 + 0.5,
                     py: 0.4,
                     color: '#e8eaed',
                     fontWeight: h.level === 1 ? 700 : 500,
-                    fontSize: '0.76rem'
+                    fontSize: '0.76rem',
+                    '&:hover': { bgcolor: 'rgba(138, 180, 248, 0.12)' }
                   }}
                 >
                   {h.text}
-                </Typography>
+                </Button>
               ))
             )}
           </Box>
@@ -1209,29 +1219,22 @@ export default function LectureScribeNotebook({
                       '& .katex-display': { overflowX: 'auto', overflowY: 'hidden', my: 0.75 }
                     }}
                   >
-                    {msg.role !== 'user' && (msg.response_time_ms || msg.responseTimeMs || msg.model_used || msg.request_id) && (
+                    {msg.role !== 'user' && (msg.response_time_ms || msg.responseTimeMs || msg.model || msg.model_used || msg.request_id) && (
                       <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 0.75, flexWrap: 'wrap' }}>
                         <Typography variant="caption" sx={{ color: '#9aa0a6', fontWeight: 700, fontSize: '0.7rem' }}>
-                          {msg.model_used ? `Co-Pilot · ${msg.model_used}` : 'Co-Pilot'}
+                          Co-Pilot
                         </Typography>
-                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexWrap: 'wrap' }}>
-                          <ResponseIdBadge
-                            id={msg.request_id}
-                            style={{
-                              color: '#cbd5e1',
-                              background: 'rgba(148, 163, 184, 0.12)',
-                              borderColor: 'rgba(148, 163, 184, 0.28)'
-                            }}
-                          />
-                          <ResponseTimeBadge
-                            ms={msg.response_time_ms || msg.responseTimeMs}
-                            style={{
-                              color: '#cbd5e1',
-                              background: 'rgba(148, 163, 184, 0.14)',
-                              borderColor: 'rgba(148, 163, 184, 0.28)'
-                            }}
-                          />
-                        </Box>
+                        <ResponseTimeBadge
+                          model={msg.model || msg.model_used}
+                          generatedAt={msg.generated_at || msg.timestamp}
+                          ms={msg.response_time_ms || msg.responseTimeMs}
+                          requestId={msg.request_id}
+                          style={{
+                            color: '#cbd5e1',
+                            background: 'rgba(148, 163, 184, 0.14)',
+                            borderColor: 'rgba(148, 163, 184, 0.28)'
+                          }}
+                        />
                       </Box>
                     )}
                     <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>

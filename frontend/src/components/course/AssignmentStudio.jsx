@@ -53,7 +53,7 @@ import {
 } from '../../utils/notebookUtils';
 import ColabNotebookEditor from './ColabNotebookEditor';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
-import ResponseIdBadge from '../common/ResponseIdBadge';
+import { getAuthHeaders, isSafeExternalUrl } from '../../utils/authHeaders';
 
 export default function AssignmentStudio({
   courseName = 'Active Course',
@@ -73,8 +73,9 @@ export default function AssignmentStudio({
   const setupStorageKey = `lecturescribe_studio_draft_setup_${courseSlug}`;
   const editorModeKey = `lecturescribe_studio_editor_mode_${courseSlug}`;
 
-  // Studio State - restore active session from props or localStorage
+  // Studio State - restore active session from props or localStorage (unless explicitly 'new')
   const [sessionId, setSessionId] = useState(() => {
+    if (initialSessionId === 'new') return null;
     if (initialSessionId) return initialSessionId;
     try {
       if (typeof window !== 'undefined' && courseSlug) {
@@ -236,7 +237,7 @@ export default function AssignmentStudio({
       const url = refresh
         ? `${API_BASE}/api/llm/available-models?refresh=true`
         : `${API_BASE}/api/llm/available-models`;
-      const res = await fetch(url);
+      const res = await fetch(url, { headers: getAuthHeaders() });
       if (!res.ok) throw new Error('Could not fetch models');
       const data = await res.json();
       if (data.status === 'success' && Array.isArray(data.models)) {
@@ -264,7 +265,7 @@ export default function AssignmentStudio({
     try {
       await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/draft`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ draft_markdown: textToSave }),
         keepalive: true
       });
@@ -281,8 +282,8 @@ export default function AssignmentStudio({
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/${encodeURIComponent(sessionId)}/approve`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ user_email: userEmail || undefined })
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({})
         }
       );
       if (res.ok) {
@@ -301,7 +302,9 @@ export default function AssignmentStudio({
     if (!targetId || !courseSlug) return;
     if (showSpinner) setLoadingSession(true);
     try {
-      const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(targetId)}`);
+      const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(targetId)}`, {
+        headers: getAuthHeaders()
+      });
       if (!res.ok) throw new Error('Could not load studio session');
       const data = await res.json();
 
@@ -369,22 +372,24 @@ export default function AssignmentStudio({
     };
   }, [sessionId, courseSlug]);
 
-  // Save when switching browser tabs (visibilitychange)
+  // Save when switching browser tabs (visibilitychange); avoid clobbering unsaved drafts or in-flight chat
   useEffect(() => {
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
-        if (latestDraftRef.current && sessionId && courseSlug) {
+        if (latestDraftRef.current && sessionId && courseSlug && autoSaveTimerRef.current) {
+          clearTimeout(autoSaveTimerRef.current);
+          autoSaveTimerRef.current = null;
           flushDraftSave(latestDraftRef.current);
         }
       } else if (document.visibilityState === 'visible') {
-        if (sessionId && courseSlug) {
+        if (sessionId && courseSlug && !sendingMessage && !autoSaveTimerRef.current) {
           fetchSessionData(sessionId, false);
         }
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [sessionId, courseSlug]);
+  }, [sessionId, courseSlug, sendingMessage]);
 
   // Start new studio session
   const handleStartSession = async (e) => {
@@ -397,12 +402,10 @@ export default function AssignmentStudio({
     try {
       const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/start`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           prompt: problemPrompt.trim(),
           title: title.trim() || undefined,
-          role: isTutor ? 'tutor' : 'student',
-          user_email: userEmail || undefined,
           model_name: selectedModel || undefined
         })
       });
@@ -472,10 +475,9 @@ export default function AssignmentStudio({
     try {
       const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           message: textToSend,
-          user_email: userEmail || undefined,
           model_name: selectedModel || undefined,
           action: action || undefined
         })
@@ -521,6 +523,8 @@ export default function AssignmentStudio({
       if (onAssignmentUpdated) onAssignmentUpdated();
     } catch (err) {
       console.error('Studio chat turn error:', err);
+      setChatHistory((prev) => prev.filter((m) => m !== optimisticMessage));
+      if (!customText) setMessageInput(textToSend);
       setErrorMsg(err.message || 'Co-pilot communication error.');
     } finally {
       setSendingMessage(false);
@@ -548,6 +552,7 @@ export default function AssignmentStudio({
     }
 
     autoSaveTimerRef.current = setTimeout(async () => {
+      autoSaveTimerRef.current = null;
       setSavingDraft(true);
       await flushDraftSave(nextVal);
       setSavingDraft(false);
@@ -584,7 +589,7 @@ export default function AssignmentStudio({
     try {
       const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/verify`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           draft_markdown: draftMarkdown,
           model_name: selectedModel || undefined,
@@ -642,7 +647,7 @@ export default function AssignmentStudio({
     try {
       const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/compile-pdf`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           title: title.trim() || undefined,
           author: userName || userEmail || undefined,
@@ -669,7 +674,7 @@ export default function AssignmentStudio({
   };
 
   const handleCopyDraft = () => {
-    navigator.clipboard.writeText(draftMarkdown || '');
+    navigator.clipboard?.writeText?.(draftMarkdown || '').catch(() => {});
     setCopiedDraft(true);
     setTimeout(() => setCopiedDraft(false), 2000);
   };
@@ -710,7 +715,7 @@ export default function AssignmentStudio({
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/compile-ipynb`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             title: title.trim() || undefined,
             draft_markdown: draftMarkdown,
@@ -1113,7 +1118,7 @@ export default function AssignmentStudio({
           )}
 
           <Tooltip title="Copy full markdown draft">
-            <IconButton size="small" onClick={handleCopyDraft} sx={{ color: palette.textSecondary }}>
+            <IconButton size="small" aria-label="Copy full markdown draft" onClick={handleCopyDraft} sx={{ color: palette.textSecondary }}>
               {copiedDraft ? <Check size={16} color="#059669" /> : <Copy size={16} />}
             </IconButton>
           </Tooltip>
@@ -1200,7 +1205,12 @@ export default function AssignmentStudio({
       </Paper>
 
       {/* SPLIT STUDIO WORKSPACE */}
-      <Box sx={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+      {errorMsg && (
+        <Alert severity="error" onClose={() => setErrorMsg(null)} sx={{ mx: 2, mt: 1, flexShrink: 0 }}>
+          {errorMsg}
+        </Alert>
+      )}
+      <Box sx={{ flex: 1, display: 'flex', flexDirection: { xs: 'column', md: 'row' }, overflow: { xs: 'auto', md: 'hidden' } }}>
         {/* LEFT PANE: INTERACTIVE CO-PILOT (45%) */}
         <Box
           sx={{
@@ -1268,8 +1278,14 @@ export default function AssignmentStudio({
                     <Typography variant="caption" sx={{ color: palette.textSecondary }}>
                       {isUser ? 'You' : 'Co-Pilot'}
                     </Typography>
-                    {!isUser && <ResponseIdBadge id={msg.request_id || msg.requestId} />}
-                    {!isUser && <ResponseTimeBadge ms={msg.response_time_ms || msg.responseTimeMs} />}
+                    {!isUser && (
+                      <ResponseTimeBadge
+                        model={msg.model || msg.model_used || selectedModel}
+                        generatedAt={msg.generated_at || msg.timestamp}
+                        ms={msg.response_time_ms || msg.responseTimeMs}
+                        requestId={msg.request_id || msg.requestId}
+                      />
+                    )}
                   </Box>
                   <Paper
                     elevation={0}
@@ -1368,6 +1384,7 @@ export default function AssignmentStudio({
               />
               <IconButton
                 color="primary"
+                aria-label="Send message to Studio Co-Pilot"
                 disabled={sendingMessage || !messageInput.trim()}
                 onClick={() => handleSendMessage()}
                 sx={{
@@ -1550,8 +1567,8 @@ export default function AssignmentStudio({
                       <Typography variant="caption" sx={{ color: palette.textPrimary }}>
                         {r.matched_title || r.title_hint || r.raw} {r.matched_year || r.year ? `(${r.matched_year || r.year})` : ''}
                       </Typography>
-                      {r.verified_url && (
-                        <a href={r.verified_url} target="_blank" rel="noreferrer" style={{ display: 'inline-flex', alignItems: 'center', fontSize: '0.7rem', color: '#2563eb' }}>
+                      {isSafeExternalUrl(r.verified_url) && (
+                        <a href={r.verified_url} target="_blank" rel="noopener noreferrer" style={{ display: 'inline-flex', alignItems: 'center', fontSize: '0.7rem', color: '#2563eb' }}>
                           DOI <ExternalLink size={11} style={{ marginLeft: 2 }} />
                         </a>
                       )}
@@ -1639,8 +1656,8 @@ export default function AssignmentStudio({
                 }}
               />
             ) : editorMode === 'split' ? (
-              <Box sx={{ display: 'flex', gap: 2.5, alignItems: 'flex-start', width: '100%' }}>
-                <Box sx={{ width: '50%' }}>
+              <Box sx={{ display: 'flex', flexDirection: { xs: 'column', md: 'row' }, gap: 2.5, alignItems: 'flex-start', width: '100%' }}>
+                <Box sx={{ width: { xs: '100%', md: '50%' } }}>
                   <Typography variant="caption" sx={{ fontWeight: 700, color: palette.textSecondary, mb: 1, display: 'block' }}>
                     MARKDOWN SOURCE (LIVE EDITING)
                   </Typography>

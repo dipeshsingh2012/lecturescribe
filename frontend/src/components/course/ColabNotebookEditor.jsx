@@ -41,7 +41,7 @@ import remarkGfm from 'remark-gfm';
 import DOMPurify from 'dompurify';
 import PythonCodeCellEditor from './PythonCodeCellEditor';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
-import ResponseIdBadge from '../common/ResponseIdBadge';
+import { getAuthHeaders, SAFE_DOMPURIFY_CONFIG } from '../../utils/authHeaders';
 import { sanitizeMarkdownMath } from '../common/MarkdownWithTimestamps';
 import { API_BASE } from '../../utils/constants';
 import {
@@ -151,11 +151,16 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   const [colabError, setColabError] = useState(null);
 
   const lastSyncedMdRef = useRef(draftMarkdown);
+  const lastSyncedNbRef = useRef(notebookJson);
+  const cellsRef = useRef(cells);
+  cellsRef.current = cells;
+  const activeRunAbortRef = useRef(null);
 
   // Sync when external draftMarkdown or notebookJson changes (e.g., from Co-Pilot chat)
   useEffect(() => {
-    if (draftMarkdown !== lastSyncedMdRef.current) {
+    if (draftMarkdown !== lastSyncedMdRef.current || notebookJson !== lastSyncedNbRef.current) {
       lastSyncedMdRef.current = draftMarkdown;
+      lastSyncedNbRef.current = notebookJson;
       setCells(normalizeCells(notebookJson, draftMarkdown));
     }
   }, [draftMarkdown, notebookJson]);
@@ -182,7 +187,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     try {
       fetch(`${url}/state`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload),
         ...(keepalive ? { keepalive: true } : {})
       }).catch(() => {});
@@ -207,6 +212,9 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      if (activeRunAbortRef.current) {
+        activeRunAbortRef.current.abort();
+      }
       flushPendingSave(true);
     };
   }, []);
@@ -215,7 +223,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   const refreshFiles = async () => {
     if (!baseStudioUrl) return;
     try {
-      const res = await fetch(`${baseStudioUrl}/files`);
+      const res = await fetch(`${baseStudioUrl}/files`, { headers: getAuthHeaders() });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.files)) setWorkspaceFiles(data.files);
@@ -230,10 +238,12 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   }, [filesOpen, baseStudioUrl]);
 
   const commitCells = (nextCells, persistToBackend = false, debouncePersist = false) => {
+    cellsRef.current = nextCells;
     setCells(nextCells);
     const nbObj = buildNbPayload(nextCells);
     const syncedMd = notebookCellsToMarkdown(nextCells);
     lastSyncedMdRef.current = syncedMd;
+    lastSyncedNbRef.current = nbObj;
     if (onNotebookChange) {
       onNotebookChange(nbObj, syncedMd);
     }
@@ -245,7 +255,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
       pendingSavePayloadRef.current = null;
       fetch(`${baseStudioUrl}/state`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ notebook_json: nbObj, draft_markdown: syncedMd })
       }).catch(() => {});
     } else if (debouncePersist && baseStudioUrl) {
@@ -310,15 +320,23 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   };
 
   const handleRunCell = async (idx, overrideCells = null) => {
-    const activeCells = Array.isArray(overrideCells) ? overrideCells : cells;
+    const activeCells = Array.isArray(overrideCells) ? overrideCells : cellsRef.current;
     const cell = activeCells[idx];
     if (!cell || cell.cell_type !== 'code' || !baseStudioUrl) return;
+    if (activeRunAbortRef.current) {
+      activeRunAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    activeRunAbortRef.current = controller;
+
     setRunningCellIdx(idx);
     setKernelState('running');
     setColabError(null);
 
     const applyFinalResult = (data) => {
-      const next = activeCells.map((c, i) =>
+      // Merge against the latest cellsRef so concurrent edits to other cells are never overwritten
+      const latest = Array.isArray(cellsRef.current) && cellsRef.current.length ? cellsRef.current : activeCells;
+      const next = latest.map((c, i) =>
         i === idx
           ? {
               ...c,
@@ -343,15 +361,17 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
 
       let res = await fetch(`${baseStudioUrl}/execute-cell-stream`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: bodyPayload
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: bodyPayload,
+        signal: controller.signal,
       });
 
       if (res.status === 404) {
         res = await fetch(`${baseStudioUrl}/execute-cell`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: bodyPayload
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: bodyPayload,
+          signal: controller.signal,
         });
       }
 
@@ -392,13 +412,15 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                 if (liveStderr) {
                   liveOutputs.push({ output_type: 'stream', name: 'stderr', text: [liveStderr] });
                 }
-                setCells((prev) =>
-                  prev.map((c, i) =>
+                setCells((prev) => {
+                  const updated = prev.map((c, i) =>
                     i === idx
                       ? { ...c, execution_count: evt.execution_count ?? c.execution_count, outputs: liveOutputs }
                       : c
-                  )
-                );
+                  );
+                  cellsRef.current = updated;
+                  return updated;
+                });
               } else if (evt.type === 'done') {
                 doneData = evt;
               }
@@ -412,14 +434,25 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
           applyFinalResult(doneData);
           return;
         }
+        // Stream ended cleanly without a 'done' frame: do NOT call res.json() on consumed body
+        const fallbackOutputs = [];
+        if (liveStdout) fallbackOutputs.push({ output_type: 'stream', name: 'stdout', text: [liveStdout] });
+        if (liveStderr) fallbackOutputs.push({ output_type: 'stream', name: 'stderr', text: [liveStderr] });
+        applyFinalResult({ outputs: fallbackOutputs, kernel: { state: 'idle' } });
+        return;
       }
 
       const data = await res.json();
       applyFinalResult(data);
     } catch (err) {
-      setColabError(err.message || 'Execution failed');
+      if (err?.name !== 'AbortError') {
+        setColabError(err.message || 'Execution failed');
+      }
       setKernelState('idle');
     } finally {
+      if (activeRunAbortRef.current === controller) {
+        activeRunAbortRef.current = null;
+      }
       setRunningCellIdx(null);
     }
   };
@@ -432,9 +465,9 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     try {
       const res = await fetch(`${baseStudioUrl}/execute-all`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          cells: cells.map((c) => ({ cell_type: c.cell_type, source: c.source, metadata: c.metadata })),
+          cells: cellsRef.current.map((c) => ({ cell_type: c.cell_type, source: c.source, metadata: c.metadata })),
           restart_first: false
         })
       });
@@ -458,7 +491,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     if (!baseStudioUrl) return;
     setColabError(null);
     try {
-      const res = await fetch(`${baseStudioUrl}/kernel/restart`, { method: 'POST' });
+      const res = await fetch(`${baseStudioUrl}/kernel/restart`, { method: 'POST', headers: getAuthHeaders() });
       if (res.ok) {
         setKernelState('idle');
       }
@@ -470,23 +503,23 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   const handleInterruptKernel = async () => {
     if (!baseStudioUrl) return;
     try {
-      await fetch(`${baseStudioUrl}/kernel/interrupt`, { method: 'POST' });
+      await fetch(`${baseStudioUrl}/kernel/interrupt`, { method: 'POST', headers: getAuthHeaders() });
     } catch {
       // Ignore
     }
   };
 
   const handleCellAssist = async (idx, action, errorTraceback = '') => {
-    const cell = cells[idx];
+    const cell = cellsRef.current[idx];
     if (!cell || !baseStudioUrl) return;
     setAssistingIdx(idx);
     setColabError(null);
     const t0 = performance.now();
     try {
-      const surrounding = cells.slice(Math.max(0, idx - 2), Math.min(cells.length, idx + 3));
+      const surrounding = cellsRef.current.slice(Math.max(0, idx - 2), Math.min(cellsRef.current.length, idx + 3));
       const res = await fetch(`${baseStudioUrl}/cell-assist`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           cell_source: cell.source,
           action,
@@ -567,7 +600,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     try {
       const formData = new FormData();
       formData.append('file', file);
-      const res = await fetch(`${baseStudioUrl}/files`, { method: 'POST', body: formData });
+      const res = await fetch(`${baseStudioUrl}/files`, { method: 'POST', headers: getAuthHeaders(), body: formData });
       if (!res.ok) throw new Error(`File upload failed (${res.status})`);
       const data = await res.json();
       if (Array.isArray(data.files)) setWorkspaceFiles(data.files);
@@ -582,7 +615,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   const handleDeleteFile = async (filename) => {
     if (!baseStudioUrl) return;
     try {
-      const res = await fetch(`${baseStudioUrl}/files/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+      const res = await fetch(`${baseStudioUrl}/files/${encodeURIComponent(filename)}`, { method: 'DELETE', headers: getAuthHeaders() });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.files)) setWorkspaceFiles(data.files);
@@ -730,7 +763,8 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
           const finalIdx = next.indexOf(targetCell);
           if (finalIdx !== -1 && !seen.has(finalIdx)) {
             seen.add(finalIdx);
-            await handleRunCell(finalIdx, next);
+            // Pass cellsRef.current so outputs of prior executed cells are preserved
+            await handleRunCell(finalIdx, cellsRef.current);
           }
         }
       }
@@ -804,7 +838,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
             }
             if (data['text/html']) {
               const htmlStr = Array.isArray(data['text/html']) ? data['text/html'].join('') : String(data['text/html']);
-              const safeHtml = DOMPurify.sanitize(htmlStr);
+              const safeHtml = DOMPurify.sanitize(htmlStr, SAFE_DOMPURIFY_CONFIG);
               return (
                 <Box
                   key={oIdx}
@@ -1386,18 +1420,13 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                     <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 0.5, flexWrap: 'wrap' }}>
                       <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
                         <Typography variant="caption" sx={{ fontWeight: 700, color: '#a5b4fc' }}>
-                          Co-Pilot ({suggestion.action}){suggestion.model_used ? ` · ${suggestion.model_used}` : ''}
+                          Co-Pilot ({suggestion.action})
                         </Typography>
-                        <ResponseIdBadge
-                          id={suggestion.request_id}
-                          style={{
-                            color: '#c7d2fe',
-                            background: 'rgba(165, 180, 252, 0.14)',
-                            borderColor: 'rgba(165, 180, 252, 0.3)'
-                          }}
-                        />
                         <ResponseTimeBadge
+                          model={suggestion.model || suggestion.model_used}
+                          generatedAt={suggestion.generated_at || suggestion.timestamp}
                           ms={suggestion.response_time_ms}
+                          requestId={suggestion.request_id}
                           style={{
                             color: '#c7d2fe',
                             background: 'rgba(165, 180, 252, 0.14)',
@@ -1618,12 +1647,14 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
         open={confirmClearAllOpen}
         onClose={() => setConfirmClearAllOpen(false)}
         aria-labelledby="clear-all-cells-dialog-title"
-        PaperProps={{
-          sx: {
-            bgcolor: colabDark ? '#202124' : '#ffffff',
-            color: colabDark ? '#e8eaed' : '#0f172a',
-            border: colabDark ? '1px solid #3c4043' : '1px solid #e2e8f0',
-            borderRadius: '12px'
+        slotProps={{
+          paper: {
+            sx: {
+              bgcolor: colabDark ? '#202124' : '#ffffff',
+              color: colabDark ? '#e8eaed' : '#0f172a',
+              border: colabDark ? '1px solid #3c4043' : '1px solid #e2e8f0',
+              borderRadius: '12px'
+            }
           }
         }}
       >

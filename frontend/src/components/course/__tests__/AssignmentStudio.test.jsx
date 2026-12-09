@@ -797,4 +797,124 @@ describe('AssignmentStudio Component', () => {
       expect(chatBox.value).toBe('Please expand section 2');
     });
   });
+
+  it('supports full-page preview toggle (and Esc exit) plus per-message IDs and copy buttons for user and AI', async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true
+    });
+
+    global.fetch = vi.fn().mockImplementation(async (url) => {
+      if (url.includes('/api/llm/available-models')) {
+        return { ok: true, json: async () => mockModelsData };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          status: 'success',
+          session_id: 'asgn_fullpage_copy',
+          title: 'Speech & NLP Essay',
+          selected_model: 'gemini-3.8-flash',
+          problem_statement: 'Compare HMM and Transformer ASR.',
+          chat_history: [
+            { message_id: 'msg_u1111111', role: 'user', content: 'Compare HMM and Transformer ASR.' },
+            { message_id: 'msg_a2222222', role: 'assistant', content: 'Here is a proposed outline for your ASR study.' }
+          ],
+          draft_markdown: '# Speech & NLP Essay\n\nDetailed comparison.',
+          citations: [],
+          studio_status: 'drafting'
+        })
+      };
+    });
+
+    render(
+      <AssignmentStudio
+        courseName="Speech and NLP"
+        initialSessionId="asgn_fullpage_copy"
+        onClose={vi.fn()}
+        currentTheme={mockTheme}
+      />
+    );
+
+    // 1. Both user and AI messages show message IDs and copy buttons
+    const idBadges = await screen.findAllByTestId('chat-message-id');
+    expect(idBadges).toHaveLength(2);
+    expect(idBadges[0]).toHaveTextContent('#1 · msg_u1111111');
+    expect(idBadges[1]).toHaveTextContent('#2 · msg_a2222222');
+
+    // Click copy on user message and AI message
+    fireEvent.click(screen.getByRole('button', { name: /Copy user message 1/i }));
+    expect(writeTextMock).toHaveBeenCalledWith('Compare HMM and Transformer ASR.');
+
+    fireEvent.click(screen.getByRole('button', { name: /Copy AI message 2/i }));
+    expect(writeTextMock).toHaveBeenCalledWith('Here is a proposed outline for your ASR study.');
+
+    // Click ID badge copies the message ID
+    fireEvent.click(idBadges[1]);
+    expect(writeTextMock).toHaveBeenCalledWith('msg_a2222222');
+
+    // 2. Toggle Full Page Preview -> chat pane hides; Escape restores split view
+    expect(screen.getByTestId('studio-chat-pane')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Toggle full-page preview/i }));
+    expect(screen.queryByTestId('studio-chat-pane')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Toggle full-page preview/i })).toHaveTextContent(/Exit Full Page/i);
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.getByTestId('studio-chat-pane')).toBeInTheDocument();
+    });
+  });
+
+  it('appends delta user_message and assistant_message even when chat_history array is omitted', async () => {
+    global.fetch = vi.fn().mockImplementation(async (url) => {
+      if (url.includes('/api/llm/available-models')) {
+        return { ok: true, json: async () => mockModelsData };
+      }
+      if (url.includes('/chat')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'success',
+            reply: 'Delta reply content',
+            user_message: { message_id: 'msg_u99', role: 'user', content: 'Delta question?' },
+            assistant_message: { message_id: 'msg_a99', role: 'assistant', content: 'Delta reply content', response_time_ms: 42 }
+          })
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          status: 'success',
+          session_id: 'asgn_delta_test',
+          title: 'Delta Test',
+          selected_model: 'gemini-3.8-flash',
+          problem_statement: 'Initial prompt',
+          chat_history: [{ message_id: 'msg_init1', role: 'assistant', content: 'Welcome!' }],
+          draft_markdown: '# Draft\n\nExisting text.',
+          citations: [],
+          studio_status: 'drafting'
+        })
+      };
+    });
+
+    render(
+      <AssignmentStudio
+        courseName="Speech and NLP"
+        initialSessionId="asgn_delta_test"
+        onClose={vi.fn()}
+        currentTheme={mockTheme}
+      />
+    );
+
+    const chatBox = await screen.findByPlaceholderText(/Ask Co-Pilot to refine/i);
+    fireEvent.change(chatBox, { target: { value: 'Delta question?' } });
+    fireEvent.click(screen.getByRole('button', { name: /Send message to Studio Co-Pilot/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Delta reply content')).toBeInTheDocument();
+      expect(screen.getByText('#2 · msg_u99')).toBeInTheDocument();
+      expect(screen.getByText('#3 · msg_a99')).toBeInTheDocument();
+    });
+  });
 });

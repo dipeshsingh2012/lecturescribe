@@ -38,6 +38,8 @@ import {
   ShieldCheck,
   AlertTriangle,
   ExternalLink,
+  Maximize2,
+  Minimize2,
   X
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
@@ -121,6 +123,8 @@ export default function AssignmentStudio({
   });
   const [savingDraft, setSavingDraft] = useState(false);
   const [copiedDraft, setCopiedDraft] = useState(false);
+  const [copiedMsgKey, setCopiedMsgKey] = useState(null);
+  const [isFullPagePreview, setIsFullPagePreview] = useState(false);
   const [errorMsg, setErrorMsg] = useState(null);
 
   const chatBottomRef = useRef(null);
@@ -490,14 +494,24 @@ export default function AssignmentStudio({
 
       const data = await res.json();
       const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
-      const historyWithTime = Array.isArray(data.chat_history)
-        ? data.chat_history.map((m, i, arr) =>
-            i === arr.length - 1 && m.role === 'assistant' && !m.response_time_ms
-              ? { ...m, response_time_ms: elapsedMs }
-              : m
-          )
-        : [];
-      setChatHistory(historyWithTime);
+      if (data.assistant_message) {
+        const finalizedUserMsg = data.user_message || optimisticMessage;
+        const finalizedAiMsg = data.assistant_message.response_time_ms
+          ? data.assistant_message
+          : { ...data.assistant_message, response_time_ms: elapsedMs };
+        setChatHistory((prev) => [
+          ...prev.filter((m) => m !== optimisticMessage),
+          finalizedUserMsg,
+          finalizedAiMsg
+        ]);
+      } else if (Array.isArray(data.chat_history)) {
+        const historyWithTime = data.chat_history.map((m, i, arr) =>
+          i === arr.length - 1 && m.role === 'assistant' && !m.response_time_ms
+            ? { ...m, response_time_ms: elapsedMs }
+            : m
+        );
+        setChatHistory(historyWithTime);
+      }
       if (data.draft_markdown) {
         setDraftMarkdown(data.draft_markdown);
         latestDraftRef.current = data.draft_markdown;
@@ -678,6 +692,26 @@ export default function AssignmentStudio({
     setCopiedDraft(true);
     setTimeout(() => setCopiedDraft(false), 2000);
   };
+
+  const handleCopyText = (key, text) => {
+    navigator.clipboard?.writeText?.(text || '').catch(() => {});
+    setCopiedMsgKey(key);
+    setTimeout(() => {
+      setCopiedMsgKey((prev) => (prev === key ? null : prev));
+    }, 2000);
+  };
+
+  // Exit full-page preview on Escape key
+  useEffect(() => {
+    if (!isFullPagePreview) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setIsFullPagePreview(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFullPagePreview]);
 
   const [previewStyle, setPreviewStyle] = useState('auto'); // 'auto' | 'notebook' | 'paper'
 
@@ -1211,8 +1245,10 @@ export default function AssignmentStudio({
         </Alert>
       )}
       <Box sx={{ flex: 1, display: 'flex', flexDirection: { xs: 'column', md: 'row' }, overflow: { xs: 'auto', md: 'hidden' } }}>
-        {/* LEFT PANE: INTERACTIVE CO-PILOT (45%) */}
+        {/* LEFT PANE: INTERACTIVE CO-PILOT (45%, hidden in Full-Page Preview) */}
+        {!isFullPagePreview && (
         <Box
+          data-testid="studio-chat-pane"
           sx={{
             width: { xs: '100%', md: '45%' },
             borderRight: `1px solid ${palette.cardBorder}`,
@@ -1265,19 +1301,50 @@ export default function AssignmentStudio({
             )}
             {chatHistory.map((msg, idx) => {
               const isUser = msg.role === 'user';
+              const msgId = msg.message_id || msg.messageId || `msg_${idx + 1}`;
+              const displayId = `#${idx + 1} · ${msgId}`;
+              const copyContentKey = `content:${msgId}:${idx}`;
+              const copyIdKey = `id:${msgId}:${idx}`;
               return (
                 <Box
-                  key={idx}
+                  key={msg.message_id || idx}
                   sx={{
                     display: 'flex',
                     flexDirection: 'column',
                     alignItems: isUser ? 'flex-end' : 'flex-start'
                   }}
                 >
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 0.5, px: 1 }}>
-                    <Typography variant="caption" sx={{ color: palette.textSecondary }}>
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, mb: 0.5, px: 1, flexWrap: 'wrap' }}>
+                    <Typography variant="caption" sx={{ color: palette.textSecondary, fontWeight: 700 }}>
                       {isUser ? 'You' : 'Co-Pilot'}
                     </Typography>
+                    <Tooltip title={copiedMsgKey === copyIdKey ? 'Copied ID!' : 'Click to copy message ID'}>
+                      <Chip
+                        size="small"
+                        data-testid="chat-message-id"
+                        label={copiedMsgKey === copyIdKey ? `Copied ${msgId}` : displayId}
+                        onClick={() => handleCopyText(copyIdKey, msgId)}
+                        sx={{
+                          height: 18,
+                          fontSize: '0.65rem',
+                          fontFamily: 'Consolas, Monaco, monospace',
+                          bgcolor: 'rgba(15, 23, 42, 0.06)',
+                          color: palette.textSecondary,
+                          cursor: 'pointer'
+                        }}
+                      />
+                    </Tooltip>
+                    <Tooltip title={copiedMsgKey === copyContentKey ? 'Copied message!' : 'Copy message'}>
+                      <IconButton
+                        size="small"
+                        aria-label={`Copy ${isUser ? 'user' : 'AI'} message ${idx + 1}`}
+                        data-testid="copy-chat-message-btn"
+                        onClick={() => handleCopyText(copyContentKey, msg.content || '')}
+                        sx={{ p: 0.35, color: palette.textSecondary }}
+                      >
+                        {copiedMsgKey === copyContentKey ? <Check size={13} color="#059669" /> : <Copy size={13} />}
+                      </IconButton>
+                    </Tooltip>
                     {!isUser && (
                       <ResponseTimeBadge
                         model={msg.model || msg.model_used || selectedModel}
@@ -1400,9 +1467,19 @@ export default function AssignmentStudio({
             </Box>
           </Box>
         </Box>
+        )}
 
-        {/* RIGHT PANE: LIVE ACADEMIC DRAFT (55%) */}
-        <Box sx={{ width: { xs: '100%', md: '55%' }, display: 'flex', flexDirection: 'column', bgcolor: '#f8fafc', overflow: 'hidden' }}>
+        {/* RIGHT PANE: LIVE ACADEMIC DRAFT (55% split, or 100% in Full-Page Preview) */}
+        <Box
+          data-testid="studio-preview-pane"
+          sx={{
+            width: isFullPagePreview ? '100%' : { xs: '100%', md: '55%' },
+            display: 'flex',
+            flexDirection: 'column',
+            bgcolor: '#f8fafc',
+            overflow: 'hidden'
+          }}
+        >
           {/* Draft Toolbar */}
           <Box sx={{ p: 2, borderBottom: `1px solid ${palette.cardBorder}`, bgcolor: palette.cardBg, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
@@ -1459,6 +1536,25 @@ export default function AssignmentStudio({
               <Typography variant="caption" sx={{ color: palette.textSecondary }}>
                 {showNotebookView ? 'Markdown Cells • Python Code • .ipynb Export' : 'LaTeX Math ($...$) • Markdown Tables • Real-time Sync'}
               </Typography>
+              <Tooltip title={isFullPagePreview ? 'Exit full-page preview (Esc)' : 'Expand preview to full page'}>
+                <Button
+                  size="small"
+                  variant={isFullPagePreview ? 'contained' : 'outlined'}
+                  aria-label="Toggle full-page preview"
+                  onClick={() => setIsFullPagePreview((v) => !v)}
+                  startIcon={isFullPagePreview ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                  sx={{
+                    textTransform: 'none',
+                    fontSize: '0.74rem',
+                    fontWeight: 700,
+                    px: 1.25,
+                    py: 0.35,
+                    ...(isFullPagePreview ? { bgcolor: palette.primary } : { color: palette.textPrimary, borderColor: palette.cardBorder })
+                  }}
+                >
+                  {isFullPagePreview ? 'Exit Full Page' : 'Full Page'}
+                </Button>
+              </Tooltip>
             </Box>
           </Box>
 

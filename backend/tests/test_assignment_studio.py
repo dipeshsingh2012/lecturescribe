@@ -924,3 +924,140 @@ def test_prompts_forbid_course_name_and_verify_apa_references(monkeypatch):
 
     issues = _detect_structural_issues(apa_md, course_name="1.8 Introduction to Research")
     assert any(i["category"] == "course_self_reference" for i in issues)
+
+
+def test_session_knowledge_cached_across_turns_and_messages_have_ids(monkeypatch):
+    """start_studio_session caches course knowledge once and attaches message_id to both user and AI turns."""
+    import backend.assignment_studio_service as studio_svc
+
+    studio_svc._STUDIO_SESSION_CTX_CACHE.clear()
+    gather_calls = []
+
+    def fake_gather(course, query, user_email=None, top_cues=6):
+        gather_calls.append((course, top_cues))
+        return {
+            "cues": [],
+            "summaries": [],
+            "slides": [],
+            "citations": [{"video_title": "Lecture 1", "timestamp": "04:10"}],
+            "formatted_context": "### Course: Speech & NLP\nHMMs and Viterbi decoding.",
+        }
+
+    monkeypatch.setattr(studio_svc, "gather_course_knowledge", fake_gather)
+    monkeypatch.setattr(studio_svc, "_call_studio_llm", lambda **kw: "Great scope! Here is a proposed outline.")
+
+    started = studio_svc.start_studio_session(
+        course_name="Speech and NLP",
+        user_email="student@iiitdwd.ac.in",
+        role="student",
+        prompt="Compare HMMs and Transformers for ASR.",
+        title="ASR Comparison",
+    )
+    sid = started["session_id"]
+    assert len(gather_calls) == 1
+    assert gather_calls[0][1] == 12
+    assert len(started["chat_history"]) == 2
+    assert started["chat_history"][0]["message_id"].startswith("msg_")
+    assert started["chat_history"][1]["message_id"].startswith("msg_")
+
+    # Subsequent chat turn must reuse session cache (no second gather_course_knowledge call)
+    turn = studio_svc.studio_chat_turn(
+        session_id=sid,
+        course_name="Speech and NLP",
+        user_message="Let's focus on acoustic modeling first.",
+        user_email="student@iiitdwd.ac.in",
+    )
+    assert len(gather_calls) == 1
+    assert turn["chat_history"][-2]["message_id"].startswith("msg_")
+    assert turn["chat_history"][-1]["message_id"].startswith("msg_")
+
+
+def test_negation_safe_draft_intent_and_conceptual_qa_preserves_draft(monkeypatch):
+    """Negated phrases don't trigger drafting, and conceptual Q&A after a draft exists leaves draft untouched."""
+    import backend.assignment_studio_service as studio_svc
+
+    assert studio_svc.is_draft_generation_intent("Don't proceed with drafting yet, let's adjust section 2") is False
+    assert studio_svc.is_draft_generation_intent("Not ready to draft, wait to write until we add metrics") is False
+    assert studio_svc.is_draft_generation_intent("Looks good, generate the first draft") is True
+
+    original_draft = "# Existing Draft\n\n## Methodology\nWe minimize KL divergence."
+    sid = "asgn_qa_preserve_1"
+    monkeypatch.setattr(
+        db_manager,
+        "get_assignment_by_id",
+        lambda _id: {
+            "assignment_id": sid,
+            "course_name": "NLP-101",
+            "title": "KL Analysis",
+            "problem_statement": "Analyze KL divergence",
+            "draft_markdown": original_draft,
+            "chat_history": [],
+            "citations": [],
+            "status": "drafting",
+        },
+    )
+    monkeypatch.setattr(db_manager, "update_studio_session", lambda **kw: kw)
+    studio_svc._set_session_knowledge_cache(sid, {"formatted_context": "Lecture 2: KL divergence", "citations": []})
+    monkeypatch.setattr(studio_svc, "_call_studio_llm", lambda **kw: "KL divergence measures distributional shift.")
+
+    res = studio_svc.studio_chat_turn(
+        session_id=sid,
+        course_name="NLP-101",
+        user_message="Why did you use KL divergence here?",
+    )
+    assert res["draft_markdown"] == original_draft
+    assert "distributional shift" in res["reply"]
+
+
+def test_offline_fallback_sentinel_never_leaks_and_ai_cliche_linter(monkeypatch):
+    """Offline fallback sentinel is sanitized in start/discussion, cache invalidates cleanly, and AI-cliché linter flags overuse."""
+    import backend.assignment_studio_service as studio_svc
+    from backend.studio_verification_service import run_constraint_verifier
+
+    # 1. Offline fallback sentinel never leaks in start_studio_session
+    monkeypatch.setattr(studio_svc, "gather_course_knowledge", lambda *a, **kw: {"cues": [], "summaries": [], "slides": [], "citations": [], "formatted_context": "ctx"})
+    monkeypatch.setattr(studio_svc, "_call_studio_llm", lambda **kw: "__STUDIO_OFFLINE_FALLBACK__: raw sentinel")
+    started = studio_svc.start_studio_session(
+        course_name="AI-101",
+        user_email="student@iiitdwd.ac.in",
+        role="student",
+        prompt="Explain attention.",
+        title="Attention",
+    )
+    assert "__STUDIO_OFFLINE_FALLBACK__" not in started["chat_history"][1]["content"]
+
+    # 2. invalidate_course_static_knowledge clears cached entry
+    studio_svc._STUDIO_COURSE_STATIC_CACHE["ai-101"] = (9999999999.0, {"summaries": []})
+    studio_svc.invalidate_course_static_knowledge("AI 101")
+    assert "ai-101" not in studio_svc._STUDIO_COURSE_STATIC_CACHE
+
+    # 3. AI-cliché linter flags overuse
+    cliche_draft = (
+        "# Overview\n\nIn today's rapidly evolving world, we delve into a multifaceted, "
+        "comprehensive framework that plays a pivotal role in this tapestry."
+    )
+    issues = run_constraint_verifier(cliche_draft, chat_history=[])
+    assert any(i.get("type") == "ai_style_warning" for i in issues)
+
+
+def test_working_memory_preserves_turn_1_constraints_after_25_turns():
+    """Working memory keeps turn-1 constraints pinned even after 25+ turns while bounding recent window."""
+    from backend.assignment_studio_service import _format_working_memory_dialogue
+
+    long_history = [
+        {"role": "user", "content": "Strictly no python code and format in IEEE style for advisor Dr. Rao."},
+        {"role": "assistant", "content": "Understood, IEEE style with no Python code."},
+    ]
+    for i in range(24):
+        long_history.append({"role": "user", "content": f"Follow-up question {i}"})
+        long_history.append({"role": "assistant", "content": f"Answer {i} " + ("detail " * 80)})
+
+    wm = _format_working_memory_dialogue(long_history, recent_window=6)
+    assert "PINNED USER CONSTRAINTS" in wm
+    assert "no python code" in wm.lower()
+    assert "EARLIER CONVERSATION DIGEST" in wm
+    assert "RECENT VERBATIM DIALOGUE" in wm
+    assert "Follow-up question 23" in wm
+    assert len(wm) < 4000
+
+

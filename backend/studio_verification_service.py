@@ -574,12 +574,35 @@ def _run_llm_faithfulness_critic(
         return []
 
 
+_AI_CLICHE_PATTERNS = (
+    r"\bdelve\s+into\b",
+    r"\bit\s+is\s+worth\s+noting\b",
+    r"\bmultifaceted\b",
+    r"\bcomprehensive\s+framework\b",
+    r"\bplays?\s+a\s+pivotal\s+role\b",
+    r"\btapestry\b",
+    r"\bever-evolving\s+landscape\b",
+    r"\bin\s+today'?s\s+rapidly\b",
+)
+
+
 def run_constraint_verifier(
     draft_markdown: str,
     chat_history: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Deterministic check for cumulative negative student constraints (e.g., no code / no equations)."""
+    """Deterministic check for cumulative negative student constraints and AI-cliché prose patterns."""
     issues: List[Dict[str, Any]] = []
+    draft_text = draft_markdown or ""
+
+    # 1. AI-cliché style check (helps keep prose natural & publication-ready)
+    cliche_hits = [pat for pat in _AI_CLICHE_PATTERNS if re.search(pat, draft_text, flags=re.IGNORECASE)]
+    if len(cliche_hits) >= 3:
+        issues.append({
+            "type": "ai_style_warning",
+            "severity": "warning",
+            "message": f"Draft contains {len(cliche_hits)} formulaic AI-cliché phrases; consider rewriting in a more direct scholarly voice.",
+        })
+
     user_msgs = " ".join(
         str(m.get("content") or "")
         for m in (chat_history or [])
@@ -589,14 +612,14 @@ def run_constraint_verifier(
         return issues
 
     if re.search(r"\b(no|without|remove\s+all)\s+(python\s+)?code\b", user_msgs):
-        if re.search(r"```", draft_markdown or ""):
+        if re.search(r"```", draft_text):
             issues.append({
                 "type": "constraint_violation",
                 "severity": "error",
                 "message": "Draft still contains fenced code blocks despite user instruction requesting no code.",
             })
     if re.search(r"\b(no|without|remove\s+all)\s+(math|mathematical)\s+(formulas|equations)\b", user_msgs):
-        if re.search(r"\$\$[\s\S]+?\$\$", draft_markdown or ""):
+        if re.search(r"\$\$[\s\S]+?\$\$", draft_text):
             issues.append({
                 "type": "constraint_violation",
                 "severity": "error",

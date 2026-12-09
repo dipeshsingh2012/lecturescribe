@@ -277,6 +277,97 @@ def gather_course_knowledge(
     }
 
 
+_STUDIO_SESSION_CTX_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_STUDIO_SESSION_CTX_LOCK = threading.Lock()
+_STUDIO_SESSION_CTX_TTL_SECONDS = 7200  # 2 hours
+
+_STUDIO_COURSE_STATIC_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_STUDIO_COURSE_STATIC_LOCK = threading.Lock()
+_STUDIO_COURSE_STATIC_TTL_SECONDS = 3600  # 1 hour
+
+_ANTI_AI_STYLE_RULE = (
+    "NATURAL HUMAN ACADEMIC PROSE (CRITICAL): Write like a real domain researcher—NOT an AI assistant. "
+    "NEVER use cliché AI filler phrases ('delve into', 'in conclusion', 'it is worth noting', 'multifaceted', "
+    "'comprehensive framework', 'plays a pivotal role', 'tapestry', 'ever-evolving landscape', 'in today\\'s rapidly'). "
+    "Prefer continuous, well-argued scholarly paragraphs over repetitive bold-lead bullet-point dumps; vary sentence length "
+    "naturally; avoid overusing em-dashes (—); and use direct, precise domain terminology."
+)
+
+
+def _new_message_id() -> str:
+    """Generate a compact unique message identifier for user and assistant studio turns."""
+    return f"msg_{uuid.uuid4().hex[:8]}"
+
+
+def _is_offline_fallback(text: Optional[str]) -> bool:
+    return bool(text and str(text).strip().startswith("__STUDIO_OFFLINE_FALLBACK__:"))
+
+
+def invalidate_course_static_knowledge(course_name: str) -> None:
+    """Invalidate cached course-static summaries & slides (call on resource/summary writes)."""
+    slug = to_course_slug((course_name or "").strip())
+    if not slug:
+        return
+    with _STUDIO_COURSE_STATIC_LOCK:
+        _STUDIO_COURSE_STATIC_CACHE.pop(slug, None)
+    try:
+        from backend.redis_service import redis_cache
+        if redis_cache and getattr(redis_cache, "client", None):
+            redis_cache.client.delete(f"ls:studio_course_static:{slug}")
+    except Exception:
+        pass
+
+
+def _get_session_knowledge_cache(session_id: str) -> Optional[Dict[str, Any]]:
+    """Return cached session knowledge (in-memory -> Redis) to avoid redundant per-turn RAG."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+    now = time.monotonic()
+    with _STUDIO_SESSION_CTX_LOCK:
+        cached = _STUDIO_SESSION_CTX_CACHE.get(sid)
+        if cached and cached[0] > now:
+            return cached[1]
+    try:
+        from backend.redis_service import redis_cache
+        if redis_cache and getattr(redis_cache, "client", None):
+            raw = redis_cache.client.get(f"ls:studio_session_ctx:{sid}")
+            if raw:
+                parsed = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
+                if isinstance(parsed, dict) and parsed.get("formatted_context"):
+                    with _STUDIO_SESSION_CTX_LOCK:
+                        _STUDIO_SESSION_CTX_CACHE[sid] = (time.monotonic() + _STUDIO_SESSION_CTX_TTL_SECONDS, parsed)
+                    return parsed
+    except Exception:
+        pass
+    return None
+
+
+def _set_session_knowledge_cache(session_id: str, knowledge: Dict[str, Any]) -> None:
+    """Store fetched course knowledge for reuse across all turns in a studio session."""
+    sid = (session_id or "").strip()
+    if not sid or not isinstance(knowledge, dict):
+        return
+    payload = {
+        "formatted_context": str(knowledge.get("formatted_context") or ""),
+        "citations": list(knowledge.get("citations") or []),
+    }
+    if not payload["formatted_context"] and not payload["citations"]:
+        return
+    with _STUDIO_SESSION_CTX_LOCK:
+        _STUDIO_SESSION_CTX_CACHE[sid] = (time.monotonic() + _STUDIO_SESSION_CTX_TTL_SECONDS, payload)
+    try:
+        from backend.redis_service import redis_cache
+        if redis_cache and getattr(redis_cache, "client", None):
+            redis_cache.client.set(
+                f"ls:studio_session_ctx:{sid}",
+                json.dumps(payload),
+                ex=_STUDIO_SESSION_CTX_TTL_SECONDS,
+            )
+    except Exception:
+        pass
+
+
 # =====================================================================
 # 2. START STUDIO SESSION (STEP 1 & STEP 2: PROMPT + SCOPING)
 # =====================================================================
@@ -291,9 +382,9 @@ def start_studio_session(
 ) -> Dict[str, Any]:
     """
     Initialize a new Assignment Studio session.
-    1. Gathers initial course knowledge for the prompt.
-    2. Co-Pilot analyzes the prompt, identifies grounded lecture cues, proposes an outline, and asks scoping questions.
-    3. Persists session in database with status='discussing'.
+    1. Gathers initial course knowledge once (top_cues=12) and caches it for the session.
+    2. Co-Pilot analyzes the prompt, proposes an outline, and asks scoping questions.
+    3. Persists session in database with status='discussing' and per-message IDs.
     """
     clean_course = db_manager.resolve_course_canonical_name((course_name or "").strip())
     t_start = time.perf_counter()
@@ -307,8 +398,9 @@ def start_studio_session(
         f"role={clean_role} title='{auto_title}' model={model_name or 'auto'}"
     )
 
-    # Step 3 pre-fetch: Gather course knowledge
-    knowledge = gather_course_knowledge(clean_course, clean_prompt, user_email=clean_email)
+    # Fetch course knowledge once with broader top_cues and cache for the whole session
+    knowledge = gather_course_knowledge(clean_course, clean_prompt, user_email=clean_email, top_cues=12)
+    _set_session_knowledge_cache(session_id, knowledge)
     context_str = knowledge["formatted_context"]
     citations = knowledge["citations"]
 
@@ -317,22 +409,29 @@ def start_studio_session(
         f"A user ({clean_role}) has submitted an assignment problem statement, research topic, or essay prompt.\n\n"
         "YOUR OBJECTIVE IN THIS INITIAL DISCUSSION STEP:\n"
         "1. Warmly acknowledge and concisely synthesize what the problem statement/prompt requires.\n"
-        "2. Explicitly cite the specific lecture sessions, transcript timestamps, or course slide topics found in course knowledge that will ground this work.\n"
-        "3. Propose a clear, structured document outline (e.g., 1. Executive Summary / Problem Formulation, 2. Theoretical Framework & Derivations, 3. Comparative Analysis / Methodology, 4. Discussion & Implications).\n"
-        "4. Ask 2-3 focused scoping questions to calibrate the draft (e.g. theoretical vs empirical depth, preferred mathematical notation, specific lecture concepts to emphasize).\n"
+        "2. Connect the problem to relevant technical concepts and themes found in the course knowledge (do NOT promise internal video timestamps in the final document—the final draft will cite peer-reviewed literature).\n"
+        "3. Propose a clear, structured document outline tailored to the prompt.\n"
+        "4. Ask 2-3 focused scoping questions to calibrate the draft (e.g. theoretical vs empirical depth, preferred notation, target length or style).\n"
         "5. Conclude by letting the user know they can tweak this outline, answer the scoping questions, or say 'Generate First Draft' whenever they are ready to produce the full draft.\n\n"
-        "Tone: Scholarly, encouraging, and collaborative. Use clean markdown formatting."
+        "Tone: Scholarly, direct, and collaborative. Use clean markdown formatting."
     )
 
     user_prompt = (
         f"User Role: {clean_role.capitalize()}\n"
         f"Problem Statement / Prompt:\n{clean_prompt}\n\n"
         f"Grounded Course Context:\n{context_str}\n\n"
-        "Please provide your initial co-pilot analysis, course references, proposed outline, and scoping questions."
+        "Please provide your initial co-pilot analysis, relevant concepts, proposed outline, and scoping questions."
     )
 
     from backend.llm_audit import new_request_id
     req_id = new_request_id()
+    fallback_welcome = (
+        f"Welcome to the Assignment Studio for **{clean_course}**! I've ingested your prompt:\n\n"
+        f"> *\"{clean_prompt[:200]}...\"*\n\n"
+        "Based on our course materials, I will help you structure and synthesize a rigorous document. "
+        "Shall we proceed with a standard 4-part academic structure (Problem Formulation, Theoretical Analysis, Methodology, and Discussion), "
+        "or do you have specific sections in mind? You can reply with adjustments or say **'Generate First Draft'** to begin drafting."
+    )
     try:
         co_pilot_reply = _call_studio_llm(
             system_prompt=system_prompt,
@@ -343,15 +442,11 @@ def start_studio_session(
             request_id=req_id,
             course_name=clean_course,
         )
+        if _is_offline_fallback(co_pilot_reply):
+            co_pilot_reply = fallback_welcome
     except Exception as llm_err:
         logger.error(f"[Studio Start LLM Error]: {llm_err}")
-        co_pilot_reply = (
-            f"Welcome to the Assignment Studio for **{clean_course}**! I've ingested your prompt:\n\n"
-            f"> *\"{clean_prompt[:200]}...\"*\n\n"
-            f"Based on our course lectures and materials, I will help you research, structure, and synthesize a comprehensive document. "
-            "Shall we proceed with a standard 4-part academic structure (Problem Formulation, Theoretical Analysis, Methodology, and Discussion), "
-            "or do you have specific sections in mind? You can reply with adjustments or say **'Generate First Draft'** to begin drafting."
-        )
+        co_pilot_reply = fallback_welcome
 
     from backend.ai_metadata import resolve_model_display_name, utc_now_iso
     response_time_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
@@ -359,11 +454,13 @@ def start_studio_session(
     friendly_model = resolve_model_display_name(model_name) or model_name
     initial_chat = [
         {
+            "message_id": _new_message_id(),
             "role": "user",
             "content": clean_prompt,
             "timestamp": gen_at
         },
         {
+            "message_id": _new_message_id(),
             "role": "assistant",
             "content": co_pilot_reply,
             "model": friendly_model,
@@ -508,10 +605,18 @@ def create_blank_notebook_session(
 # =====================================================================
 
 def is_draft_generation_intent(message: str) -> bool:
-    """Detect if the user message signals readiness to produce the first draft."""
+    """Detect if the user message signals readiness to produce the first draft (negation-safe)."""
     if not message:
         return False
     lowered = message.lower().strip()
+
+    # Guard against negations or deferrals ("don't proceed yet", "not ready to draft", "before drafting")
+    negation_patterns = (
+        r"\b(don'?t|do\s+not|not\s+yet|not\s+ready|hold\s+off|wait\s+to|before\s+(we\s+)?(draft|drafting|generating|writing))\b",
+        r"\b(no\s+draft\s+yet|pause\s+drafting)\b",
+    )
+    if any(re.search(pat, lowered) for pat in negation_patterns):
+        return False
 
     # 1. Flexible regex patterns (handles "generate [the/a] [first] draft", "please draft [the] solution", etc.)
     regex_patterns = [
@@ -583,6 +688,80 @@ def _is_jupyter_notebook_request(
     return any(marker in combined for marker in notebook_markers)
 
 
+def _extract_pinned_constraints(chat_history: Optional[List[Dict[str, Any]]]) -> List[str]:
+    """Extract persistent user constraints from ALL earlier turns so turn-1 rules never fall off the window."""
+    if not chat_history:
+        return []
+    constraint_re = re.compile(
+        r"\b(no\s+(python\s+)?code|without\s+(python\s+)?code|remove\s+all\s+(python\s+)?code|"
+        r"no\s+(math|mathematical)\s+(formulas|equations)|without\s+(math|mathematical)\s+(formulas|equations)|"
+        r"ieee|acm|apa|mla|nature|word\s+limit|max\s+\d+\s+(words|pages)|"
+        r"mentor|advisor|supervisor|must\s+include|do\s+not\s+include|strictly|exclude|keep\s+it\s+concise)\b",
+        flags=re.IGNORECASE,
+    )
+    pinned: List[str] = []
+    seen: set = set()
+    for m in chat_history:
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        text = re.sub(r"\s+", " ", str(m.get("content") or "")).strip()
+        if not text or not constraint_re.search(text):
+            continue
+        snippet = text[:180] + ("..." if len(text) > 180 else "")
+        key = snippet.lower()
+        if key not in seen:
+            seen.add(key)
+            pinned.append(snippet)
+    return pinned[:8]
+
+
+def _format_working_memory_dialogue(
+    chat_history: Optional[List[Dict[str, Any]]],
+    recent_window: int = 6,
+) -> str:
+    """Build O(1)-bounded working memory: pinned constraints + compressed older turns + recent verbatim window."""
+    if not chat_history:
+        return "No previous dialogue."
+
+    sections: List[str] = []
+    pinned = _extract_pinned_constraints(chat_history)
+    if pinned:
+        sections.append("PINNED USER CONSTRAINTS (HONOR STRICTLY):\n" + "\n".join(f"- {p}" for p in pinned))
+
+    older = chat_history[:-recent_window] if len(chat_history) > recent_window else []
+    if older:
+        digest_lines: List[str] = []
+        total_chars = 0
+        for m in older:
+            if not isinstance(m, dict):
+                continue
+            role = "STUDENT" if m.get("role") == "user" else "CO-PILOT"
+            one_line = re.sub(r"\s+", " ", str(m.get("content") or "")).strip()[:120]
+            if not one_line:
+                continue
+            line = f"- {role}: {one_line}"
+            if total_chars + len(line) > 800:
+                break
+            digest_lines.append(line)
+            total_chars += len(line)
+        if digest_lines:
+            sections.append("EARLIER CONVERSATION DIGEST:\n" + "\n".join(digest_lines))
+
+    recent_lines: List[str] = []
+    for m in chat_history[-recent_window:]:
+        if not isinstance(m, dict):
+            continue
+        role = "STUDENT" if m.get("role") == "user" else "CO-PILOT"
+        content = (m.get("content") or "").strip()
+        if role == "CO-PILOT" and len(content) > 400:
+            content = content[:400] + "..."
+        recent_lines.append(f"{role}: {content}")
+    if recent_lines:
+        sections.append("RECENT VERBATIM DIALOGUE:\n" + "\n".join(recent_lines))
+
+    return "\n\n".join(sections) if sections else "No previous dialogue."
+
+
 def generate_first_draft(
     course_name: str,
     title: str,
@@ -623,7 +802,8 @@ def generate_first_draft(
             "4. Scholarly Literature & External Citations: All citations in the document and any '## References' section MUST cite authentic, peer-reviewed scientific literature from the Verified External Academic Literature Pool below or explicitly supplied user sources. NEVER invent papers, DOIs, authors, or years from memory, and NEVER cite internal course lecture video titles or timestamps (e.g. do NOT write '[Live session -3, 1:23:13]' or '[Lecture 4, 18:30]'). Every inline citation MUST appear in '## References' with its verified DOI/URL when available.\n"
             "5. Standalone Academic Framing (No Course Self-References): NEVER mention the course name, course code, curriculum/syllabus title (e.g. do NOT write 'Within the curriculum of ...', 'Grounded in the methodological frameworks of ...', 'in this course', or 'taught in course sessions') anywhere in the document unless the user explicitly asks to include it. Write as an independent, publication-grade work.\n"
             "6. Tables & Code: If comparing methods, architectures, or complexities, provide structured Markdown tables. If code is requested, provide clean, executable Python code blocks. If the student specifies no code, exclude all code.\n"
-            "7. Tone: Scholarly, authentic, objective, publication-grade. Output ONLY the complete document/solution content in markdown—never output a conversational confirmation or ask the user to say 'Generate First Draft'."
+            "7. Tone: Scholarly, authentic, objective, publication-grade. Output ONLY the complete document/solution content in markdown—never output a conversational confirmation or ask the user to say 'Generate First Draft'.\n"
+            f"8. {_ANTI_AI_STYLE_RULE}"
         )
 
     lit_context_str = ""
@@ -642,7 +822,7 @@ def generate_first_draft(
         except Exception as lit_err:
             logger.warning(f"[Studio Draft Literature Notice]: {lit_err}")
 
-    discussion_summary = "\n".join([f"{m['role'].upper()}: {m['content']}" for m in chat_history[-14:]])
+    discussion_summary = _format_working_memory_dialogue(chat_history, recent_window=6)
     format_instruction = (
         "Generate the complete, executable Jupyter Notebook solution as alternating Markdown cells and ```python code cells."
         if is_notebook
@@ -667,6 +847,8 @@ def generate_first_draft(
         preferred_model=model_name
     )
     clean_draft = draft.strip()
+    if _is_offline_fallback(clean_draft):
+        raise RuntimeError("LLM providers are temporarily unavailable. Please retry generating the draft shortly.")
     draft_ms = int(round((time.perf_counter() - t_draft) * 1000))
     logger.info(
         f"[Studio Draft] Completed first draft in {draft_ms}ms "
@@ -694,7 +876,8 @@ def refine_existing_draft(
         "2. PRESERVE VERIFIED ACADEMIC REFERENCES & EXCLUDE COURSE/LECTURE SELF-REFERENCES: Keep an authentic '## References' section citing verified peer-reviewed scientific literature (with DOIs/URLs where known) matching all inline citations in the text. NEVER invent unverified papers or DOIs, remove any internal course video/lecture timestamps (e.g. [Lecture 4, 18:30] or 'Live session -3'), and NEVER mention the course name, course code, or phrases like 'in this course' / 'taught in course sessions' inside the document text unless the user explicitly asks to include it.\n"
         "3. FULL DIALOGUE AWARENESS: Maintain full continuity with the conversation history. Understand references like 'you have not updated' or 'remove formulas' in the context of prior messages.\n"
         "4. RIGOROUS & POLISHED REVISION: Produce a publication-grade, well-organized markdown document reflecting all cumulative feedback.\n"
-        "4. OUTPUT FORMAT REQUIREMENTS:\n"
+        f"5. {_ANTI_AI_STYLE_RULE}\n"
+        "6. OUTPUT FORMAT REQUIREMENTS:\n"
         "   Structure your response into two distinct, clearly tagged sections:\n\n"
         "   <explanation>\n"
         "   A natural, conversational response to the student summarizing what was changed, what was added (e.g. mentor communication cadence), "
@@ -706,17 +889,8 @@ def refine_existing_draft(
         "   (Alternatively, if returning JSON, provide an object with 'explanation' and 'updated_draft' keys)."
     )
 
-    # Format dialogue history to provide complete context
-    dialogue_lines = []
-    if chat_history:
-        for m in chat_history[-16:]:
-            role = "STUDENT" if m.get("role") == "user" else "CO-PILOT"
-            content = (m.get("content") or "").strip()
-            # If a prior assistant response contains thousands of characters of raw draft, summarize to save tokens
-            if role == "CO-PILOT" and len(content) > 400:
-                content = content[:400] + "..."
-            dialogue_lines.append(f"{role}: {content}")
-    dialogue_history = "\n".join(dialogue_lines) if dialogue_lines else "No previous dialogue."
+    # Build bounded working-memory dialogue (pinned constraints + earlier digest + recent 6 turns)
+    dialogue_history = _format_working_memory_dialogue(chat_history, recent_window=6)
 
     user_prompt = (
         f"FULL CONVERSATION CONTEXT & CUMULATIVE CONSTRAINTS:\n"
@@ -820,6 +994,24 @@ def _is_scoping_placeholder_draft(draft_text: str) -> bool:
     return has_draft_prompt and not has_markdown_heading
 
 
+def _is_conceptual_question_only(message: str) -> bool:
+    """Return True if the user is asking a pure conceptual question rather than requesting a draft edit."""
+    lowered = (message or "").strip().lower()
+    if not lowered:
+        return False
+    edit_verbs = (
+        r"\b(change|revise|rewrite|update|edit|add|remove|delete|expand|shorten|fix|replace|"
+        r"polish|format|include|exclude|insert|reorganize|make\s+it|convert|turn\s+into|simplify|improve|refine)\b"
+    )
+    if re.search(edit_verbs, lowered):
+        return False
+    question_starts = (
+        "why ", "what ", "how ", "explain ", "can you explain", "could you explain",
+        "clarify ", "tell me ", "walk me through", "is there ", "does ", "do we ",
+    )
+    return lowered.endswith("?") or lowered.startswith(question_starts)
+
+
 def studio_chat_turn(
     session_id: str,
     course_name: str,
@@ -830,9 +1022,10 @@ def studio_chat_turn(
 ) -> Dict[str, Any]:
     """
     Handle one conversational turn in the Studio session.
-    Routes between:
+    Reuses session-cached course knowledge and routes between:
     - Step 3: Draft Generation (if requested)
-    - Step 4: Iterative Refinement (if draft exists)
+    - Step 4a: Pure Q&A about an existing draft (without rewriting the draft)
+    - Step 4b: Iterative Refinement (if draft exists and edit is requested)
     - Step 2: Ongoing Discussion & Scoping (if still in planning)
     """
     clean_msg = (user_message or "").strip()
@@ -855,9 +1048,18 @@ def studio_chat_turn(
         f"existing_draft_chars={len(current_draft)} model={active_model or 'auto'}"
     )
 
-    # Refresh course knowledge if needed
-    knowledge = gather_course_knowledge(cname, f"{problem_statement} {clean_msg}", user_email=user_email)
-    course_context = knowledge["formatted_context"]
+    # Reuse session-cached course knowledge; fetch once on cache miss
+    cached_know = _get_session_knowledge_cache(session_id)
+    if cached_know is not None:
+        course_context = cached_know.get("formatted_context") or ""
+        if not citations and cached_know.get("citations"):
+            citations = cached_know["citations"]
+    else:
+        knowledge = gather_course_knowledge(cname, f"{problem_statement} {clean_msg}", user_email=user_email, top_cues=12)
+        _set_session_knowledge_cache(session_id, knowledge)
+        course_context = knowledge["formatted_context"]
+        if knowledge["citations"]:
+            citations = knowledge["citations"]
     try:
         from backend.colab_kernel_service import get_dataset_schema_context
         ds_ctx = get_dataset_schema_context(session_id)
@@ -865,15 +1067,15 @@ def studio_chat_turn(
             course_context = f"{ds_ctx}\n\n{course_context}"
     except Exception:
         pass
-    if knowledge["citations"]:
-        citations = knowledge["citations"]
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    chat_history.append({
+    user_msg_obj = {
+        "message_id": _new_message_id(),
         "role": "user",
         "content": clean_msg,
         "timestamp": now_iso
-    })
+    }
+    chat_history.append(user_msg_obj)
 
     is_draft_request = (action == "generate_draft") or is_draft_generation_intent(clean_msg)
     is_explicit_regenerate = bool(
@@ -921,7 +1123,35 @@ def studio_chat_turn(
                 current_draft = new_draft
                 current_status = "drafting"
 
-        # Case B: Draft already exists -> User is refining it (Step 4)
+        # Case B1: Draft exists, user asks a pure conceptual/clarifying question -> answer in chat without rewriting draft
+        elif has_existing_draft and _is_conceptual_question_only(clean_msg):
+            logger.info(f"[Studio Chat] Answering conceptual Q&A without rewriting draft for {session_id}")
+            qa_system = (
+                f"You are the LectureScribe Assignment Studio Co-Pilot for {cname}. "
+                "The student is asking a clarifying or conceptual question about their current draft. "
+                "Answer directly, concisely, and accurately in chat without rewriting their document. "
+                "Let them know you can update the draft if they'd like any changes applied."
+            )
+            recent_history = _format_working_memory_dialogue(chat_history, recent_window=6)
+            ai_reply = _call_studio_llm(
+                system_prompt=qa_system,
+                user_prompt=(
+                    f"Current Draft (excerpt):\n{current_draft[:6000]}\n\n"
+                    f"Working Memory:\n{recent_history}\n\n"
+                    f"Course Context:\n{course_context[:3000]}\n\n"
+                    f"Student Question:\n{clean_msg}"
+                ),
+                task_type=TaskType.ASSIGNMENT,
+                max_tokens=1000,
+                preferred_model=active_model,
+                request_id=req_id,
+                course_name=cname,
+            )
+            if _is_offline_fallback(ai_reply):
+                ai_reply = "LLM providers are temporarily unavailable. Your draft was preserved—please try asking again shortly."
+            current_status = current_status if current_status in ("drafting", "refining", "completed") else "drafting"
+
+        # Case B2: Draft already exists -> User is refining it (Step 4)
         elif current_draft.strip():
             logger.info(f"[Studio Chat] Refining existing draft for {session_id} using model {active_model}")
             updated_draft, explanation = refine_existing_draft(
@@ -945,16 +1175,18 @@ def studio_chat_turn(
                 "Keep the discussion focused, collaborative, and grounded in course concepts. "
                 "Remind the user they can say 'Generate First Draft' at any time."
             )
-            recent_history = "\n".join([f"{m['role'].upper()}: {m['content']}" for m in chat_history[-14:]])
+            recent_history = _format_working_memory_dialogue(chat_history, recent_window=6)
             ai_reply = _call_studio_llm(
                 system_prompt=system_prompt,
-                user_prompt=f"Recent Conversation:\n{recent_history}\n\nCourse Context:\n{course_context}\n\nRespond to the user's latest message:",
+                user_prompt=f"Working Memory:\n{recent_history}\n\nCourse Context:\n{course_context}\n\nRespond to the user's latest message:",
                 task_type=TaskType.ASSIGNMENT,
                 max_tokens=1000,
                 preferred_model=active_model,
                 request_id=req_id,
                 course_name=cname,
             )
+            if _is_offline_fallback(ai_reply):
+                ai_reply = "LLM providers are temporarily unavailable. Please try sending your message again shortly."
             current_status = "discussing"
     except Exception as llm_err:
         logger.error(f"[Studio Chat Turn Error]: {llm_err}")
@@ -965,7 +1197,8 @@ def studio_chat_turn(
     response_time_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
     gen_at = utc_now_iso()
     friendly_model = resolve_model_display_name(active_model) or active_model
-    chat_history.append({
+    assistant_msg_obj = {
+        "message_id": _new_message_id(),
         "role": "assistant",
         "content": ai_reply,
         "model": friendly_model,
@@ -974,7 +1207,8 @@ def studio_chat_turn(
         "request_id": req_id,
         "generated_at": gen_at,
         "timestamp": gen_at
-    })
+    }
+    chat_history.append(assistant_msg_obj)
 
     updated_record = db_manager.update_studio_session(
         assignment_id=session_id,
@@ -993,6 +1227,8 @@ def studio_chat_turn(
         "status": "success",
         "session_id": session_id,
         "reply": ai_reply,
+        "user_message": user_msg_obj,
+        "assistant_message": assistant_msg_obj,
         "chat_history": chat_history,
         "draft_markdown": current_draft,
         "citations": citations,
@@ -1315,14 +1551,15 @@ def render_academic_document_to_html(
         .section-h3 {{
             font-size: 11.5pt;
             font-weight: bold;
-            color: #1e40af;
+            color: #1e293b;
             margin-top: 15px;
             margin-bottom: 6px;
             page-break-after: avoid;
         }}
         .section-h4 {{
-            font-size: 11pt;
+            font-size: 10.5pt;
             font-weight: bold;
+            font-style: italic;
             color: #334155;
             margin-top: 12px;
             margin-bottom: 4px;
@@ -1332,6 +1569,8 @@ def render_academic_document_to_html(
             margin-top: 0;
             margin-bottom: 10px;
             text-align: justify;
+            line-height: 1.55;
+            hyphens: auto;
         }}
         .academic-list {{
             margin: 6px 0 12px 0;

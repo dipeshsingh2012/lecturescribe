@@ -454,6 +454,9 @@ def get_podcast_metadata(
         data["gcs_folder"] = folder
         data["gcs_signed_url"] = signed_url
         data["audio_url"] = signed_url
+        data["cached"] = True
+        if not data.get("generated_at") and data.get("created_at"):
+            data["generated_at"] = data["created_at"]
         return data
     except Exception as e:
         print(f"[PodcastService GCS Warning] {e}")
@@ -494,6 +497,9 @@ def create_or_refresh_podcast(
         audio_bytes = synthesize_speech_google(script)
         response_time_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
 
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        from backend.ai_metadata import resolve_model_display_name
+        podcast_model = resolve_model_display_name(os.getenv("PODCAST_SLM_MODEL", "gemini-flash-lite-latest"))
         metadata = {
             "exists": True,
             "video_id": clean_vid,
@@ -501,8 +507,11 @@ def create_or_refresh_podcast(
             "title": title,
             "script": script,
             "file_size": len(audio_bytes),
+            "model": podcast_model,
             "response_time_ms": response_time_ms,
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "generated_at": now_iso,
+            "created_at": now_iso,
+            "cached": False,
             "status": "ready"
         }
 

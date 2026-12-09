@@ -238,6 +238,52 @@ export const formatResponseTime = (ms) => {
   return `${mins}m ${secs}s`;
 };
 
+const _NON_MODEL_SENTINELS = new Set(['', 'cached', 'cache', 'unknown', 'none', 'null']);
+const _MODEL_ACRONYMS = { gpt: 'GPT', oss: 'OSS', llm: 'LLM', ai: 'AI', slm: 'SLM' };
+
+export const formatModelDisplayName = (rawModel) => {
+  if (!rawModel || typeof rawModel !== 'string') return null;
+  const trimmed = rawModel.trim();
+  if (_NON_MODEL_SENTINELS.has(trimmed.toLowerCase())) return null;
+  const clean = trimmed.toLowerCase().startsWith('models/') ? trimmed.slice(7) : trimmed;
+  if (clean.includes(' ')) return clean;
+  return clean
+    .replace(/[/_-]+/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((part) => {
+      const low = part.toLowerCase();
+      if (_MODEL_ACRONYMS[low]) return _MODEL_ACRONYMS[low];
+      if (/^\d+(?:\.\d+)?b$/i.test(part)) return part.toUpperCase();
+      if (/\d/.test(part)) return part;
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    })
+    .join(' ');
+};
+
+export const formatLocalTimestamp = (isoOrDate) => {
+  if (!isoOrDate) return null;
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return null;
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit'
+    }).format(d);
+  } catch {
+    return d.toLocaleString();
+  }
+};
+
+export const formatFullTimestampTooltip = (isoOrDate) => {
+  if (!isoOrDate) return null;
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString();
+};
+
 const CTRL_B_LATEX_RE = /\x08(ackepsilon|ackprime|acksim|acksimeq|ackslash|arwedge|ar|ecause|egin|etween|eta|eth|fseries|f|igsqcup|igtriangledown|igtriangleup|igodot|igoplus|igotimes|iguplus|igvee|igwedge|igcap|igcup|iggl|iggm|iggr|igg|igl|igm|igr|ig|inom|lacktriangleleft|lacktriangleright|lacktriangledown|lacktriangle|lacklozenge|lacksquare|mod|m|oldsymbol|old|owtie|ot|oxminus|oxplus|oxtimes|oxdot|oxed|ox|reve|ullet|umpeq)(?![a-zA-Z])/g;
 const CTRL_F_LATEX_RE = /\x0c(allingdotseq|orall|rac|rown|box|lat)(?![a-zA-Z])/g;
 const CTRL_N_LATEX_RE = /\x0a(Leftrightarrow|leftrightarrow|trianglelefteq|trianglerighteq|shortparallel|ntriangleleft|triangleleft|triangleright|nsubseteqq|nsupseteqq|subseteqq|supseteqq|Leftarrow|leftarrow|Rightarrow|rightarrow|ewcommand|leqslant|shortmid|subseteq|supseteq|atural|earrow|oindent|olimits|onumber|preceq|succeq|VDash|Vdash|vDash|vdash|warrow|abla|leqq|otin|prec|succ|gtr|leq|mid|orm|sim|eg|eq|ot)(?![a-zA-Z])/g;

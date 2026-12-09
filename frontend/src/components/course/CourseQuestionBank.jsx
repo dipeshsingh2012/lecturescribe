@@ -37,6 +37,7 @@ export default function CourseQuestionBank({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [lastAiResponseTimeMs, setLastAiResponseTimeMs] = useState(null);
+  const [lastAiMeta, setLastAiMeta] = useState(null);
 
   // Taxonomy filters
   const [filterDifficulty, setFilterDifficulty] = useState('all');
@@ -108,9 +109,13 @@ export default function CourseQuestionBank({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'AI generation failed');
-      setLastAiResponseTimeMs(
-        data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0))
-      );
+      const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+      setLastAiResponseTimeMs(elapsedMs);
+      setLastAiMeta({
+        model: data.model || 'Heuristic',
+        generated_at: data.generated_at || new Date().toISOString(),
+        response_time_ms: elapsedMs
+      });
       setNotice(`Generated ${data.generated_count || (data.questions || []).length} Bloom-tagged questions into the bank!`);
       fetchBank();
     } catch (err) {
@@ -391,7 +396,11 @@ export default function CourseQuestionBank({
             <Typography variant="body2" sx={{ color: '#10b981', fontWeight: 600 }}>
               {notice}
             </Typography>
-            <ResponseTimeBadge ms={lastAiResponseTimeMs} />
+            <ResponseTimeBadge
+              model={lastAiMeta?.model}
+              generatedAt={lastAiMeta?.generated_at}
+              ms={lastAiResponseTimeMs}
+            />
           </Box>
         )}
         {error && (

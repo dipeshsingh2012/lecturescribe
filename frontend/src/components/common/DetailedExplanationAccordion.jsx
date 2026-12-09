@@ -11,7 +11,7 @@ import {
 } from '@mui/material';
 import { BookOpen, ChevronDown } from 'lucide-react';
 import MarkdownWithTimestamps from './MarkdownWithTimestamps';
-import ResponseTimeBadge from './ResponseTimeBadge';
+import AIResponseMetaBadge from './AIResponseMetaBadge';
 
 /**
  * Shared expandable Detailed Explanation accordion used across LectureQuiz and CourseQuiz.
@@ -23,6 +23,10 @@ export default function DetailedExplanationAccordion({
   loading = false,
   explanationText = '',
   responseTimeMs = null,
+  model = null,
+  generatedAt = null,
+  cached = false,
+  requestId = null,
   loadingMessage = 'Generating detailed explanation...',
   emptyMessage = 'Click to generate a comprehensive explanation.',
   onTimestampClick,
@@ -84,7 +88,13 @@ export default function DetailedExplanationAccordion({
                   color: '#10b981'
                 }}
               />
-              <ResponseTimeBadge ms={responseTimeMs} />
+              <AIResponseMetaBadge
+                model={model}
+                generatedAt={generatedAt}
+                responseTimeMs={responseTimeMs}
+                cached={cached}
+                requestId={requestId}
+              />
             </>
           )}
         </Box>

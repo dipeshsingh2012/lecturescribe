@@ -160,7 +160,8 @@ class RedisCacheService:
         key = self.make_query_key(video_id, query, model_id)
         ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl
         try:
-            # Create a serializable clone
+            # Create a serializable clone preserving original AI generation metadata
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             payload = {
                 "answer": data.get("answer", ""),
                 "citations": data.get("citations", []),
@@ -171,7 +172,10 @@ class RedisCacheService:
                 "video_id": data.get("video_id", video_id),
                 "submission_text": data.get("submission_text", ""),
                 "submission_word_count": data.get("submission_word_count", 0),
-                "cached_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                "response_time_ms": data.get("response_time_ms"),
+                "generated_at": data.get("generated_at") or now_iso,
+                "request_id": data.get("request_id"),
+                "cached_at": now_iso,
             }
             val_str = json.dumps(payload)
             if ttl and ttl > 0:

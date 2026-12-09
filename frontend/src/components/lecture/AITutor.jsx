@@ -759,21 +759,13 @@ export default function AITutor({
                       <span>Delete</span>
                     </button>
 
-                    {msg.model && (
-                      <span style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '4px',
-                        background: 'var(--highlight-bg)',
-                        color: 'var(--theme-primary)',
-                        padding: '2px 8px',
-                        borderRadius: '10px',
-                        fontWeight: 600
-                      }}>
-                        <Zap size={10} /> {msg.model}
-                      </span>
-                    )}
-                    <ResponseTimeBadge ms={msg.response_time_ms || msg.responseTimeMs} />
+                    <ResponseTimeBadge
+                      model={msg.model}
+                      generatedAt={msg.generated_at || msg.created_at || msg.timestamp}
+                      ms={msg.response_time_ms || msg.responseTimeMs}
+                      cached={Boolean(msg.cached)}
+                      requestId={msg.request_id || msg.requestId}
+                    />
                     {msg.web_sources && msg.web_sources.length > 0 && (
                       <span style={{
                         display: 'inline-flex',

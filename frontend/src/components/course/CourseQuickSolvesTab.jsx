@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { API_BASE } from '../../utils/constants';
 import { formatRelativeTime } from '../../utils/formatters';
+import AIResponseMetaBadge from '../common/AIResponseMetaBadge';
 import MarkdownWithTimestamps from '../common/MarkdownWithTimestamps';
 
 export default function CourseQuickSolvesTab({
@@ -351,12 +352,11 @@ export default function CourseQuickSolvesTab({
                           color: currentTheme?.palette?.primary || '#3b82f6'
                         }}
                       />
-                      <Typography
-                        variant="caption"
-                        sx={{ color: currentTheme?.palette?.textSecondary || '#94a3b8' }}
-                      >
-                        {formatRelativeTime(item.created_at)}
-                      </Typography>
+                      <AIResponseMetaBadge
+                        model={item.model}
+                        generatedAt={item.generated_at || item.created_at}
+                        responseTimeMs={item.response_time_ms || (item.execution_time_sec ? Math.round(item.execution_time_sec * 1000) : null)}
+                      />
                     </Box>
 
                     <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>

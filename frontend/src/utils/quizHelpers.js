@@ -8,6 +8,7 @@ export async function requestDetailedQuizExplanation({
   setExplanationLoading,
   setDetailedExplanations,
   setExplanationResponseTimes,
+  setExplanationMeta,
   logLabel = 'Failed to fetch detailed explanation:'
 }) {
   const loadingKey = `${questionId}`;
@@ -34,10 +35,22 @@ export async function requestDetailedQuizExplanation({
       ...prev,
       [questionId]: data.detailed_explanation
     }));
-    if (elapsedMs) {
+    if (elapsedMs && setExplanationResponseTimes) {
       setExplanationResponseTimes(prev => ({
         ...prev,
         [questionId]: elapsedMs
+      }));
+    }
+    if (setExplanationMeta) {
+      setExplanationMeta(prev => ({
+        ...prev,
+        [questionId]: {
+          model: data.model || null,
+          generated_at: data.generated_at || (!data.cached ? new Date().toISOString() : null),
+          response_time_ms: elapsedMs,
+          cached: Boolean(data.cached),
+          request_id: data.request_id || null
+        }
       }));
     }
   } catch (err) {

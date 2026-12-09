@@ -65,6 +65,7 @@ export default function CourseQuiz({
   currentTheme,
   detailedExplanations = {},
   explanationResponseTimes = {},
+  explanationMeta = {},
   quizResponseTimeMs = null,
   explanationLoading = {},
   expandedExplanation = {},
@@ -512,6 +513,10 @@ export default function CourseQuiz({
           onUpdateSettings={updateQuizSettings || setQuizSettings}
           handleBackToOverview={handleBackToOverview}
           responseTimeMs={quizData?.response_time_ms ?? quizData?.responseTimeMs ?? quizResponseTimeMs}
+          model={quizData?.model}
+          generatedAt={quizData?.generated_at || quizData?.created_at}
+          cached={Boolean(quizData?.cached)}
+          requestId={quizData?.request_id || quizData?.requestId}
           themeStyles={themeStyles}
         />
       </Box>
@@ -763,7 +768,14 @@ export default function CourseQuiz({
                 }}
               />
             )}
-            <ResponseTimeBadge ms={quizData?.response_time_ms ?? quizData?.responseTimeMs ?? quizResponseTimeMs} size="sm" />
+            <ResponseTimeBadge
+              model={quizData?.model}
+              generatedAt={quizData?.generated_at || quizData?.created_at}
+              ms={quizData?.response_time_ms ?? quizData?.responseTimeMs ?? quizResponseTimeMs}
+              cached={Boolean(quizData?.cached)}
+              requestId={quizData?.request_id || quizData?.requestId}
+              size="sm"
+            />
           </Box>
           <Typography variant="caption" sx={{ color: textSecondary }}>
             Question {currentIdx + 1} of {totalQuestions} • {answeredCount} marked • {totalQuestions - answeredCount} remaining
@@ -1206,7 +1218,11 @@ export default function CourseQuiz({
                 title="Detailed AI Explanation"
                 loading={explanationLoading[currentQ.id]}
                 explanationText={detailedExplanations[currentQ.id]}
-                responseTimeMs={explanationResponseTimes[currentQ.id]}
+                responseTimeMs={explanationMeta[currentQ.id]?.response_time_ms ?? explanationResponseTimes[currentQ.id]}
+                model={explanationMeta[currentQ.id]?.model}
+                generatedAt={explanationMeta[currentQ.id]?.generated_at}
+                cached={Boolean(explanationMeta[currentQ.id]?.cached)}
+                requestId={explanationMeta[currentQ.id]?.request_id}
                 loadingMessage="Generating detailed explanation with cross-lecture context and transcript proofs..."
                 emptyMessage="Click to generate a comprehensive explanation using lecture transcript, cross-lecture context, and academic formulas."
                 onTimestampClick={(ts) => handleSelectLecture && handleSelectLecture(currentQ.lecture_id, courseName, ts)}

@@ -13,6 +13,7 @@ export default function useLectureQuiz(activeData, userEmail = null) {
   const [selectedAnswers, setSelectedAnswers] = useState({});
   const [detailedExplanations, setDetailedExplanations] = useState({});
   const [explanationResponseTimes, setExplanationResponseTimes] = useState({});
+  const [explanationMeta, setExplanationMeta] = useState({});
   const [explanationLoading, setExplanationLoading] = useState({});
 
   const lastVidRef = useRef(videoId);
@@ -156,6 +157,7 @@ export default function useLectureQuiz(activeData, userEmail = null) {
     setSelectedAnswers({});
     setDetailedExplanations({});
     setExplanationResponseTimes({});
+    setExplanationMeta({});
     if (videoId) {
       const delEmail = email ? `?email=${encodeURIComponent(email)}` : '';
       fetch(`${API_BASE}/api/lecture/${videoId}/quiz/answers${delEmail}`, {
@@ -183,6 +185,7 @@ export default function useLectureQuiz(activeData, userEmail = null) {
       setExplanationLoading,
       setDetailedExplanations,
       setExplanationResponseTimes,
+      setExplanationMeta,
       logLabel: 'Failed to fetch detailed explanation:'
     });
   }, [videoId, email]);
@@ -213,6 +216,7 @@ export default function useLectureQuiz(activeData, userEmail = null) {
     resetQuiz,
     detailedExplanations,
     explanationResponseTimes,
+    explanationMeta,
     explanationLoading,
     fetchDetailedExplanation
   };

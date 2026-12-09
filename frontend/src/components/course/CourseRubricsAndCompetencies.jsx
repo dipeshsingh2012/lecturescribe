@@ -35,7 +35,9 @@ export default function CourseRubricsAndCompetencies({
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [rubricResponseTimeMs, setRubricResponseTimeMs] = useState(null);
+  const [rubricMeta, setRubricMeta] = useState(null);
   const [compResponseTimeMs, setCompResponseTimeMs] = useState(null);
+  const [compMeta, setCompMeta] = useState(null);
 
   // Interactive 2D Rubric cell selection state: { [rubricId_criterionId]: points }
   const [selectedCells, setSelectedCells] = useState({});
@@ -93,9 +95,13 @@ export default function CourseRubricsAndCompetencies({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed to generate rubric');
-      setRubricResponseTimeMs(
-        data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0))
-      );
+      const rubMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+      setRubricResponseTimeMs(rubMs);
+      setRubricMeta({
+        model: data.model || 'Heuristic',
+        generated_at: data.generated_at || new Date().toISOString(),
+        response_time_ms: rubMs
+      });
       setNotice(`Generated 2D Grading Rubric: "${data.rubric?.title}"!`);
       fetchAll();
     } catch (err) {
@@ -116,9 +122,13 @@ export default function CourseRubricsAndCompetencies({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed to extract competencies');
-      setCompResponseTimeMs(
-        data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0))
-      );
+      const compMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+      setCompResponseTimeMs(compMs);
+      setCompMeta({
+        model: data.model || 'Heuristic',
+        generated_at: data.generated_at || new Date().toISOString(),
+        response_time_ms: compMs
+      });
       setNotice(`Extracted ${data.count || (data.competencies || []).length} Course Learning Outcomes!`);
       fetchAll();
     } catch (err) {
@@ -181,7 +191,11 @@ export default function CourseRubricsAndCompetencies({
           </Box>
 
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-            <ResponseTimeBadge ms={rubricResponseTimeMs} />
+            <ResponseTimeBadge
+              model={rubricMeta?.model}
+              generatedAt={rubricMeta?.generated_at}
+              ms={rubricResponseTimeMs}
+            />
             {isTutor && (
               <Button
                 variant="contained"
@@ -337,7 +351,11 @@ export default function CourseRubricsAndCompetencies({
 
           {isTutor && (
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-              <ResponseTimeBadge ms={compResponseTimeMs} />
+              <ResponseTimeBadge
+                model={compMeta?.model}
+                generatedAt={compMeta?.generated_at}
+                ms={compResponseTimeMs}
+              />
               <Button
                 variant="outlined"
                 size="small"

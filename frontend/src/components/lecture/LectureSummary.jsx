@@ -596,7 +596,13 @@ export default function LectureSummary({
             </span>
           )}
 
-          <ResponseTimeBadge ms={currentSummary?.responseTimeMs ?? currentSummary?.response_time_ms ?? currentSummaryResponseTimeMs} />
+          <ResponseTimeBadge
+            model={currentSummary?.model}
+            generatedAt={currentSummary?.generated_at || currentSummary?.updatedAt || currentSummary?.createdAt}
+            ms={currentSummary?.responseTimeMs ?? currentSummary?.response_time_ms ?? currentSummaryResponseTimeMs}
+            cached={Boolean(currentSummary?.cached)}
+            requestId={currentSummary?.request_id || currentSummary?.requestId}
+          />
 
           {currentSummary && (
             <button

@@ -107,6 +107,7 @@ export default function CourseLibrary({
   const [webSearchLoading, setWebSearchLoading] = useState(false);
   const [extractSuccessMsg, setExtractSuccessMsg] = useState('');
   const [extractResponseTimeMs, setExtractResponseTimeMs] = useState(null);
+  const [extractMeta, setExtractMeta] = useState(null);
   const [activeReaderBook, setActiveReaderBook] = useState(null);
   const [refreshingReadingId, setRefreshingReadingId] = useState(null);
 
@@ -116,6 +117,7 @@ export default function CourseLibrary({
   const [scanningLinks, setScanningLinks] = useState(false);
   const [linksScanMsg, setLinksScanMsg] = useState('');
   const [linksScanTimeMs, setLinksScanTimeMs] = useState(null);
+  const [linksScanMeta, setLinksScanMeta] = useState(null);
   const [linkCategoryFilter, setLinkCategoryFilter] = useState('all');
   const [linkGroupBy, setLinkGroupBy] = useState('category'); // 'category' | 'source' | 'flat'
   const [linkSearchQuery, setLinkSearchQuery] = useState('');
@@ -242,6 +244,12 @@ export default function CourseLibrary({
         }
         if (typeof data?.response_time_ms === 'number') {
           setLinksScanTimeMs(data.response_time_ms);
+          setLinksScanMeta({
+            model: data.model || null,
+            generated_at: data.generated_at || new Date().toISOString(),
+            response_time_ms: data.response_time_ms,
+            request_id: data.request_id || null
+          });
         }
         const added = data?.newly_extracted_count || 0;
         const total = data?.count || 0;
@@ -293,9 +301,14 @@ export default function CourseLibrary({
     const res = await triggerExtractReadings(exactCourseSlug || courseDisplayName, regenerate);
     if (res && res.status === 'success') {
       const added = res.newly_extracted_count || 0;
-      setExtractResponseTimeMs(
-        res.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0))
-      );
+      const extractMs = res.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+      setExtractResponseTimeMs(extractMs);
+      setExtractMeta({
+        model: res.model || null,
+        generated_at: res.generated_at || new Date().toISOString(),
+        response_time_ms: extractMs,
+        request_id: res.request_id || null
+      });
       setExtractSuccessMsg(
         regenerate
           ? `Regeneration complete! Extracted and verified ${res.count || 0} books afresh.`
@@ -776,7 +789,12 @@ export default function CourseLibrary({
             <Typography variant="body2" sx={{ fontWeight: 600 }}>
               {extractSuccessMsg}
             </Typography>
-            <ResponseTimeBadge ms={extractResponseTimeMs} />
+            <ResponseTimeBadge
+              model={extractMeta?.model}
+              generatedAt={extractMeta?.generated_at}
+              ms={extractResponseTimeMs}
+              requestId={extractMeta?.request_id}
+            />
           </Paper>
         )}
 
@@ -1397,7 +1415,14 @@ export default function CourseLibrary({
                 {linksScanMsg}
               </Typography>
             </Box>
-            {linksScanTimeMs !== null && <ResponseTimeBadge ms={linksScanTimeMs} />}
+            {linksScanTimeMs !== null && (
+              <ResponseTimeBadge
+                model={linksScanMeta?.model}
+                generatedAt={linksScanMeta?.generated_at}
+                ms={linksScanTimeMs}
+                requestId={linksScanMeta?.request_id}
+              />
+            )}
           </Paper>
         )}
 

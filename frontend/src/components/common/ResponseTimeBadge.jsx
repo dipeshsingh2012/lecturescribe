@@ -1,14 +1,37 @@
 import React from 'react';
 import { Clock } from 'lucide-react';
 import { formatResponseTime } from '../../utils/formatters';
+import AIResponseMetaBadge from './AIResponseMetaBadge';
 
 export default function ResponseTimeBadge({
   ms,
+  model = null,
+  generatedAt = null,
+  timestamp = null,
+  cached = false,
+  requestId = null,
   prefix = '',
   size = 'xs',
   className = '',
   style = {}
 }) {
+  if (model || generatedAt || timestamp || cached || requestId) {
+    return (
+      <AIResponseMetaBadge
+        model={model}
+        generatedAt={generatedAt}
+        timestamp={timestamp}
+        responseTimeMs={ms}
+        cached={cached}
+        requestId={requestId}
+        prefix={prefix}
+        size={size}
+        className={className}
+        style={style}
+      />
+    );
+  }
+
   const formatted = formatResponseTime(ms);
   if (!formatted) return null;
 

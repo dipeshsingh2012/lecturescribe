@@ -2153,7 +2153,10 @@ class Llama3PineconeRAGStore:
                     except Exception as dbe:
                         print(f"⚠️ [Course Tutor Stream Save Error]: {dbe}")
 
-                    yield f"data: {json.dumps({'type': 'done', 'model': chosen_model, 'response_time_ms': elapsed_ms, 'citations': final_citations})}\n\n"
+                    from backend.ai_metadata import resolve_model_display_name, utc_now_iso
+                    friendly_model = resolve_model_display_name(chosen_model) or chosen_model
+                    gen_at = utc_now_iso()
+                    yield f"data: {json.dumps({'type': 'done', 'model': friendly_model, 'response_time_ms': elapsed_ms, 'generated_at': gen_at, 'citations': final_citations})}\n\n"
                     yield "data: [DONE]\n\n"
                     return
 
@@ -2168,10 +2171,12 @@ class Llama3PineconeRAGStore:
                 sync_res = self.query_course_rag(query, cname, user_email=user_email, chat_history=chat_history)
                 reply = sync_res.get("reply", "")
                 cits = sync_res.get("citations", final_citations)
-                mod = sync_res.get("model", "Academic Course Tutor")
+                from backend.ai_metadata import resolve_model_display_name, utc_now_iso
+                mod = resolve_model_display_name(sync_res.get("model")) or sync_res.get("model", "Academic Course Tutor")
                 ms = sync_res.get("response_time_ms", max(1, int(round((time.perf_counter() - t_start) * 1000))))
+                gen_at = sync_res.get("generated_at") or utc_now_iso()
                 yield f"data: {json.dumps({'type': 'token', 'delta': reply})}\n\n"
-                yield f"data: {json.dumps({'type': 'done', 'model': mod, 'response_time_ms': ms, 'citations': cits})}\n\n"
+                yield f"data: {json.dumps({'type': 'done', 'model': mod, 'response_time_ms': ms, 'generated_at': gen_at, 'citations': cits})}\n\n"
                 yield "data: [DONE]\n\n"
             except Exception as fe:
                 yield f"data: {json.dumps({'type': 'error', 'error': f'Failed to generate response: {last_error or fe}'})}\n\n"

@@ -568,7 +568,14 @@ export default function CourseSummary({
                 fontSize: '0.75rem'
               }}
             />
-            <ResponseTimeBadge ms={summaryData?.response_time_ms || summaryData?.responseTimeMs} size="sm" />
+            <ResponseTimeBadge
+              model={summaryData?.model}
+              generatedAt={summaryData?.generated_at || summaryData?.updated_at || summaryData?.created_at}
+              ms={summaryData?.response_time_ms || summaryData?.responseTimeMs}
+              cached={Boolean(summaryData?.cached || summaryData?.cache_source === 'redis' || summaryData?.cache_source === 'postgresql')}
+              requestId={summaryData?.request_id || summaryData?.requestId}
+              size="sm"
+            />
           </Box>
           <Typography variant="caption" sx={{ color: textSecondary, display: 'block', lineHeight: 1.4 }}>
             Complete thematic roadmap, formulas, and master exam checklist for {courseName}

@@ -172,7 +172,7 @@ export function useAITutor(activeData, googleUser) {
 
       if (res.ok) {
         const data = await res.json();
-        const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+        const elapsedMs = data.response_time_ms ?? (!data.cached ? Math.max(1, Math.round(performance.now() - t0)) : null);
         const botMsg = {
           id: data.message_id || `msg_bot_${Date.now()}`,
           sender: 'bot',
@@ -180,7 +180,10 @@ export function useAITutor(activeData, googleUser) {
           citations: data.citations || [],
           model: data.model || 'Groq GPT-OSS 120B',
           web_sources: data.web_sources || [],
-          response_time_ms: elapsedMs
+          response_time_ms: elapsedMs,
+          generated_at: data.generated_at || data.cached_at || new Date().toISOString(),
+          cached: Boolean(data.cached),
+          request_id: data.request_id || null
         };
         setChatMessages([...newMessages, botMsg]);
       } else {
@@ -267,7 +270,7 @@ export function useAITutor(activeData, googleUser) {
 
       if (res.ok) {
         const data = await res.json();
-        const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+        const elapsedMs = data.response_time_ms ?? (!data.cached ? Math.max(1, Math.round(performance.now() - t0)) : null);
         const updatedMsg = {
           id: data.message_id || messageId || Date.now().toString(),
           sender: 'bot',
@@ -275,7 +278,10 @@ export function useAITutor(activeData, googleUser) {
           citations: data.citations || [],
           model: data.model || 'Groq GPT-OSS 120B',
           web_sources: data.web_sources || [],
-          response_time_ms: elapsedMs
+          response_time_ms: elapsedMs,
+          generated_at: data.generated_at || new Date().toISOString(),
+          cached: Boolean(data.cached),
+          request_id: data.request_id || null
         };
 
         setChatMessages(prev => prev.map((m, i) => (i === botMsgIdx ? updatedMsg : m)));

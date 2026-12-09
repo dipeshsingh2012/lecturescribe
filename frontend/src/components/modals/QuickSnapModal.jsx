@@ -21,6 +21,7 @@ import { API_BASE } from '../../utils/constants';
 import { formatRelativeTime } from '../../utils/formatters';
 import { getCourseNameFromPath } from '../../utils/routing';
 import MarkdownWithTimestamps from '../common/MarkdownWithTimestamps';
+import AIResponseMetaBadge from '../common/AIResponseMetaBadge';
 
 export default function QuickSnapModal({
   courseContext = '',
@@ -1123,9 +1124,12 @@ export default function QuickSnapModal({
                             >
                               Final Solution
                             </span>
-                            <span style={{ fontSize: '0.68rem', color: 'var(--text-secondary, #94a3b8)' }}>
-                              ({result.response_time_ms}ms)
-                            </span>
+                            <AIResponseMetaBadge
+                              model={result.model}
+                              generatedAt={result.generated_at || result.created_at}
+                              responseTimeMs={result.response_time_ms}
+                              requestId={result.request_id}
+                            />
                           </div>
 
                           <button

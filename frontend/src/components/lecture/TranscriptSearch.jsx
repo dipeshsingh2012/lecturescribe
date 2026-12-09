@@ -514,7 +514,14 @@ export default function TranscriptSearch({
       }
       const data = await res.json();
       const elapsedMs = data.response_time_ms ?? data.job?.response_time_ms ?? data.job?.responseTimeMs ?? Math.max(1, Math.round(performance.now() - t0));
-      setReviewJob(data.job ? { ...data.job, response_time_ms: elapsedMs, responseTimeMs: elapsedMs } : { status: data.status || 'completed', response_time_ms: elapsedMs, responseTimeMs: elapsedMs });
+      const reviewMeta = {
+        model: data.model || data.job?.model || null,
+        generated_at: data.generated_at || data.job?.generated_at || new Date().toISOString(),
+        request_id: data.request_id || data.job?.request_id || null,
+        response_time_ms: elapsedMs,
+        responseTimeMs: elapsedMs
+      };
+      setReviewJob(data.job ? { ...data.job, ...reviewMeta } : { status: data.status || 'completed', ...reviewMeta });
       if (Array.isArray(data.suggestions)) {
         setSuggestions(data.suggestions);
       }

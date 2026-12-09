@@ -1094,6 +1094,7 @@ export default function HomeView({
           resetQuiz={courseQuiz.resetQuiz}
           detailedExplanations={courseQuiz.detailedExplanations}
           explanationResponseTimes={courseQuiz.explanationResponseTimes}
+          explanationMeta={courseQuiz.explanationMeta}
           quizResponseTimeMs={courseQuiz.quizResponseTimeMs}
           explanationLoading={courseQuiz.explanationLoading}
           expandedExplanation={courseQuiz.expandedExplanation}

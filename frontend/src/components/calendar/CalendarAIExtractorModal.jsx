@@ -65,6 +65,7 @@ export default function CalendarAIExtractorModal({
   const [error, setError] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
   const [extractResponseTimeMs, setExtractResponseTimeMs] = useState(null);
+  const [extractMeta, setExtractMeta] = useState(null);
   const [stagedEvents, setStagedEvents] = useState([]);
   const [selectedIndices, setSelectedIndices] = useState(new Set());
   const fileInputRef = useRef(null);
@@ -141,9 +142,14 @@ export default function CalendarAIExtractorModal({
         throw new Error(errBody.detail || `HTTP ${res.status}: Failed to extract PDF dates`);
       }
       const data = await res.json();
-      setExtractResponseTimeMs(
-        data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0))
-      );
+      const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+      setExtractResponseTimeMs(elapsedMs);
+      setExtractMeta({
+        model: data.model || null,
+        generated_at: data.generated_at || new Date().toISOString(),
+        response_time_ms: elapsedMs,
+        request_id: data.request_id || null
+      });
       const extracted = data.events || [];
       setStagedEvents(extracted);
       setSelectedIndices(new Set(extracted.map((_, i) => i)));
@@ -189,9 +195,14 @@ export default function CalendarAIExtractorModal({
         throw new Error(errBody.detail || `HTTP ${res.status}: Transcript scan failed`);
       }
       const data = await res.json();
-      setExtractResponseTimeMs(
-        data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0))
-      );
+      const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+      setExtractResponseTimeMs(elapsedMs);
+      setExtractMeta({
+        model: data.model || null,
+        generated_at: data.generated_at || new Date().toISOString(),
+        response_time_ms: elapsedMs,
+        request_id: data.request_id || null
+      });
       const extracted = data.events || [];
       setStagedEvents(extracted);
       setSelectedIndices(new Set(extracted.map((_, i) => i)));
@@ -480,7 +491,12 @@ export default function CalendarAIExtractorModal({
           <Box sx={{ p: 1.5, mb: 2, borderRadius: 2, bgcolor: 'rgba(16,185,129,0.12)', border: '1px solid #10b981', color: '#34d399', display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', fontSize: '0.85rem', fontWeight: 600 }}>
             <Check size={16} />
             <span>{successMsg}</span>
-            <ResponseTimeBadge ms={extractResponseTimeMs} />
+            <ResponseTimeBadge
+              model={extractMeta?.model}
+              generatedAt={extractMeta?.generated_at}
+              ms={extractResponseTimeMs}
+              requestId={extractMeta?.request_id}
+            />
           </Box>
         )}
 

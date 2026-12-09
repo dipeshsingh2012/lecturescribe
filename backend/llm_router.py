@@ -10,10 +10,17 @@ import os
 import json
 import time
 import threading
+import contextvars
+from datetime import datetime, timezone
 import requests
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Dict, List, Optional, Any
+
+_last_call_meta_var: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "ls_llm_router_last_call_meta",
+    default=None,
+)
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -950,6 +957,7 @@ class LLMRouter:
                                 parsed = validate_and_parse(raw, model_spec)
                                 if parsed is not None:
                                     self.record_success(model_name, _skip_audit=True)
+                                    self._set_last_call_meta(model_spec, latency_ms, req_id)
                                     record_llm_event(
                                         request_id=req_id,
                                         attempt_index=attempt_idx,
@@ -1005,6 +1013,7 @@ class LLMRouter:
                                 )
                             else:
                                 self.record_success(model_name, _skip_audit=True)
+                                self._set_last_call_meta(model_spec, latency_ms, req_id)
                                 record_llm_event(
                                     request_id=req_id,
                                     attempt_index=attempt_idx,
@@ -1157,6 +1166,7 @@ class LLMRouter:
                                 parsed = validate_and_parse(raw, model_spec)
                                 if parsed is not None:
                                     self.record_success(model_name, _skip_audit=True)
+                                    self._set_last_call_meta(model_spec, latency_ms, req_id)
                                     record_llm_event(
                                         request_id=req_id,
                                         attempt_index=attempt_idx,
@@ -1212,6 +1222,7 @@ class LLMRouter:
                                 )
                             else:
                                 self.record_success(model_name, _skip_audit=True)
+                                self._set_last_call_meta(model_spec, latency_ms, req_id)
                                 record_llm_event(
                                     request_id=req_id,
                                     attempt_index=attempt_idx,
@@ -1327,6 +1338,57 @@ class LLMRouter:
                 attempt_idx += 1
 
         return None
+
+    def _set_last_call_meta(self, model_spec: ModelSpec, latency_ms: int, request_id: str) -> None:
+        """Record winning model metadata in a context-local variable for callers."""
+        _last_call_meta_var.set({
+            "model": model_spec.name,
+            "model_display_name": self.get_model_display_name(model_spec.name),
+            "provider": model_spec.provider,
+            "latency_ms": latency_ms,
+            "request_id": request_id,
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        })
+
+    def get_last_call_meta(self) -> Optional[Dict[str, Any]]:
+        """Return metadata from the most recent successful invoke_chat in this context."""
+        meta = _last_call_meta_var.get()
+        return dict(meta) if meta else None
+
+    def reset_last_call_meta(self) -> None:
+        """Clear context-local last-call metadata before starting a new request."""
+        _last_call_meta_var.set(None)
+
+    def get_model_display_name(self, raw_model: Optional[str]) -> Optional[str]:
+        """Resolve a raw model ID or display name to a consistent friendly display name."""
+        text = (raw_model or "").strip()
+        if not text:
+            return None
+        clean = text[7:] if text.lower().startswith("models/") else text
+        with self._lock:
+            spec = self._models.get(clean)
+            if spec and spec.display_name:
+                return spec.display_name
+            for m in self._models.values():
+                if m.display_name and m.display_name.lower() == clean.lower():
+                    return m.display_name
+        # Friendly fallback for unregistered IDs (e.g. "gemini-2.5-flash" -> "Gemini 2.5 Flash")
+        if " " in clean:
+            return clean
+        parts = clean.replace("/", " ").replace("_", " ").replace("-", " ").split()
+        acronyms = {"gpt": "GPT", "oss": "OSS", "llm": "LLM", "ai": "AI", "slm": "SLM"}
+        formatted = []
+        for p in parts:
+            low = p.lower()
+            if low in acronyms:
+                formatted.append(acronyms[low])
+            elif low.endswith("b") and low[:-1].replace(".", "", 1).isdigit():
+                formatted.append(p.upper())
+            elif any(ch.isdigit() for ch in p):
+                formatted.append(p)
+            else:
+                formatted.append(p.capitalize())
+        return " ".join(formatted)
 
     def get_status_overview(self) -> Dict[str, Any]:
         """Diagnostic snapshot of all models in the registry including Redis persistence state."""

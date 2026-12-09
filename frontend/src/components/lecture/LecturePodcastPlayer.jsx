@@ -305,7 +305,12 @@ export default function LecturePodcastPlayer({
             <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-primary)' }}>
               {mode === 'submission' ? 'Defense Narration' : 'Podcast Recap'}
             </span>
-            <ResponseTimeBadge ms={podcastData?.response_time_ms || podcastData?.responseTimeMs} />
+            <ResponseTimeBadge
+              model={podcastData?.model}
+              generatedAt={podcastData?.generated_at || podcastData?.created_at}
+              ms={podcastData?.response_time_ms || podcastData?.responseTimeMs}
+              cached={Boolean(podcastData?.cached)}
+            />
           </div>
 
           {/* Quick Skip Buttons */}
@@ -460,7 +465,13 @@ export default function LecturePodcastPlayer({
             }}>
               {mode === 'submission' ? 'Student Academic Defense' : 'Single Narrator • Google TTS'}
             </span>
-            <ResponseTimeBadge ms={podcastData?.response_time_ms || podcastData?.responseTimeMs} style={{ marginLeft: '6px' }} />
+            <ResponseTimeBadge
+              model={podcastData?.model}
+              generatedAt={podcastData?.generated_at || podcastData?.created_at}
+              ms={podcastData?.response_time_ms || podcastData?.responseTimeMs}
+              cached={Boolean(podcastData?.cached)}
+              style={{ marginLeft: '6px' }}
+            />
           </div>
         </div>
 

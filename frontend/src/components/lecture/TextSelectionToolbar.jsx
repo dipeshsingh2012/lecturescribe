@@ -41,6 +41,7 @@ export default function TextSelectionToolbar({
   const [aiLoading, setAiLoading] = useState(false);
   const [aiResponse, setAiResponse] = useState('');
   const [aiResponseTimeMs, setAiResponseTimeMs] = useState(null);
+  const [aiMeta, setAiMeta] = useState(null);
   const [aiPromptType, setAiPromptType] = useState('explain');
   const [copied, setCopied] = useState(false);
   const [aiCopied, setAiCopied] = useState(false);
@@ -183,8 +184,15 @@ export default function TextSelectionToolbar({
         throw new Error(errData.detail || 'Failed to generate AI explanation.');
       }
       const data = await res.json();
+      const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
       setAiResponse(data.explanation || 'No explanation generated.');
-      setAiResponseTimeMs(data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0)));
+      setAiResponseTimeMs(elapsedMs);
+      setAiMeta({
+        model: data.model || null,
+        generated_at: data.generated_at || new Date().toISOString(),
+        response_time_ms: elapsedMs,
+        request_id: data.request_id || null
+      });
     } catch (err) {
       console.error('Error asking AI:', err);
       setAiResponse(`Failed to generate AI explanation: ${err.message}`);
@@ -211,7 +219,9 @@ export default function TextSelectionToolbar({
           ai_prompt: aiPromptType,
           ai_response: aiResponse,
           note_text: aiResponse,
-          ...(aiResponseTimeMs ? { response_time_ms: aiResponseTimeMs } : {})
+          ...(aiResponseTimeMs ? { response_time_ms: aiResponseTimeMs } : {}),
+          ...(aiMeta?.model ? { model: aiMeta.model } : {}),
+          ...(aiMeta?.generated_at ? { generated_at: aiMeta.generated_at } : {})
         })
       });
       if (!res.ok) {
@@ -577,7 +587,14 @@ export default function TextSelectionToolbar({
               <span style={{ fontSize: isExpandedEffective ? '0.82rem' : '0.74rem', fontWeight: 700, color: 'var(--text-primary)' }}>
                 AI Selection Explainer
               </span>
-              {!aiLoading && <ResponseTimeBadge ms={aiResponseTimeMs} />}
+              {!aiLoading && (
+                <ResponseTimeBadge
+                  model={aiMeta?.model}
+                  generatedAt={aiMeta?.generated_at}
+                  ms={aiResponseTimeMs}
+                  requestId={aiMeta?.request_id}
+                />
+              )}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
               <button

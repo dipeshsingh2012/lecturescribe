@@ -662,7 +662,11 @@ export default function CourseWorkshopsAndAnnouncements({
                                   size="small"
                                   sx={{ height: 20, fontSize: '0.68rem', fontWeight: 800, bgcolor: 'rgba(139, 92, 246, 0.16)', color: '#8b5cf6' }}
                                 />
-                                <ResponseTimeBadge ms={r.response_time_ms ?? reviewResponseTimes[r.review_id]} />
+                                <ResponseTimeBadge
+                                  model={r.model || 'Heuristic'}
+                                  generatedAt={r.generated_at || r.created_at}
+                                  ms={r.response_time_ms ?? reviewResponseTimes[r.review_id]}
+                                />
                               </Box>
                             </Box>
                             <Typography variant="caption" sx={{ color: currentTheme.palette.textPrimary, display: 'block', mt: 0.4 }}>

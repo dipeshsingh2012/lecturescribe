@@ -190,11 +190,14 @@ def quick_solve_handwritten_image(
                             **gmeta,
                         },
                     )
+                    from backend.ai_metadata import resolve_model_display_name, utc_now_iso
                     return {
                         "status": "success",
                         "answer": answer_text,
-                        "model": model_name,
-                        "response_time_ms": elapsed_ms,
+                        "model": resolve_model_display_name(model_name) or model_name,
+                        "response_time_ms": max(1, elapsed_ms),
+                        "generated_at": utc_now_iso(),
+                        "request_id": req_id,
                         "detailed": detailed,
                         "course_context": course_context or None
                     }

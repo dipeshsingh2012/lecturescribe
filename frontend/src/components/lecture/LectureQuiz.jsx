@@ -45,6 +45,7 @@ export default function LectureQuiz({
   currentTheme,
   detailedExplanations = {},
   explanationResponseTimes = {},
+  explanationMeta = {},
   explanationLoading = {},
   fetchDetailedExplanation,
   transcriptAvailable = true,
@@ -245,7 +246,14 @@ export default function LectureQuiz({
                 fontSize: '0.75rem'
               }}
             />
-            <ResponseTimeBadge ms={quizData?.response_time_ms ?? quizData?.responseTimeMs ?? quizResponseTimeMs} size="sm" />
+            <ResponseTimeBadge
+              model={quizData?.model}
+              generatedAt={quizData?.generated_at || quizData?.created_at}
+              ms={quizData?.response_time_ms ?? quizData?.responseTimeMs ?? quizResponseTimeMs}
+              cached={Boolean(quizData?.cached)}
+              requestId={quizData?.request_id || quizData?.requestId}
+              size="sm"
+            />
           </Box>
           <Typography variant="caption" sx={{ color: textSecondary }}>
             {quizData?.lecture_title || 'Lecture Concepts & Formulas'}
@@ -599,7 +607,11 @@ export default function LectureQuiz({
                   title="Detailed Explanation"
                   loading={explanationLoading[q.id]}
                   explanationText={detailedExplanations[q.id]}
-                  responseTimeMs={explanationResponseTimes[q.id]}
+                  responseTimeMs={explanationMeta[q.id]?.response_time_ms ?? explanationResponseTimes[q.id]}
+                  model={explanationMeta[q.id]?.model}
+                  generatedAt={explanationMeta[q.id]?.generated_at}
+                  cached={Boolean(explanationMeta[q.id]?.cached)}
+                  requestId={explanationMeta[q.id]?.request_id}
                   loadingMessage="Generating detailed explanation with lecture context, course materials, and web sources..."
                   emptyMessage="Click to generate a comprehensive explanation using lecture transcript, course-wide context, and academic web sources."
                   onTimestampClick={handleCueClick}

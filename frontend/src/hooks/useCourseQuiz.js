@@ -53,6 +53,7 @@ export default function useCourseQuiz(courseName, userEmail = null) {
   // Deep Explainer states
   const [detailedExplanations, setDetailedExplanations] = useState({});
   const [explanationResponseTimes, setExplanationResponseTimes] = useState({});
+  const [explanationMeta, setExplanationMeta] = useState({});
   const [explanationLoading, setExplanationLoading] = useState({});
   const [expandedExplanation, setExpandedExplanation] = useState({});
 
@@ -209,6 +210,7 @@ export default function useCourseQuiz(courseName, userEmail = null) {
         setSelectedAnswers({});
         setDetailedExplanations({});
         setExplanationResponseTimes({});
+        setExplanationMeta({});
         setQuizSubmitted(false);
         setAutoSubmitted(false);
         setExamStarted(false);
@@ -278,6 +280,7 @@ export default function useCourseQuiz(courseName, userEmail = null) {
       setExplanationLoading,
       setDetailedExplanations,
       setExplanationResponseTimes,
+      setExplanationMeta,
       logLabel: 'Failed to fetch detailed course quiz explanation:'
     });
   }, [courseSlug, cleanCourse, userEmail]);
@@ -584,6 +587,7 @@ export default function useCourseQuiz(courseName, userEmail = null) {
     explanationLoading,
     expandedExplanation,
     setExpandedExplanation,
+    explanationMeta,
     fetchDetailedExplanation,
     quizHistory,
     historyLoading,

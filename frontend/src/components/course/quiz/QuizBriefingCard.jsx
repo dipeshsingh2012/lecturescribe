@@ -47,6 +47,10 @@ export default function QuizBriefingCard({
   onUpdateSettings,
   handleBackToOverview,
   responseTimeMs = null,
+  model = null,
+  generatedAt = null,
+  cached = false,
+  requestId = null,
   themeStyles = {}
 }) {
   const {
@@ -267,9 +271,17 @@ export default function QuizBriefingCard({
       <Typography variant="h5" sx={{ fontWeight: 800, color: textPrimary, mb: 1 }}>
         {courseName} Comprehensive Exam
       </Typography>
-      {Boolean(responseTimeMs) && (
+      {Boolean(responseTimeMs || model || generatedAt) && (
         <Box sx={{ display: 'flex', justifyContent: 'center', mb: 1.5 }}>
-          <ResponseTimeBadge ms={responseTimeMs} size="sm" prefix="Generated in" />
+          <ResponseTimeBadge
+            model={model}
+            generatedAt={generatedAt}
+            ms={responseTimeMs}
+            cached={cached}
+            requestId={requestId}
+            size="sm"
+            prefix="Generated in "
+          />
         </Box>
       )}
       <Typography variant="body2" sx={{ color: textSecondary, mb: 3.5, lineHeight: 1.6, maxWidth: 520, mx: 'auto' }}>

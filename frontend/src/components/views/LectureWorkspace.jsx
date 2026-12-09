@@ -81,6 +81,7 @@ export default function LectureWorkspace({
   resetQuiz = quiz?.resetQuiz,
   detailedExplanations = quiz?.detailedExplanations,
   explanationResponseTimes = quiz?.explanationResponseTimes,
+  explanationMeta = quiz?.explanationMeta,
   quizResponseTimeMs = quiz?.quizResponseTimeMs,
   explanationLoading = quiz?.explanationLoading,
   fetchDetailedExplanation = quiz?.fetchDetailedExplanation
@@ -472,6 +473,7 @@ export default function LectureWorkspace({
             currentTheme={currentTheme}
             detailedExplanations={detailedExplanations}
             explanationResponseTimes={explanationResponseTimes}
+            explanationMeta={explanationMeta}
             quizResponseTimeMs={quizResponseTimeMs}
             explanationLoading={explanationLoading}
             fetchDetailedExplanation={fetchDetailedExplanation}

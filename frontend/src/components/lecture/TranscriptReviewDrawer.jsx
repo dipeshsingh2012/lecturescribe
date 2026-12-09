@@ -100,7 +100,14 @@ export default function TranscriptReviewDrawer({
       icon={<Sparkles size={17} color="var(--theme-primary)" />}
       title="AI Transcript Review"
       countBadge={`${pendingSuggestions.length} pending`}
-      headerBadge={<ResponseTimeBadge ms={reviewJob?.responseTimeMs || reviewJob?.response_time_ms} />}
+      headerBadge={
+        <ResponseTimeBadge
+          model={reviewJob?.model}
+          generatedAt={reviewJob?.generated_at || reviewJob?.updated_at || reviewJob?.created_at}
+          ms={reviewJob?.responseTimeMs || reviewJob?.response_time_ms}
+          requestId={reviewJob?.request_id}
+        />
+      }
       onClose={onClose}
       closeAriaLabel="Close Review Panel"
       headerActions={

@@ -872,7 +872,11 @@ export default function TranscriptAnnotationsDrawer({
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '4px' }}>
                       <span style={{ fontSize: '0.68rem', fontWeight: 700, color: '#a855f7', display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
                         <Sparkles size={11} /> AI Explanation
-                        <ResponseTimeBadge ms={item.responseTimeMs || item.response_time_ms} />
+                        <ResponseTimeBadge
+                          model={item.model}
+                          generatedAt={item.generatedAt || item.generated_at || item.createdAt || item.created_at}
+                          ms={item.responseTimeMs || item.response_time_ms}
+                        />
                       </span>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                         {typeof onDiscussInTutor === 'function' && (

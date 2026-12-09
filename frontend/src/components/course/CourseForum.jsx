@@ -510,7 +510,11 @@ export default function CourseForum({
                               size="small"
                               sx={{ bgcolor: '#dbeafe', color: '#1d4ed8', fontWeight: 700, fontSize: '0.7rem' }}
                             />
-                            <ResponseTimeBadge ms={rep.response_time_ms ?? aiReplyTimes[rep.reply_id]} />
+                            <ResponseTimeBadge
+                              model={rep.model}
+                              generatedAt={rep.generated_at || rep.created_at}
+                              ms={rep.response_time_ms ?? aiReplyTimes[rep.reply_id]}
+                            />
                           </>
                         )}
                         {rep.is_instructor_endorsed && (

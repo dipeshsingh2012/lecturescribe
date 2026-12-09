@@ -44,6 +44,7 @@ export default function CourseSyllabusSpine({
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [organizeResponseTimeMs, setOrganizeResponseTimeMs] = useState(null);
+  const [organizeMeta, setOrganizeMeta] = useState(null);
 
   // New section form state (Tutor)
   const [showAddSection, setShowAddSection] = useState(false);
@@ -101,9 +102,13 @@ export default function CourseSyllabusSpine({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed to auto-organize syllabus');
-      setOrganizeResponseTimeMs(
-        data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0))
-      );
+      const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+      setOrganizeResponseTimeMs(elapsedMs);
+      setOrganizeMeta({
+        model: data.model || 'Heuristic',
+        generated_at: data.generated_at || new Date().toISOString(),
+        response_time_ms: elapsedMs
+      });
       setSections(data.sections || []);
       setNotice(`Auto-organized ${data.count || (data.sections || []).length} weekly curriculum modules!`);
     } catch (err) {
@@ -319,7 +324,11 @@ export default function CourseSyllabusSpine({
             <Typography variant="body2" sx={{ color: '#10b981', fontWeight: 600 }}>
               {notice}
             </Typography>
-            <ResponseTimeBadge ms={organizeResponseTimeMs} />
+            <ResponseTimeBadge
+              model={organizeMeta?.model}
+              generatedAt={organizeMeta?.generated_at}
+              ms={organizeResponseTimeMs}
+            />
           </Box>
         )}
         {error && (

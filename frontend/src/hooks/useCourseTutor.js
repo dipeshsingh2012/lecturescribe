@@ -107,6 +107,8 @@ export function useCourseTutor(courseName, userEmail = null) {
           let accumulatedCitations = [];
           let modelName = '';
           let responseTimeMs = null;
+          let generatedAt = null;
+          let requestId = null;
 
           while (true) {
             const { done, value } = await reader.read();
@@ -138,6 +140,8 @@ export function useCourseTutor(courseName, userEmail = null) {
                 } else if (data.type === 'done') {
                   modelName = data.model || modelName;
                   responseTimeMs = data.response_time_ms;
+                  generatedAt = data.generated_at || generatedAt;
+                  requestId = data.request_id || requestId;
                   if (data.citations) accumulatedCitations = data.citations;
                 } else if (data.type === 'error') {
                   throw new Error(data.error || 'Stream error');
@@ -158,6 +162,8 @@ export function useCourseTutor(courseName, userEmail = null) {
               citations: accumulatedCitations,
               model: modelName,
               response_time_ms: elapsedMs,
+              generated_at: generatedAt || m.created_at || new Date().toISOString(),
+              request_id: requestId || null,
               isStreaming: false
             } : m
           ));
@@ -188,7 +194,7 @@ export function useCourseTutor(courseName, userEmail = null) {
         }
 
         const data = await fallbackRes.json();
-        const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+        const elapsedMs = data.response_time_ms ?? (!data.cached ? Math.max(1, Math.round(performance.now() - t0)) : null);
         setMessages(prev => prev.map(m =>
           m.id === botMsgId ? {
             ...m,
@@ -196,6 +202,9 @@ export function useCourseTutor(courseName, userEmail = null) {
             citations: data.citations || [],
             model: data.model || '',
             response_time_ms: elapsedMs,
+            generated_at: data.generated_at || m.created_at || new Date().toISOString(),
+            cached: Boolean(data.cached),
+            request_id: data.request_id || null,
             isStreaming: false
           } : m
         ));

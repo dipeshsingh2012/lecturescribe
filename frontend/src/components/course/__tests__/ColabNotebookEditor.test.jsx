@@ -260,29 +260,18 @@ describe('ColabNotebookEditor Component', () => {
     const calledUrls = [];
     global.fetch = vi.fn().mockImplementation(async (url) => {
       calledUrls.push(url);
-      if (url.includes('/notebook/execute-all')) {
+      if (url.includes('/notebook/execute-cell-stream') || url.includes('/notebook/execute-cell')) {
         return {
           ok: true,
           json: async () => ({
             status: 'ok',
-            notebook_json: {
-              nbformat: 4,
-              nbformat_minor: 5,
-              metadata: {},
-              cells: [
-                { cell_type: 'markdown', source: ['# Lab 7'] },
-                {
-                  cell_type: 'code',
-                  execution_count: 1,
-                  source: ['print("all ran")'],
-                  outputs: [
-                    { output_type: 'stream', name: 'stdout', text: ['all ran\n'] },
-                    { output_type: 'stream', name: 'stderr', text: ['warn msg\n'] },
-                    { output_type: 'execute_result', execution_count: 1, data: { 'text/html': '<table><tr><th>col</th></tr><tr><td>99</td></tr></table>' } }
-                  ]
-                }
-              ]
-            },
+            execution_count: 1,
+            elapsed_ms: 15,
+            outputs: [
+              { output_type: 'stream', name: 'stdout', text: ['all ran\n'] },
+              { output_type: 'stream', name: 'stderr', text: ['warn msg\n'] },
+              { output_type: 'execute_result', execution_count: 1, data: { 'text/html': '<table><tr><th>col</th></tr><tr><td>99</td></tr></table>' } }
+            ],
             kernel: { state: 'idle', execution_count: 1 }
           })
         };
@@ -332,7 +321,7 @@ describe('ColabNotebookEditor Component', () => {
 
     // 5. Copy code cell writes to clipboard
     fireEvent.click(screen.getByRole('button', { name: /Copy code cell 1/i }));
-    expect(writeTextMock).toHaveBeenCalledWith('print("all ran")');
+    expect(writeTextMock).toHaveBeenCalledWith('print("hello colab")');
   });
 
   it('supports Shift+Enter and Ctrl+Enter execution inside a code cell', async () => {
@@ -527,11 +516,14 @@ describe('ColabNotebookEditor Component', () => {
       expect(calledEndpoints.some((u) => u.includes('/compile-pdf'))).toBe(true);
     });
 
-    // 4. Download .ipynb triggers /compile-ipynb
+    // 4. Download .ipynb exports in-memory notebook_json directly & syncs /notebook/state without re-executing /compile-ipynb
+    const stateSavesBefore = calledEndpoints.filter((u) => u.includes('/notebook/state')).length;
     fireEvent.click(screen.getByRole('button', { name: /Download \.ipynb/i }));
     await waitFor(() => {
-      expect(calledEndpoints.some((u) => u.includes('/compile-ipynb'))).toBe(true);
+      expect(global.URL.createObjectURL).toHaveBeenCalled();
+      expect(calledEndpoints.filter((u) => u.includes('/notebook/state')).length).toBeGreaterThan(stateSavesBefore);
     });
+    expect(calledEndpoints.some((u) => u.includes('/compile-ipynb'))).toBe(false);
   });
 
   it('verifies notebookUtils parsing, round-trip markdown sync, and nbformat v4 export', () => {
@@ -1068,6 +1060,215 @@ describe('ColabNotebookEditor Component', () => {
       expect(cells).toHaveLength(2);
       expect(JSON.stringify(cells[0].outputs)).toContain('partial_ok');
       expect(JSON.stringify(cells[1].outputs)).toContain('cell_out_2');
+    });
+  });
+
+  it('deduplicates StrictMode double POST notebook/new, surfaces 401 guidance, and auto-retries on auth token update', async () => {
+    localStorage.removeItem('lecturescribe_session_token');
+    const notebookNewCalls = [];
+    global.fetch = vi.fn().mockImplementation(async (url, opts = {}) => {
+      if (url.includes('/assignments/studio/notebook/new')) {
+        notebookNewCalls.push(opts?.headers?.Authorization || null);
+        if (!opts?.headers?.Authorization) {
+          return {
+            ok: false,
+            status: 401,
+            json: async () => ({ detail: 'Authentication required. Please sign in again.' })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'success',
+            session_id: 'nb_after_auth',
+            title: 'Recovered_Notebook.ipynb',
+            draft_markdown: '```python\nprint("ok")\n```',
+            notebook_json: {
+              nbformat: 4,
+              nbformat_minor: 5,
+              cells: [{ cell_type: 'code', source: ['print("ok")'], outputs: [], execution_count: null }]
+            }
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ status: 'success', files: [] }) };
+    });
+
+    render(
+      <React.StrictMode>
+        <LectureScribeNotebook courseName="1.9 Data Science Lab" onClose={vi.fn()} />
+      </React.StrictMode>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Authentication required\. Please sign in again\./i)).toBeInTheDocument();
+    });
+    // StrictMode double-mount must share one in-flight POST instead of firing two concurrent 401s
+    expect(notebookNewCalls).toHaveLength(1);
+    expect(notebookNewCalls[0]).toBeNull();
+
+    // Simulate auth session minting a fresh Bearer token -> notebook retries automatically
+    localStorage.setItem('lecturescribe_session_token', 'fresh-bearer-token');
+    window.dispatchEvent(new Event('lecturescribe:auth-token-updated'));
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('Recovered_Notebook.ipynb')).toBeInTheDocument();
+    });
+    expect(notebookNewCalls).toHaveLength(2);
+    expect(notebookNewCalls[1]).toBe('Bearer fresh-bearer-token');
+    localStorage.removeItem('lecturescribe_session_token');
+  });
+
+  it('shows live Run All progress banner, queued badge, and stops on cell error', async () => {
+    let resolveFirstCell;
+    const firstCellPromise = new Promise((res) => {
+      resolveFirstCell = res;
+    });
+    const executedIndices = [];
+    const onRunAllStateChange = vi.fn();
+
+    global.fetch = vi.fn().mockImplementation(async (url, opts) => {
+      if (url.includes('/notebook/execute-cell-stream') || url.includes('/notebook/execute-cell')) {
+        const body = JSON.parse(opts?.body || '{}');
+        executedIndices.push(body.cell_index);
+        if (body.cell_index === 0) {
+          return firstCellPromise;
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'error',
+            execution_count: 2,
+            elapsed_ms: 12,
+            outputs: [{ output_type: 'error', ename: 'ValueError', evalue: 'bad input', traceback: ['ValueError: bad input'] }],
+            kernel: { state: 'idle', execution_count: 2 }
+          })
+        };
+      }
+      return { ok: true, json: async () => ({ status: 'success', files: [] }) };
+    });
+
+    const threeCodeDraft = [
+      '```python',
+      'x = 1',
+      '```',
+      '```python',
+      'raise ValueError("bad input")',
+      '```',
+      '```python',
+      'print("should not run")',
+      '```'
+    ].join('\n');
+
+    render(
+      <ColabNotebookEditor
+        courseSlug="machine-learning-paradigms"
+        sessionId="sess_run_all_vis"
+        draftMarkdown={threeCodeDraft}
+        onRunAllStateChange={onRunAllStateChange}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Run All Cells/i }));
+
+    // Live banner + Queued badges for cells 2 & 3 while cell 1 is running
+    await waitFor(() => {
+      const banner = screen.getByTestId('run-all-progress-banner');
+      expect(within(banner).getByText(/Running all cells • Cell 1 of 3/i)).toBeInTheDocument();
+      expect(within(banner).getByRole('button', { name: /Stop Run All/i })).toBeInTheDocument();
+    });
+    expect(screen.getAllByText('Queued')).toHaveLength(2);
+
+    // Finish cell 1 -> cell 2 errors -> Run All stops before cell 3
+    resolveFirstCell({
+      ok: true,
+      json: async () => ({
+        status: 'ok',
+        execution_count: 1,
+        elapsed_ms: 10,
+        outputs: [{ output_type: 'stream', name: 'stdout', text: ['step 1 ok\n'] }],
+        kernel: { state: 'idle', execution_count: 1 }
+      })
+    });
+
+    await waitFor(() => {
+      const banner = screen.getByTestId('run-all-progress-banner');
+      expect(within(banner).getByText(/Run All stopped at Cell 2 of 3 \(error\)/i)).toBeInTheDocument();
+    });
+    expect(executedIndices).toEqual([0, 1]);
+    expect(onRunAllStateChange).toHaveBeenCalled();
+  });
+
+  it('streams Agent Run SSE step trace and updates notebook cells live', async () => {
+    const encoder = new TextEncoder();
+    const sseFrames = [
+      'data: {"type":"step","step":{"id":"plan","label":"Planned 1 group","status":"done","detail":"Task 1a"}}\n\n',
+      'data: {"type":"notebook_update","notebook_json":{"nbformat":4,"nbformat_minor":5,"metadata":{},"cells":[{"cell_type":"code","execution_count":1,"metadata":{},"outputs":[{"output_type":"stream","name":"stdout","text":["theft rate 0.0778\\n"]}],"source":["print(\\"theft rate 0.0778\\")"]}]}, "draft_markdown":"```python\\nprint(\\"theft rate 0.0778\\")\\n```"}\n\n',
+      'data: {"type":"done","status":"success","reply":"Executed 1 step group (1 Python cell run, 0 errors).","model_used":"gemini-4-carbon","response_time_ms":812}\n\n'
+    ];
+
+    global.fetch = vi.fn().mockImplementation(async (url) => {
+      if (url.endsWith('/notebook/new')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'success',
+            session_id: 'asgn_studio_nb_agent1',
+            title: 'WattWatch_Agent.ipynb',
+            draft_markdown: '```python\n\n```',
+            notebook_json: {
+              nbformat: 4,
+              nbformat_minor: 5,
+              metadata: {},
+              cells: [{ cell_type: 'code', execution_count: null, metadata: {}, outputs: [], source: [''] }]
+            }
+          })
+        };
+      }
+      if (url.includes('/notebook/agent-stream')) {
+        let idx = 0;
+        return {
+          ok: true,
+          body: {
+            getReader: () => ({
+              read: async () => {
+                if (idx < sseFrames.length) {
+                  const chunk = encoder.encode(sseFrames[idx]);
+                  idx += 1;
+                  return { value: chunk, done: false };
+                }
+                return { value: undefined, done: true };
+              }
+            })
+          }
+        };
+      }
+      return { ok: true, json: async () => ({ status: 'success', files: [] }) };
+    });
+
+    render(
+      <LectureScribeNotebook
+        courseName="ML Paradigms"
+        userEmail="student@iiitdwd.ac.in"
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Toggle Agent Run Mode/i })).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Agent Run: AUTO/i)).toBeInTheDocument();
+
+    // Typing a multi-part brief automatically activates AUTO mode without requiring a click
+    fireEvent.change(screen.getByLabelText(/Ask Colab AI Assistant/i), {
+      target: { value: 'Solve Task 1a, Task 2a, and Task 3a from scratch and verify theft rate' }
+    });
+    expect(screen.getByText(/Agent Run: AUTO \(Active\)/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Send AI prompt/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Executed 1 step group/i)).toBeInTheDocument();
+      expect(screen.getByDisplayValue(/theft rate 0.0778/i)).toBeInTheDocument();
     });
   });
 });

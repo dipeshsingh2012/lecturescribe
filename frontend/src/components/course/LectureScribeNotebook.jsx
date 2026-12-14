@@ -46,6 +46,9 @@ import ColabNotebookEditor from './ColabNotebookEditor';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
 import { getAuthHeaders } from '../../utils/authHeaders';
 import { sanitizeMarkdownMath } from '../common/MarkdownWithTimestamps';
+import { useNotebookAgentStream } from '../../hooks/useNotebookAgentStream';
+
+const inFlightBlankNotebookRequests = new Map();
 
 export default function LectureScribeNotebook({
   courseName = 'Active Course',
@@ -68,6 +71,9 @@ export default function LectureScribeNotebook({
   const [expandedHeight, setExpandedHeight] = useState('calc(100vh - 210px)');
 
   const [sessionId, setSessionId] = useState(initialSessionId);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const [authRefreshTick, setAuthRefreshTick] = useState(0);
   const [title, setTitle] = useState('Untitled_Notebook.ipynb');
   const [draftMarkdown, setDraftMarkdown] = useState('```python\n\n```');
   const [notebookJson, setNotebookJson] = useState(null);
@@ -76,6 +82,7 @@ export default function LectureScribeNotebook({
   const [downloadingIpynb, setDownloadingIpynb] = useState(false);
   const [importingIpynb, setImportingIpynb] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [runAllState, setRunAllState] = useState({ active: false, currentStep: 0, totalSteps: 0, completedCount: 0 });
   const isCompactViewport = useMediaQuery('(max-width:899px)');
   const [tocOpen, setTocOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 900 : true));
@@ -96,6 +103,25 @@ export default function LectureScribeNotebook({
   const [appliedActions, setAppliedActions] = useState({});
   const [errorMsg, setErrorMsg] = useState(null);
   const [statusNotice, setStatusNotice] = useState(null);
+  const [isAgentStreaming, setIsAgentStreaming] = useState(false);
+
+  const {
+    agentPreference,
+    isAgentMode,
+    toggleAgentMode,
+    shouldRunAgentForPrompt,
+    agentSteps,
+    isTraceExpanded,
+    setIsTraceExpanded,
+    runNotebookAgent
+  } = useNotebookAgentStream({
+    courseSlug,
+    sessionId,
+    onNotebookUpdate: (nextNb, nextMd) => {
+      setNotebookJson(nextNb);
+      if (typeof nextMd === 'string') setDraftMarkdown(nextMd);
+    }
+  });
 
   // Colab-style menu anchors
   const [fileMenuAnchor, setFileMenuAnchor] = useState(null);
@@ -117,19 +143,41 @@ export default function LectureScribeNotebook({
     console.info('[Notebook Load] POST notebook/new start', { courseSlug, forceNew, userEmail: userEmail || null });
     setLoading(true);
     setErrorMsg(null);
+    const reqKey = `${courseSlug}:${Boolean(forceNew)}`;
     try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          title: 'Untitled_Notebook.ipynb',
-          force_new: Boolean(forceNew)
+      let pending = !forceNew ? inFlightBlankNotebookRequests.get(reqKey) : null;
+      if (!pending) {
+        pending = fetch(url, {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            title: 'Untitled_Notebook.ipynb',
+            force_new: Boolean(forceNew)
+          })
         })
-      });
+          .then(async (res) => {
+            const payload = await res.json().catch(() => ({}));
+            return { ok: res.ok, status: res.status, data: payload };
+          })
+          .finally(() => {
+            inFlightBlankNotebookRequests.delete(reqKey);
+          });
+        if (!forceNew) {
+          inFlightBlankNotebookRequests.set(reqKey, pending);
+        }
+      }
+      const { ok, status, data } = await pending;
       const tHeaders = Math.round(performance.now() - t0);
-      console.info('[Notebook Load] POST notebook/new response', { status: res.status, elapsedMs: tHeaders });
-      if (!res.ok) throw new Error(`Could not initialize notebook (${res.status})`);
-      const data = await res.json();
+      console.info('[Notebook Load] POST notebook/new response', { status, elapsedMs: tHeaders });
+      if (!ok) {
+        if (status === 401) {
+          throw new Error(
+            data?.detail ||
+              'Authentication required. Please sign in (or sign out and sign back in) to open LectureScribe Notebook.'
+          );
+        }
+        throw new Error(`Could not initialize notebook (${status})`);
+      }
       console.info('[Notebook Load] POST notebook/new ready', {
         sessionId: data.session_id,
         reused: Boolean(data.reused),
@@ -137,7 +185,7 @@ export default function LectureScribeNotebook({
         totalMs: Math.round(performance.now() - t0)
       });
       if (data.session_id) {
-        bootstrappedKeyRef.current = `${courseSlug}:${data.session_id}`;
+        bootstrappedKeyRef.current = `${courseSlug}:${data.session_id}:${authRefreshTick}`;
       }
       setSessionId(data.session_id);
       setTitle(data.title || 'Untitled_Notebook.ipynb');
@@ -157,7 +205,27 @@ export default function LectureScribeNotebook({
   const bootstrappedKeyRef = useRef(null);
 
   useEffect(() => {
-    const key = `${courseSlug}:${initialSessionId || 'new'}`;
+    if (typeof window === 'undefined') return undefined;
+    const handleAuthUpdated = () => {
+      if (sessionIdRef.current) return;
+      bootstrappedKeyRef.current = null;
+      setAuthRefreshTick((n) => n + 1);
+    };
+    const handleStorage = (e) => {
+      if (e.key === 'lecturescribe_session_token') {
+        handleAuthUpdated();
+      }
+    };
+    window.addEventListener('lecturescribe:auth-token-updated', handleAuthUpdated);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener('lecturescribe:auth-token-updated', handleAuthUpdated);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    const key = `${courseSlug}:${initialSessionId || 'new'}:${authRefreshTick}`;
     if (bootstrappedKeyRef.current === key) {
       console.info('[Notebook Load] Skipping duplicate bootstrap for key', key);
       return undefined;
@@ -179,7 +247,16 @@ export default function LectureScribeNotebook({
             status: res.status,
             elapsedMs: tHeaders
           });
-          if (!res.ok) throw new Error(`Could not load notebook (${res.status})`);
+          if (!res.ok) {
+            if (res.status === 401) {
+              const errBody = await res.json().catch(() => ({}));
+              throw new Error(
+                errBody?.detail ||
+                  'Authentication required. Please sign in (or sign out and sign back in) to load this notebook.'
+              );
+            }
+            throw new Error(`Could not load notebook (${res.status})`);
+          }
           const data = await res.json();
           console.info('[Notebook Load] GET studio session parsed', {
             sessionId: data.session_id,
@@ -206,7 +283,11 @@ export default function LectureScribeNotebook({
             elapsedMs: Math.round(performance.now() - t0),
             error: err
           });
-          if (!cancelled) setErrorMsg(err.message || 'Failed to load notebook.');
+          if (!cancelled) {
+            setErrorMsg(err.message || 'Failed to load notebook.');
+            setLoading(false);
+          }
+          return;
         }
       }
       if (!cancelled) {
@@ -220,7 +301,7 @@ export default function LectureScribeNotebook({
         bootstrappedKeyRef.current = null;
       }
     };
-  }, [courseSlug, initialSessionId, userEmail]);
+  }, [courseSlug, initialSessionId, userEmail, authRefreshTick]);
 
   // Extract Markdown headings for the Colab-style Table of Contents sidebar
   const tocHeadings = useMemo(() => {
@@ -285,38 +366,51 @@ export default function LectureScribeNotebook({
   };
 
   const handleDownloadIpynb = async () => {
+    const t0 = performance.now();
     setFileMenuAnchor(null);
     const currentMd = editorRef.current?.getMarkdown() || draftMarkdown;
-    if (!sessionId) {
-      downloadDraftAsIpynb(currentMd, title);
-      return;
-    }
+    const currentNb = editorRef.current?.getNotebookJson() || notebookJson;
+    const cleanTitle = title.trim() || 'Untitled_Notebook.ipynb';
+    const hasStructuredCells = Array.isArray(currentNb?.cells) && currentNb.cells.length > 0;
+    console.info('[Notebook Download] Click triggered', {
+      sessionId: sessionId || null,
+      courseSlug,
+      title: cleanTitle,
+      mdChars: currentMd.length,
+      inMemoryCells: currentNb?.cells?.length ?? 0
+    });
+
     setDownloadingIpynb(true);
     setErrorMsg(null);
     try {
-      const res = await fetch(
-        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/compile-ipynb`,
-        {
-          method: 'POST',
-          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            title: title.trim() || 'Untitled_Notebook.ipynb',
-            draft_markdown: currentMd,
-            execute: true
-          })
-        }
-      );
-      if (!res.ok) throw new Error(`Compile failed (${res.status})`);
-      const data = await res.json();
-      if (data.notebook_json) {
-        downloadIpynbObject(data.notebook_json, data.ipynb_filename || title);
+      // Export the exact in-memory nbformat v4 cells + executed outputs directly
+      // (avoids re-parsing markdown or re-running code cells in a separate subprocess).
+      if (hasStructuredCells) {
+        console.info('[Notebook Download] Step 1/2 Exporting current notebook_json directly (preserving cells & outputs)', {
+          filename: cleanTitle,
+          cells: currentNb.cells.length
+        });
+        downloadIpynbObject(currentNb, cleanTitle);
       } else {
-        downloadDraftAsIpynb(currentMd, title);
+        console.info('[Notebook Download] Step 1/2 No structured cells in memory — exporting markdown draft as .ipynb');
+        downloadDraftAsIpynb(currentMd, cleanTitle);
       }
-      setStatusNotice(`Downloaded ${data.ipynb_filename || title}`);
-      if (onAssignmentUpdated) onAssignmentUpdated();
-    } catch {
-      downloadDraftAsIpynb(currentMd, title);
+
+      if (sessionId) {
+        console.info('[Notebook Download] Step 2/2 Syncing exact notebook_json to PUT /notebook/state');
+        await persistNotebookState({
+          notebook_json: hasStructuredCells ? currentNb : undefined,
+          draft_markdown: currentMd,
+          title: cleanTitle
+        });
+      }
+      setStatusNotice(`Downloaded ${cleanTitle}`);
+      console.info('[Notebook Download] Complete', { totalMs: Math.round(performance.now() - t0) });
+    } catch (err) {
+      console.warn('[Notebook Download] Sync warning after download', {
+        error: err?.message || String(err),
+        elapsedMs: Math.round(performance.now() - t0)
+      });
     } finally {
       setDownloadingIpynb(false);
     }
@@ -415,8 +509,41 @@ export default function LectureScribeNotebook({
     setAiMessages(nextWithUser);
 
     const t0 = performance.now();
+    const useAgentNow = shouldRunAgentForPrompt(promptText);
+    setIsAgentStreaming(useAgentNow);
     try {
       const allCells = editorRef.current?.getCells() || [];
+      if (useAgentNow) {
+        const { donePayload, steps } = await runNotebookAgent({
+          message: promptText,
+          chatHistory: priorHistory,
+          cells: allCells,
+          modelName: selectedModel || undefined
+        });
+        const data = donePayload || {};
+        const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+        if (data.pinned_model || data.model_used) {
+          setSelectedModel((prev) => prev || data.pinned_model || data.model_used);
+        }
+        const assistantMsg = {
+          role: 'assistant',
+          content: data.reply || 'Executed and verified notebook steps in live kernel.',
+          response_time_ms: elapsedMs,
+          ...(steps.length > 0 ? { agent_steps: steps } : {}),
+          ...(data.request_id ? { request_id: data.request_id } : {}),
+          ...(data.model_used ? { model_used: data.model_used } : {})
+        };
+        const nextWithReply = [...nextWithUser, assistantMsg];
+        aiMessagesRef.current = nextWithReply;
+        setAiMessages(nextWithReply);
+        await persistNotebookState({
+          chat_history: nextWithReply,
+          ...(data.notebook_json ? { notebook_json: data.notebook_json } : {}),
+          ...(data.draft_markdown ? { draft_markdown: data.draft_markdown } : {})
+        });
+        return;
+      }
+
       const res = await fetch(
         `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook/chat`,
         {
@@ -464,6 +591,7 @@ export default function LectureScribeNotebook({
       await persistNotebookState({ chat_history: nextWithErr });
     } finally {
       setAiSending(false);
+      setIsAgentStreaming(false);
     }
   };
 
@@ -789,7 +917,13 @@ export default function LectureScribeNotebook({
               borderColor: '#5f6368',
               borderRadius: '18px',
               px: 1.6,
-              '&:hover': { bgcolor: '#2d2f31', borderColor: '#9aa0a6' }
+              '&:hover': { bgcolor: '#2d2f31', borderColor: '#9aa0a6' },
+              '&.Mui-disabled': {
+                color: '#bdc1c6',
+                borderColor: '#5f6368',
+                bgcolor: '#2d2f31',
+                opacity: 0.78
+              }
             }}
           >
             {exportingPdf ? 'Building PDF…' : 'Download PDF'}
@@ -805,8 +939,14 @@ export default function LectureScribeNotebook({
               textTransform: 'none',
               fontWeight: 700,
               fontSize: '0.75rem',
+              color: '#ffffff',
               bgcolor: '#1a73e8',
               '&:hover': { bgcolor: '#1b66c9' },
+              '&.Mui-disabled': {
+                bgcolor: '#1a73e8',
+                color: '#ffffff',
+                opacity: 0.75
+              },
               borderRadius: '18px',
               px: 1.8
             }}
@@ -884,12 +1024,24 @@ export default function LectureScribeNotebook({
           <Divider orientation="vertical" flexItem sx={{ borderColor: '#3c4043', height: 18, my: 'auto', mx: 0.5 }} />
           <Button
             size="small"
-            startIcon={<Play size={13} />}
+            disabled={runAllState.active}
+            startIcon={runAllState.active ? <CircularProgress size={13} sx={{ color: '#8ab4f8' }} /> : <Play size={13} />}
             onClick={() => editorRef.current?.runAll()}
-            sx={{ textTransform: 'none', fontSize: '0.78rem', fontWeight: 600, color: '#e8eaed', px: 1.2, '&:hover': { bgcolor: '#2d2f31' } }}
+            sx={{ textTransform: 'none', fontSize: '0.78rem', fontWeight: 600, color: runAllState.active ? '#8ab4f8' : '#e8eaed', px: 1.2, '&:hover': { bgcolor: '#2d2f31' } }}
           >
-            Run all
+            {runAllState.active ? `Running ${runAllState.currentStep}/${runAllState.totalSteps}...` : 'Run all'}
           </Button>
+          {runAllState.active && (
+            <Button
+              size="small"
+              startIcon={<Square size={12} />}
+              onClick={() => editorRef.current?.stopRunAll()}
+              aria-label="Stop Run All"
+              sx={{ textTransform: 'none', fontSize: '0.76rem', fontWeight: 700, color: '#f28b82', px: 1, '&:hover': { bgcolor: 'rgba(242,139,130,0.12)' } }}
+            >
+              Stop
+            </Button>
+          )}
           <Button
             size="small"
             startIcon={<Trash2 size={13} />}
@@ -903,11 +1055,11 @@ export default function LectureScribeNotebook({
 
         <Chip
           size="small"
-          icon={<CheckCircle2 size={13} color="#81c995" />}
-          label="Python 3 • Connected"
+          icon={runAllState.active ? <CircularProgress size={12} sx={{ color: '#fbbf24' }} /> : <CheckCircle2 size={13} color="#81c995" />}
+          label={runAllState.active ? `Python 3 • Running ${runAllState.currentStep}/${runAllState.totalSteps}` : 'Python 3 • Connected'}
           sx={{
             height: 24,
-            bgcolor: '#282a2c',
+            bgcolor: runAllState.active ? 'rgba(245,158,11,0.16)' : '#282a2c',
             color: '#e8eaed',
             fontWeight: 600,
             fontSize: '0.72rem',
@@ -1080,6 +1232,7 @@ export default function LectureScribeNotebook({
               onSubmittedToLms={() => {
                 if (onAssignmentUpdated) onAssignmentUpdated();
               }}
+              onRunAllStateChange={setRunAllState}
             />
           )}
         </Box>
@@ -1385,9 +1538,38 @@ export default function LectureScribeNotebook({
               })}
 
               {aiSending && (
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, color: '#9aa0a6', fontSize: '0.76rem' }}>
-                  <CircularProgress size={14} sx={{ color: '#8ab4f8' }} />
-                  <span>Thinking with notebook context…</span>
+                <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, color: '#9aa0a6', fontSize: '0.76rem' }}>
+                    <CircularProgress size={14} sx={{ color: '#8ab4f8' }} />
+                    <span>{isAgentStreaming ? 'Executing & verifying steps in live kernel…' : 'Thinking with notebook context…'}</span>
+                  </Box>
+                  {isAgentStreaming && agentSteps.length > 0 && (
+                    <Box
+                      data-testid="notebook-agent-step-trace"
+                      sx={{ p: 1, borderRadius: '10px', bgcolor: '#18191b', border: '1px solid #3c4043', fontSize: '0.73rem' }}
+                    >
+                      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: isTraceExpanded ? 0.5 : 0 }}>
+                        <Typography variant="caption" sx={{ fontWeight: 700, color: '#8ab4f8', fontSize: '0.71rem' }}>
+                          Live Execution Trace ({agentSteps.length})
+                        </Typography>
+                        <IconButton
+                          size="small"
+                          aria-label={isTraceExpanded ? 'Collapse execution trace' : 'Expand execution trace'}
+                          onClick={() => setIsTraceExpanded((p) => !p)}
+                          sx={{ p: 0.2, color: '#9aa0a6' }}
+                        >
+                          {isTraceExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        </IconButton>
+                      </Box>
+                      {isTraceExpanded &&
+                        agentSteps.map((st) => (
+                          <Box key={st.id} sx={{ py: 0.3, color: st.status === 'warning' ? '#fbbf24' : '#e2e8f0' }}>
+                            <strong>{st.status === 'done' ? '✓' : st.status === 'warning' ? '⚠' : '•'} {st.label}</strong>
+                            {st.detail ? <span style={{ color: '#9aa0a6' }}> — {st.detail}</span> : null}
+                          </Box>
+                        ))}
+                    </Box>
+                  )}
                 </Box>
               )}
               <div ref={aiChatBottomRef} />
@@ -1443,6 +1625,29 @@ export default function LectureScribeNotebook({
                   <Typography variant="caption" sx={{ color: '#9aa0a6', fontSize: '0.7rem' }}>
                     {courseName}
                   </Typography>
+                  <Chip
+                    size="small"
+                    clickable
+                    onClick={toggleAgentMode}
+                    aria-label="Toggle Agent Run Mode"
+                    label={
+                      isAgentMode
+                        ? 'Agent Run: ON'
+                        : agentPreference === false
+                          ? 'Agent Run: OFF'
+                          : shouldRunAgentForPrompt(aiInput)
+                            ? 'Agent Run: AUTO (Active)'
+                            : 'Agent Run: AUTO'
+                    }
+                    sx={{
+                      height: 20,
+                      fontSize: '0.66rem',
+                      fontWeight: 700,
+                      bgcolor: isAgentMode || shouldRunAgentForPrompt(aiInput) ? 'rgba(16, 185, 129, 0.18)' : 'rgba(148, 163, 184, 0.12)',
+                      color: isAgentMode || shouldRunAgentForPrompt(aiInput) ? '#34d399' : '#9aa0a6',
+                      border: `1px solid ${isAgentMode || shouldRunAgentForPrompt(aiInput) ? '#059669' : '#3c4043'}`
+                    }}
+                  />
                   {selectedModel && (
                     <Chip
                       size="small"

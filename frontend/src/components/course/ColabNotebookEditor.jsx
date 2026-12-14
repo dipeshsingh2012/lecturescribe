@@ -40,6 +40,7 @@ import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
 import DOMPurify from 'dompurify';
 import PythonCodeCellEditor from './PythonCodeCellEditor';
+import RunAllProgressBanner from './RunAllProgressBanner';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
 import { getAuthHeaders, SAFE_DOMPURIFY_CONFIG } from '../../utils/authHeaders';
 import { sanitizeMarkdownMath } from '../common/MarkdownWithTimestamps';
@@ -48,6 +49,7 @@ import {
   parseDraftToNotebookCells,
   notebookCellsToMarkdown
 } from '../../utils/notebookUtils';
+import { applyMarkdownPaste } from '../../utils/markdownPaste';
 
 function sourceToString(src) {
   if (Array.isArray(src)) return src.join('');
@@ -125,13 +127,23 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     textSecondary: '#475569'
   },
   onNotebookChange,
-  onSubmittedToLms
+  onSubmittedToLms,
+  onRunAllStateChange
 }, ref) {
   const [cells, setCells] = useState(() => normalizeCells(notebookJson, draftMarkdown));
   const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
   const [activeCellIdx, setActiveCellIdx] = useState(null);
   const [runningCellIdx, setRunningCellIdx] = useState(null);
   const [runningAll, setRunningAll] = useState(false);
+  const [runAllState, setRunAllState] = useState({
+    active: false,
+    currentStep: 0,
+    totalSteps: 0,
+    completedCount: 0,
+    queuedIndices: [],
+    startedAt: null,
+    summary: null,
+  });
   const [kernelState, setKernelState] = useState('idle');
   const [editingMdIdx, setEditingMdIdx] = useState(null);
   const [copiedIdx, setCopiedIdx] = useState(null);
@@ -155,6 +167,14 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   const cellsRef = useRef(cells);
   cellsRef.current = cells;
   const activeRunAbortRef = useRef(null);
+  const runAllCancelRef = useRef(false);
+
+  const updateRunAllState = (next) => {
+    setRunAllState(next);
+    if (typeof onRunAllStateChange === 'function') {
+      onRunAllStateChange(next);
+    }
+  };
 
   // Sync when external draftMarkdown or notebookJson changes (e.g., from Co-Pilot chat)
   useEffect(() => {
@@ -349,6 +369,12 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
       if (Array.isArray(data.files)) setWorkspaceFiles(data.files);
       setKernelState(data.kernel?.state || 'idle');
       commitCells(next, false);
+      const outputs = Array.isArray(data.outputs) ? data.outputs : [];
+      const hasError =
+        data.status === 'error' ||
+        data.status === 'timeout' ||
+        outputs.some((o) => o?.output_type === 'error');
+      return { status: data.status || (hasError ? 'error' : 'ok'), hasError, aborted: false };
     };
 
     try {
@@ -431,24 +457,25 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
         }
 
         if (doneData) {
-          applyFinalResult(doneData);
-          return;
+          return applyFinalResult(doneData);
         }
         // Stream ended cleanly without a 'done' frame: do NOT call res.json() on consumed body
         const fallbackOutputs = [];
         if (liveStdout) fallbackOutputs.push({ output_type: 'stream', name: 'stdout', text: [liveStdout] });
         if (liveStderr) fallbackOutputs.push({ output_type: 'stream', name: 'stderr', text: [liveStderr] });
-        applyFinalResult({ outputs: fallbackOutputs, kernel: { state: 'idle' } });
-        return;
+        return applyFinalResult({ outputs: fallbackOutputs, kernel: { state: 'idle' } });
       }
 
       const data = await res.json();
-      applyFinalResult(data);
+      return applyFinalResult(data);
     } catch (err) {
-      if (err?.name !== 'AbortError') {
-        setColabError(err.message || 'Execution failed');
+      if (err?.name === 'AbortError') {
+        setKernelState('idle');
+        return { status: 'aborted', hasError: false, aborted: true };
       }
+      setColabError(err.message || 'Execution failed');
       setKernelState('idle');
+      return { status: 'error', hasError: true, aborted: false };
     } finally {
       if (activeRunAbortRef.current === controller) {
         activeRunAbortRef.current = null;
@@ -457,33 +484,106 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     }
   };
 
+  const handleStopRunAll = async () => {
+    runAllCancelRef.current = true;
+    if (activeRunAbortRef.current) {
+      activeRunAbortRef.current.abort();
+      activeRunAbortRef.current = null;
+    }
+    await handleInterruptKernel();
+  };
+
   const handleRunAll = async () => {
-    if (!baseStudioUrl || cells.length === 0) return;
+    if (!baseStudioUrl || runningAll) return;
+    const codeIndices = (cellsRef.current || [])
+      .map((c, i) => (c.cell_type === 'code' ? i : -1))
+      .filter((i) => i >= 0);
+    if (codeIndices.length === 0) return;
+
+    runAllCancelRef.current = false;
+    const startedAt = Date.now();
+    let completedCount = 0;
+    let stoppedSummary = null;
+
     setRunningAll(true);
     setKernelState('running');
     setColabError(null);
+    updateRunAllState({
+      active: true,
+      currentStep: 1,
+      totalSteps: codeIndices.length,
+      completedCount: 0,
+      queuedIndices: codeIndices.slice(1),
+      startedAt,
+      summary: null,
+    });
+
     try {
-      const res = await fetch(`${baseStudioUrl}/execute-all`, {
-        method: 'POST',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          cells: cellsRef.current.map((c) => ({ cell_type: c.cell_type, source: c.source, metadata: c.metadata })),
-          restart_first: false
-        })
-      });
-      if (!res.ok) throw new Error(`Run All failed (${res.status})`);
-      const data = await res.json();
-      if (data.notebook_json) {
-        const next = normalizeCells(data.notebook_json, data.draft_markdown || draftMarkdown);
-        commitCells(next, false);
+      for (let step = 0; step < codeIndices.length; step += 1) {
+        if (runAllCancelRef.current) {
+          stoppedSummary = {
+            status: 'cancelled',
+            message: `Run All stopped at Cell ${step + 1} of ${codeIndices.length}`,
+            elapsedMs: Date.now() - startedAt,
+          };
+          break;
+        }
+        const cellIdx = codeIndices[step];
+        updateRunAllState({
+          active: true,
+          currentStep: step + 1,
+          totalSteps: codeIndices.length,
+          completedCount,
+          queuedIndices: codeIndices.slice(step + 1),
+          startedAt,
+          summary: null,
+        });
+        const result = await handleRunCell(cellIdx);
+        if (runAllCancelRef.current || result?.aborted) {
+          stoppedSummary = {
+            status: 'cancelled',
+            message: `Run All stopped at Cell ${step + 1} of ${codeIndices.length}`,
+            elapsedMs: Date.now() - startedAt,
+          };
+          break;
+        }
+        if (result?.hasError) {
+          stoppedSummary = {
+            status: 'error',
+            message: `Run All stopped at Cell ${step + 1} of ${codeIndices.length} (error)`,
+            elapsedMs: Date.now() - startedAt,
+          };
+          break;
+        }
+        completedCount += 1;
       }
-      if (Array.isArray(data.files)) setWorkspaceFiles(data.files);
-      setKernelState(data.kernel?.state || 'idle');
+
+      if (!stoppedSummary) {
+        stoppedSummary = {
+          status: 'ok',
+          message: `Completed all ${codeIndices.length} cells`,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
     } catch (err) {
       setColabError(err.message || 'Run All failed');
-      setKernelState('idle');
+      stoppedSummary = {
+        status: 'error',
+        message: err.message || 'Run All failed',
+        elapsedMs: Date.now() - startedAt,
+      };
     } finally {
       setRunningAll(false);
+      setKernelState('idle');
+      updateRunAllState({
+        active: false,
+        currentStep: completedCount,
+        totalSteps: codeIndices.length,
+        completedCount,
+        queuedIndices: [],
+        startedAt: null,
+        summary: stoppedSummary,
+      });
     }
   };
 
@@ -635,6 +735,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
 
   useImperativeHandle(ref, () => ({
     runAll: () => handleRunAll(),
+    stopRunAll: () => handleStopRunAll(),
     addCell: (type, initialSource = null, insertAfterIdx = undefined) => {
       const afterIdx = resolveInsertAfterIndex(cells.length, insertAfterIdx);
       handleAddCell(type, afterIdx, initialSource);
@@ -1058,6 +1159,13 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
         </Alert>
       )}
 
+      <RunAllProgressBanner
+        runAllState={runAllState}
+        onStop={handleStopRunAll}
+        onDismissSummary={() => updateRunAllState({ ...runAllState, summary: null })}
+        colabDark={colabDark}
+      />
+
       {/* COLLAPSIBLE WORKSPACE FILES DRAWER */}
       {filesOpen && (
         <Paper
@@ -1155,6 +1263,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
           codeCellCounter += 1;
           const displayNum = cell.execution_count ?? codeCellCounter;
           const isThisRunning = runningCellIdx === idx;
+          const isThisQueued = runningAll && runAllState.queuedIndices.includes(idx);
           const lineCount = Math.max(5, (cell.source || '').split('\n').length + 1);
           const suggestion = cellSuggestions[idx];
 
@@ -1178,11 +1287,12 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                     variant="caption"
                     sx={{
                       fontFamily: 'Consolas, Monaco, "Courier New", monospace',
-                      color: '#9aa0a6',
+                      color: isThisRunning ? '#8ab4f8' : isThisQueued ? '#f59e0b' : '#9aa0a6',
+                      fontWeight: isThisRunning ? 700 : 400,
                       fontSize: '0.72rem'
                     }}
                   >
-                    [{cell.execution_count ?? ' '}]
+                    [{isThisRunning ? '*' : isThisQueued ? '…' : (cell.execution_count ?? ' ')}]
                   </Typography>
                 </Box>
               )}
@@ -1194,7 +1304,14 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                   width: '100%',
                   position: 'relative',
                   borderRadius: colabDark ? '10px' : 2,
-                  border: colabDark ? '1px solid #5f6368' : '1px solid #cbd5e1',
+                  border: isThisRunning
+                    ? `1.5px solid ${colabDark ? '#8ab4f8' : '#3b82f6'}`
+                    : isThisQueued
+                      ? `1px dashed ${colabDark ? '#f59e0b' : '#d97706'}`
+                      : colabDark ? '1px solid #5f6368' : '1px solid #cbd5e1',
+                  boxShadow: isThisRunning
+                    ? (colabDark ? '0 0 0 2px rgba(138,180,248,0.22)' : '0 0 0 2px rgba(59,130,246,0.18)')
+                    : 'none',
                   '&:focus-within': colabDark ? { borderColor: '#8ab4f8', boxShadow: '0 0 0 1px rgba(138,180,248,0.4)' } : {},
                   overflow: 'visible',
                   bgcolor: colabDark ? '#282a2c' : '#0f172a'
@@ -1302,8 +1419,22 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                           fontSize: '0.74rem'
                         }}
                       >
-                        In [{displayNum}]: &nbsp;Python
+                        In [{isThisRunning ? '*' : displayNum}]: &nbsp;Python
                       </Typography>
+                      {isThisRunning && (
+                        <Chip
+                          size="small"
+                          label="Running..."
+                          sx={{ height: 18, fontSize: '0.65rem', fontWeight: 700, bgcolor: 'rgba(59,130,246,0.22)', color: '#93c5fd' }}
+                        />
+                      )}
+                      {isThisQueued && (
+                        <Chip
+                          size="small"
+                          label="Queued"
+                          sx={{ height: 18, fontSize: '0.65rem', fontWeight: 700, bgcolor: 'rgba(245,158,11,0.18)', color: '#fbbf24' }}
+                        />
+                      )}
                       {cellElapsedMs[idx] && (
                         <Typography variant="caption" sx={{ color: '#94a3b8', fontSize: '0.68rem' }}>
                           {cellElapsedMs[idx]} ms
@@ -1528,6 +1659,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                 autoFocus
                 value={cell.source}
                 onChange={(e) => handleCellSourceChange(idx, e.target.value)}
+                onPaste={(e) => applyMarkdownPaste(e, cell.source, (next) => handleCellSourceChange(idx, next))}
                 onBlur={() => {
                   setEditingMdIdx(null);
                   commitCells(cells, true);

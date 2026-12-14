@@ -754,4 +754,30 @@ def test_self_healing_code_execution_with_llm(monkeypatch):
     assert "Repaired Math Result: 12.0" in stdout_text
 
 
+def test_pdf_notebook_generation_previews_uploaded_py_helper_modules(monkeypatch, tmp_path):
+    from backend import assignment_service
+
+    helper_py = tmp_path / "simclr_given.py"
+    helper_py.write_text("def train_simclr(X, augment, nt_xent):\n    return None, []\n", encoding="utf-8")
+    captured = {}
+
+    def capture_prompt(system_prompt, user_prompt):
+        captured["system"] = system_prompt
+        captured["user"] = user_prompt
+        return {"cells": []}
+
+    monkeypatch.setattr(assignment_service, "_call_llm_json", capture_prompt)
+    assignment_service.generate_notebook_solution(
+        course_name="ML Paradigms",
+        title="WattWatch",
+        overview="Contrastive learning",
+        enriched_questions=[],
+        assignment_text="Use simclr_given.py",
+        work_dir=str(tmp_path),
+        dataset_files=["simclr_given.py"],
+    )
+    assert "def train_simclr" in captured["user"]
+    assert '"cell_type": "markdown"' in captured["system"]
+
+
 

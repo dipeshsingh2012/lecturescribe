@@ -768,7 +768,8 @@ def generate_first_draft(
     problem_statement: str,
     chat_history: List[Dict[str, Any]],
     course_context: str,
-    model_name: Optional[str] = None
+    model_name: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> str:
     """Synthesize a complete, rigorous, course-grounded first draft (Jupyter Notebook or Academic Document)."""
     t_draft = time.perf_counter()
@@ -783,12 +784,13 @@ def generate_first_draft(
             f"You are an expert Data Science & Machine Learning Lab Instructor and Student Co-Pilot for {course_name}. "
             "The assignment requires a complete, authentic, executable **Jupyter Notebook (.ipynb)** solution—NOT an academic research paper.\n\n"
             "STRICT JUPYTER NOTEBOOK FORMATTING GUIDELINES:\n"
-            "1. NOTEBOOK CELL STRUCTURE: Output a clean, alternating sequence of Markdown cells (explanations, headings, equations, analysis) and executable Python code cells fenced with ```python ... ```.\n"
+            "1. NOTEBOOK CELL STRUCTURE & EXACT PART HEADINGS: Output a clean, alternating sequence of Markdown cells and executable Python code cells fenced with ```python ... ```. Put an explicit Markdown heading with each requested part label (e.g., `## 1a`, `## 3c`) above its answer—never merge distinct parts or skip later tasks.\n"
             "2. NO ACADEMIC PAPER BOILERPLATE: Do NOT wrap the solution in a journal paper format (no 'Abstract', no 'Literature Review', no fabricated '## References' journal bibliography unless explicitly requested).\n"
-            "3. COMPLETE, RUNNABLE PYTHON CODE: Every ```python block must be clean, self-contained, and executable in Jupyter/Google Colab (proper imports, data loading/generation, train-test split, model training, evaluation metrics, visualizations with matplotlib/seaborn, and clear print outputs).\n"
-            "4. HONOR ALL LOCKED-IN PREFERENCES: Strictly follow every requirement agreed in the problem statement and discussion (e.g., exact train/test split ratio, models, evaluation metrics, bias-variance discussion, lab tasks).\n"
+            "3. COMPLETE, RUNNABLE PYTHON CODE & WORKSPACE REUSE: Every ```python block must be clean and executable in sequence (reuse cleaned DataFrames/models across cells without reloading raw uncleaned CSVs mid-notebook; import and call any uploaded workspace `.py` helper modules using their exact signatures; never tune hyperparameters or thresholds on the test split—use training CV / out-of-fold predictions).\n"
+            "4. HONOR ALL LOCKED-IN PREFERENCES & WRITTEN ANSWERS: Strictly follow every requirement, seed, split ratio, from-scratch constraint, by-hand mathematical derivation, and exact N-sentence written explanation requested in the prompt.\n"
             "5. MATHEMATICAL CLARITY: Use LaTeX math ($...$ inline, $$...$$ display) inside Markdown explanation cells where helpful, and connect interpretations to the underlying technical concepts without mentioning the course name, course code, phrases like 'taught in course sessions', or internal lecture video timestamps.\n"
-            "6. DIRECT OUTPUT ONLY: Output ONLY the notebook Markdown and ```python code cells—never output a conversational confirmation or ask the user to say 'Generate First Draft'."
+            f"6. AUTHENTIC HUMAN ENGINEERING VOICE: {_ANTI_AI_STYLE_RULE} Never include `**Reasoning**:` meta-blocks, `# Step 1:` tutorial fluff comments, or `=== Section ===` banner prints.\n"
+            "7. DIRECT OUTPUT ONLY: Output ONLY the notebook Markdown and ```python code cells—never output a conversational confirmation or ask the user to say 'Generate First Draft'."
         )
     else:
         system_prompt = (
@@ -822,6 +824,16 @@ def generate_first_draft(
         except Exception as lit_err:
             logger.warning(f"[Studio Draft Literature Notice]: {lit_err}")
 
+    ws_files_block = ""
+    if is_notebook and session_id:
+        try:
+            from backend.colab_kernel_service import get_dataset_schema_context
+            ds_ctx = get_dataset_schema_context(session_id)
+            if ds_ctx:
+                ws_files_block = f"Uploaded Workspace Datasets & Helper Modules:\n{ds_ctx}\n\n"
+        except Exception:
+            pass
+
     discussion_summary = _format_working_memory_dialogue(chat_history, recent_window=6)
     format_instruction = (
         "Generate the complete, executable Jupyter Notebook solution as alternating Markdown cells and ```python code cells."
@@ -833,18 +845,25 @@ def generate_first_draft(
         f"Document Title: {title}\n"
         f"Course: {course_name}\n"
         f"Original Problem Statement:\n{problem_statement}\n\n"
+        f"{ws_files_block}"
         f"Discussion & Outline History:\n{discussion_summary}\n\n"
         f"Course Knowledge Base:\n{course_context}\n\n"
         f"{lit_block}"
         f"{format_instruction}"
     )
 
+    is_complex_nb = is_notebook and _is_complex_multipart_notebook_prompt(problem_statement)
+    effective_model = model_name
+    if is_complex_nb and not (effective_model or "").strip():
+        effective_model = os.getenv("NOTEBOOK_AGENT_MODEL", "gemini-4-carbon").strip() or "gemini-4-carbon"
+
     draft = _call_studio_llm(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         task_type=TaskType.ASSIGNMENT,
-        max_tokens=8192,
-        preferred_model=model_name
+        max_tokens=16384 if is_complex_nb else 8192,
+        timeout=120 if is_complex_nb else 75,
+        preferred_model=effective_model,
     )
     clean_draft = draft.strip()
     if _is_offline_fallback(clean_draft):
@@ -1112,7 +1131,15 @@ def studio_chat_turn(
                 current_status = "drafting"
             else:
                 logger.info(f"[Studio Chat] Generating first draft via LLM for {session_id} using model {active_model}")
-                new_draft = generate_first_draft(cname, title, problem_statement, chat_history, course_context, model_name=active_model)
+                new_draft = generate_first_draft(
+                    cname,
+                    title,
+                    problem_statement,
+                    chat_history,
+                    course_context,
+                    model_name=active_model,
+                    session_id=session_id,
+                )
                 ai_reply = (
                     f"I have synthesized the **First Draft** of your document based on our discussion and grounded it in the "
                     f"course concepts from **{cname}**.\n\n"
@@ -2060,9 +2087,11 @@ def compile_studio_ipynb(
     raw_cells = parse_markdown_to_notebook_cells(content_to_compile)
     if not raw_cells:
         raw_cells = [{"cell_type": "markdown", "source": content_to_compile}]
+    t_step = time.perf_counter()
     logger.info(
-        f"[Studio IPYNB] Compiling notebook session_id={session_id} course='{clean_course}' "
-        f"title='{doc_title}' raw_cells={len(raw_cells)} execute={execute}"
+        f"[Studio IPYNB] Step 1/5 Loaded DB record & parsed markdown session_id={session_id} "
+        f"course='{clean_course}' title='{doc_title}' raw_cells={len(raw_cells)} execute={execute} "
+        f"elapsed={int(round((t_step - t_nb) * 1000))}ms"
     )
 
     def _to_unexecuted_nb_cells(cells: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -2086,22 +2115,36 @@ def compile_studio_ipynb(
                 })
         return out_cells
 
+    t_exec = time.perf_counter()
     if execute:
         try:
-            final_cells = execute_code_cells(raw_cells)
+            from backend.colab_kernel_service import get_session_work_dir, rehydrate_session_files_from_gcs
+            rehydrate_session_files_from_gcs(session_id, clean_course)
+            session_work_dir = get_session_work_dir(session_id)
+            final_cells = execute_code_cells(raw_cells, work_dir=session_work_dir)
         except Exception as exec_err:
             logger.warning(f"[Studio IPYNB Exec Notice]: {exec_err}. Exporting unexecuted cells.")
             final_cells = _to_unexecuted_nb_cells(raw_cells)
     else:
         final_cells = _to_unexecuted_nb_cells(raw_cells)
+    logger.info(
+        f"[Studio IPYNB] Step 2/5 Cell execution step finished session_id={session_id} "
+        f"execute={execute} final_cells={len(final_cells)} elapsed={int(round((time.perf_counter() - t_exec) * 1000))}ms"
+    )
 
+    t_build = time.perf_counter()
     notebook_obj = build_ipynb_structure(final_cells)
     notebook_json_str = json.dumps(notebook_obj, indent=2)
+    logger.info(
+        f"[Studio IPYNB] Step 3/5 Built nbformat v4 JSON session_id={session_id} "
+        f"bytes={len(notebook_json_str.encode('utf-8'))} elapsed={int(round((time.perf_counter() - t_build) * 1000))}ms"
+    )
 
     stripped_title = re.sub(r"(?:\.ipynb)+$", "", doc_title.strip(), flags=re.IGNORECASE)
     clean_base = re.sub(r"[^\w\-]+", "_", stripped_title).strip("_") or "assignment_solution"
     ipynb_filename = f"{clean_base}.ipynb"
     ipynb_blob = gcs_storage_service.get_assignment_blob_path(slug, session_id, ipynb_filename)
+    t_gcs = time.perf_counter()
     gcs_uploaded = True
     try:
         gcs_storage_service.upload_blob_bytes(
@@ -2112,7 +2155,12 @@ def compile_studio_ipynb(
     except Exception as gcs_err:
         gcs_uploaded = False
         logger.warning(f"[Studio IPYNB GCS Upload Notice]: {gcs_err}")
+    logger.info(
+        f"[Studio IPYNB] Step 4/5 GCS upload session_id={session_id} blob='{ipynb_blob}' "
+        f"uploaded={gcs_uploaded} elapsed={int(round((time.perf_counter() - t_gcs) * 1000))}ms"
+    )
 
+    t_db = time.perf_counter()
     updated = db_manager.update_studio_session(
         assignment_id=session_id,
         draft_markdown=content_to_compile,
@@ -2120,6 +2168,10 @@ def compile_studio_ipynb(
         notebook_blob_name=ipynb_blob if gcs_uploaded else None,
         status="completed" if gcs_uploaded else "drafting",
         title=doc_title,
+    )
+    logger.info(
+        f"[Studio IPYNB] Step 5/5 PostgreSQL update_studio_session session_id={session_id} "
+        f"elapsed={int(round((time.perf_counter() - t_db) * 1000))}ms"
     )
 
     code_cell_count = sum(1 for c in final_cells if c.get("cell_type") == "code")
@@ -2233,12 +2285,17 @@ def execute_studio_notebook_cell(
     cell_index: int,
     code: str,
     notebook_json: Optional[Dict[str, Any]] = None,
-    timeout_sec: int = 45,
+    timeout_sec: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Execute a single Python code cell in the persistent per-session kernel and persist outputs."""
-    from backend.colab_kernel_service import colab_kernel_manager, list_session_files
+    from backend.colab_kernel_service import (
+        DEFAULT_CELL_TIMEOUT_SEC,
+        colab_kernel_manager,
+        list_session_files,
+    )
 
-    exec_res = colab_kernel_manager.execute_cell(session_id, code or "", timeout_sec=timeout_sec)
+    resolved_timeout = DEFAULT_CELL_TIMEOUT_SEC if timeout_sec is None else timeout_sec
+    exec_res = colab_kernel_manager.execute_cell(session_id, code or "", timeout_sec=resolved_timeout)
     nb_obj = _resolve_and_persist_cell_output(session_id, cell_index, code, exec_res, notebook_json)
 
     return {
@@ -2259,12 +2316,17 @@ def stream_studio_notebook_cell(
     cell_index: int,
     code: str,
     notebook_json: Optional[Dict[str, Any]] = None,
-    timeout_sec: int = 45,
+    timeout_sec: Optional[int] = None,
 ):
     """Yield SSE JSON payloads while executing a code cell in the persistent session kernel."""
-    from backend.colab_kernel_service import colab_kernel_manager, list_session_files
+    from backend.colab_kernel_service import (
+        DEFAULT_CELL_TIMEOUT_SEC,
+        colab_kernel_manager,
+        list_session_files,
+    )
 
-    for event in colab_kernel_manager.execute_cell_stream(session_id, code or "", timeout_sec=timeout_sec):
+    resolved_timeout = DEFAULT_CELL_TIMEOUT_SEC if timeout_sec is None else timeout_sec
+    for event in colab_kernel_manager.execute_cell_stream(session_id, code or "", timeout_sec=resolved_timeout):
         if event.get("type") == "stream":
             yield f"data: {json.dumps(event)}\n\n"
         else:
@@ -2356,11 +2418,17 @@ def execute_studio_notebook_all(
     cells: Optional[List[Dict[str, Any]]] = None,
     draft_markdown: Optional[str] = None,
     restart_first: bool = False,
-    timeout_sec: int = 45,
+    timeout_sec: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Execute all code cells in sequence inside the persistent session kernel."""
-    from backend.colab_kernel_service import colab_kernel_manager, list_session_files
+    from backend.colab_kernel_service import (
+        DEFAULT_CELL_TIMEOUT_SEC,
+        colab_kernel_manager,
+        list_session_files,
+    )
     from backend.assignment_service import build_ipynb_structure
+
+    resolved_timeout = DEFAULT_CELL_TIMEOUT_SEC if timeout_sec is None else timeout_sec
 
     if restart_first:
         colab_kernel_manager.restart_kernel(session_id)
@@ -2379,7 +2447,7 @@ def execute_studio_notebook_all(
         ctype = "code" if c.get("cell_type") == "code" else "markdown"
         src_str = _source_to_str(c.get("source"))
         if ctype == "code":
-            res = colab_kernel_manager.execute_cell(session_id, src_str, timeout_sec=timeout_sec)
+            res = colab_kernel_manager.execute_cell(session_id, src_str, timeout_sec=resolved_timeout)
             executed_code_cells += 1
             if res.get("status") != "ok":
                 had_error = True
@@ -2418,24 +2486,88 @@ def execute_studio_notebook_all(
     }
 
 
+COMPLEX_PROMPT_MIN_CHARS = 900
+MAX_PINNED_BRIEF_CHARS = 16000
+_STANDALONE_NB_PLACEHOLDER_PREFIX = "Standalone LectureScribe Notebook for"
+
+
+def _is_complex_multipart_notebook_prompt(text: str) -> bool:
+    """Detect multi-part lab briefs (e.g., Tasks 1a..7b, 'from scratch') that warrant a frontier reasoning model."""
+    clean = (text or "").strip()
+    if len(clean) >= COMPLEX_PROMPT_MIN_CHARS:
+        return True
+    lower = clean.lower()
+    subpart_hits = sum(
+        1 for tok in ("1a", "1b", "2a", "2b", "3a", "4a", "5a", "6a", "7a", "task 1", "task 2", "task 3")
+        if tok in lower
+    )
+    return subpart_hits >= 3 or ("from scratch" in lower and subpart_hits >= 2)
+
+
+def _extract_pinned_assignment_brief(
+    session_id: str,
+    current_message: str,
+    chat_history: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Preserve the full multi-part assignment brief untruncated across all follow-up turns."""
+    saved_stmt = ""
+    try:
+        rec = db_manager.get_assignment_by_id(session_id)
+        if isinstance(rec, dict):
+            raw_stmt = str(rec.get("problem_statement") or "").strip()
+            if raw_stmt and not raw_stmt.startswith(_STANDALONE_NB_PLACEHOLDER_PREFIX):
+                saved_stmt = raw_stmt
+    except Exception:
+        pass
+    if len(saved_stmt) >= 400:
+        return saved_stmt[:MAX_PINNED_BRIEF_CHARS]
+
+    candidates: List[str] = []
+    for m in (chat_history or []):
+        if isinstance(m, dict) and str(m.get("role") or "").lower() == "user":
+            txt = str(m.get("content") or "").strip()
+            if len(txt) >= 600 or _is_complex_multipart_notebook_prompt(txt):
+                candidates.append(txt)
+    cur = (current_message or "").strip()
+    if len(cur) >= 600 or _is_complex_multipart_notebook_prompt(cur):
+        candidates.append(cur)
+    if not candidates:
+        return saved_stmt[:MAX_PINNED_BRIEF_CHARS]
+
+    best = max(candidates, key=len)[:MAX_PINNED_BRIEF_CHARS]
+    if session_id and len(best) > len(saved_stmt):
+        try:
+            db_manager.update_studio_session(assignment_id=session_id, problem_statement=best)
+        except Exception:
+            pass
+    return best
+
+
 def _resolve_session_pinned_model(
     session_id: str,
     explicit_model: Optional[str] = None,
+    prompt_hint: str = "",
 ) -> Tuple[str, bool]:
-    """Return (target_model, should_persist_pin) so all turns and cell assists in a notebook stay on one model."""
+    """Return (target_model, should_persist_pin) routing complex multi-part briefs to a frontier reasoning model."""
     clean_explicit = (explicit_model or "").strip()
     if clean_explicit:
         return clean_explicit, True
+    is_complex = _is_complex_multipart_notebook_prompt(prompt_hint)
+    agent_default = os.getenv("NOTEBOOK_AGENT_MODEL", "gemini-4-carbon").strip() or "gemini-4-carbon"
+    fast_default = os.getenv("NOTEBOOK_CHAT_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
     try:
         rec = db_manager.get_assignment_by_id(session_id)
         if isinstance(rec, dict):
             existing = str(rec.get("selected_model") or "").strip()
             if existing:
+                if is_complex and existing == fast_default and agent_default != fast_default:
+                    logger.info(f"[NotebookContext] Upgrading session_id={session_id} model to {agent_default} for multi-part brief")
+                    return agent_default, True
                 return existing, False
     except Exception:
         pass
-    default_model = os.getenv("NOTEBOOK_CHAT_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
-    return default_model, True
+    target = agent_default if is_complex else fast_default
+    return target, True
 
 
 def _persist_session_pinned_model(session_id: str, model_name: Optional[str]) -> None:
@@ -2482,7 +2614,8 @@ def colab_cell_assist(
 
     system_prompt = (
         f"You are the LectureScribe Colab Cell Co-Pilot for {course_name}. "
-        f"Your task: {action_instructions}\n\n"
+        f"Your task: {action_instructions}\n"
+        "Write clean, direct, human-grade Python (no `# Step 1:` tutorial fluff comments or `===` banner prints; import and call any workspace `.py` helper modules directly; never leak test-set labels into training/CV selection).\n\n"
         "Respond strictly as JSON with keys:\n"
         '- "explanation": concise 1-3 sentence explanation of the fix/change/concept.\n'
         '- "updated_source": the complete Python code for this cell (plain Python only, no markdown fences).'
@@ -2497,7 +2630,7 @@ def colab_cell_assist(
 
     from backend.llm_audit import new_request_id
     req_id = new_request_id()
-    pinned_model, should_pin = _resolve_session_pinned_model(session_id, model_name)
+    pinned_model, should_pin = _resolve_session_pinned_model(session_id, model_name, prompt_hint=cell_source)
     used_models: List[str] = []
     raw = _call_studio_llm(
         system_prompt=system_prompt,
@@ -2730,12 +2863,15 @@ def colab_notebook_chat(
         except (TypeError, ValueError):
             valid_active_idx = None
 
+    pinned_brief = _extract_pinned_assignment_brief(session_id, clean_msg, chat_history)
+    is_complex_brief = _is_complex_multipart_notebook_prompt(pinned_brief or clean_msg)
+
     for idx, c in enumerate(safe_cells[:40]):
         if not isinstance(c, dict):
             continue
         ctype = (c.get("cell_type") or "code").lower()
-        src = _source_to_str(c.get("source"))[:900]
-        out_summary = _summarize_cell_outputs(c.get("outputs")) if ctype == "code" else ""
+        src = _source_to_str(c.get("source"))[:1200]
+        out_summary = _summarize_cell_outputs(c.get("outputs"), max_chars=700) if ctype == "code" else ""
         active_marker = " (CURRENTLY SELECTED)" if valid_active_idx == idx else ""
         block = f"--- Cell {idx} ({ctype}){active_marker} ---\n{src}"
         if out_summary:
@@ -2749,7 +2885,7 @@ def colab_notebook_chat(
         if not isinstance(m, dict):
             continue
         role = str(m.get("role") or "user").upper()
-        content = str(m.get("content") or "").strip()[:800]
+        content = str(m.get("content") or "").strip()[:1200]
         if m.get("code"):
             content += f"\n[Suggested Code]\n{str(m['code'])[:400]}"
         elif isinstance(m.get("actions"), list) and m["actions"]:
@@ -2766,7 +2902,7 @@ def colab_notebook_chat(
 
     system_prompt = (
         f"You are the LectureScribe Colab AI Assistant for the course '{course_name}', working inside an interactive Jupyter notebook.\n"
-        "Behave like Google Colab's Gemini notebook chat:\n"
+        "Behave like an expert Jupyter Notebook Co-Pilot:\n"
         "1. Answer conceptual questions, explain existing cells/outputs/errors, and debug tracebacks conversationally using the full notebook context and conversation history.\n"
         "2. When the user ONLY asks a question or explanation, return an empty 'actions' list and give a clear Markdown answer in 'reply'.\n"
         "3. When the user asks to write code, add analysis/plots, add notes, or fix/modify an existing cell, include one or more structured items in 'actions':\n"
@@ -2774,11 +2910,13 @@ def colab_notebook_chat(
         "   - type='insert_markdown': insert a new Markdown explanation/heading cell. Supports the same 'insert_after' (-1, 0-based cell index k, or null).\n"
         "   - type='replace_cell': replace the source of an existing cell; MUST include integer 'cell_index' (0-based, matching 'Cell N' above).\n"
         "   - For consecutive inserts targeting the same anchor (e.g. a Markdown heading followed by its Code cell after Cell 4), use the same 'insert_after': 4 on both in order.\n"
-        "4. Multi-step lab & ML presentation standards:\n"
-        "   - For multi-step assignments, alternate clean `insert_markdown` section headers with `insert_code` cells (one logical step per pair).\n"
-        "   - Plot generated/loaded data early (Step 1/2) and use `display(pd.DataFrame(...))` for clean model comparison tables alongside labeled Matplotlib charts.\n"
-        "   - Apply sound ML hygiene: use `train_test_split` (report both train and test metrics), put `StandardScaler()` BEFORE and AFTER `PolynomialFeatures` on high-degree polynomials (to center x before raising to high powers and prevent ill-conditioning), prefer `LassoLarsCV` (exact path solver, zero ConvergenceWarnings) or `LassoCV(max_iter=100000, tol=1e-3)` alongside `RidgeCV`, and report coefficient norms/sparsity for L1/L2 comparisons.\n"
-        "   - Use exact column names and filenames from the uploaded workspace datasets when writing code.\n\n"
+        "4. Multi-step lab & ML engineering standards:\n"
+        "   - Put an explicit Markdown heading with each requested part label (e.g. `## 1a`, `## 3c`) above its code cell—never merge distinct part labels or skip later tasks.\n"
+        "   - Reuse the cleaned DataFrame and fitted models defined in earlier cells instead of reloading raw uncleaned CSV files mid-notebook.\n"
+        "   - Import and call any provided workspace `.py` helper modules directly using their exact function signatures shown in WORKSPACE DATASETS.\n"
+        "   - Never tune hyperparameters or decision thresholds on the test split; use training CV / out-of-fold predictions.\n"
+        "   - Whenever a part asks for a written explanation, manual derivation, or N-sentence answer, add a dedicated `insert_markdown` answer cell right after that part's code cell (quoting concrete numbers when execution outputs are visible, or clearly marking where run values plug in).\n"
+        "   - Write clean, direct, idiomatic student-grade Python without meta-prompt commentary.\n\n"
         "Respond strictly as valid JSON with keys:\n"
         '- "reply": Markdown string explaining your answer or the proposed cell changes.\n'
         '- "actions": array of objects (empty [] if no cell edits are needed), each with keys:\n'
@@ -2787,6 +2925,7 @@ def colab_notebook_chat(
 
     user_prompt = (
         f"WORKSPACE DATASETS:\n{ds_ctx}\n\n"
+        + (f"PINNED ASSIGNMENT BRIEF (UNTRUNCATED — HONOR ALL PARTS & CONSTRAINTS):\n{pinned_brief}\n\n" if pinned_brief and pinned_brief != clean_msg else "")
         + (f"COURSE LECTURE CONTEXT:\n{course_ctx}\n\n" if course_ctx else "")
         + f"CURRENT NOTEBOOK CELLS (0-based index):\n{notebook_str}\n\n"
         + f"CONVERSATION HISTORY:\n{history_str}\n\n"
@@ -2797,7 +2936,11 @@ def colab_notebook_chat(
     # Session-sticky model pinning: keep all turns in a notebook on one consistent model (with failover)
     from backend.llm_audit import new_request_id
     req_id = new_request_id()
-    pinned_model, should_pin = _resolve_session_pinned_model(session_id, model_name)
+    pinned_model, should_pin = _resolve_session_pinned_model(
+        session_id,
+        model_name,
+        prompt_hint=pinned_brief or clean_msg,
+    )
     used_models: List[str] = []
 
     raw = _call_studio_llm(
@@ -2808,8 +2951,8 @@ def colab_notebook_chat(
         max_tokens=16384,
         preferred_model=pinned_model,
         model_out=used_models,
-        timeout=60,
-        groq_timeout=45,
+        timeout=120 if is_complex_brief else 60,
+        groq_timeout=60 if is_complex_brief else 45,
         request_id=req_id,
         course_name=course_name,
     )

@@ -522,8 +522,11 @@ def enrich_questions_with_course_rag(course_name: str, questions: List[Dict[str,
 # =====================================================================
 
 def _uploaded_dataset_context(work_dir: str, dataset_files: List[str]) -> str:
-    """Describe uploaded datasets to the notebook generator without sending full files."""
+    """Describe uploaded datasets (CSV columns) and helper code/text files (.py, .txt, .md, .json) to the notebook generator."""
+    from backend.colab_kernel_service import _preview_workspace_text_file
+
     descriptions = []
+    used_preview_chars = 0
     for filename in dict.fromkeys(dataset_files or []):
         filename = str(filename).strip()
         if not filename:
@@ -544,12 +547,17 @@ def _uploaded_dataset_context(work_dir: str, dataset_files: List[str]) -> str:
                     logger.warning(
                         f"[Assignment Dataset Notice] Could not preview {filename}: {err}"
                     )
+            elif used_preview_chars < 14000:
+                preview = _preview_workspace_text_file(dataset_path, max_chars=min(6000, 14000 - used_preview_chars))
+                if preview:
+                    dataset_info["source_preview"] = preview
+                    used_preview_chars += len(preview)
         descriptions.append(dataset_info)
 
     if not descriptions:
         return ""
     return (
-        "User-uploaded dataset files available in the notebook execution directory "
+        "User-uploaded dataset & helper files available in the notebook execution directory "
         "(these are the actual assignment inputs):\n"
         f"{json.dumps(descriptions, ensure_ascii=False, indent=2)}\n\n"
     )
@@ -653,31 +661,27 @@ def generate_notebook_solution(
         )
 
     system_prompt = (
-        "You are an undergraduate university student completing a data science/programming lab assignment in Google Colab.\n"
-        "Generate a genuine, working Jupyter Notebook (.ipynb) solution matching real student Colab submissions.\n"
+        "You are a university student completing a data science & machine learning lab assignment in Jupyter / Google Colab.\n"
+        "Generate a genuine, top-to-bottom executable Jupyter Notebook (.ipynb) solution matching real high-scoring student submissions.\n"
         "Strict rules for authentic student submission:\n"
-        "1. Write practical, clean Python code that directly answers the professor's questions without academic preaching.\n"
-        "2. Put each question statement at the top of its code cell as clear comments, exactly like this:\n"
-        "   # Question I – Dataset Loading and Inspection\n"
-        "   # Write a Python program that loads the dataset (titanic.csv) and displays:\n"
-        "   # 1. The first five and last five rows of the dataset.\n"
-        "   # 2. Total rows and columns...\n"
-        "3. Use standard student coding patterns:\n"
-        "   - Standard library imports (import io, import pandas as pd, import numpy as np, from sklearn.preprocessing import ...)\n"
-        "   - Section print delimiters like: print('==============First 5 rows===========')\n"
-        "   - Calls to display(df.head()), display(df.tail()), print(f'Total Rows:', df.shape[0]), display(df.dtypes), display(df.isna().sum())\n"
+        "1. Put a clean Markdown heading cell (`\"cell_type\": \"markdown\"`) with the exact part or question label requested (e.g. `## 1a`, `## 3c`, `## Question 1`) above each part's code cell—never merge distinct sub-parts or skip later tasks.\n"
+        "2. Write practical, clean, direct Python code cells (`\"cell_type\": \"code\"`) without `# Step 1:` tutorial fluff or `print('====...')` AI banner giveaways:\n"
+        "   - Reuse cleaned DataFrames and fitted models across cells in sequence instead of reloading raw uncleaned CSVs mid-notebook.\n"
+        "   - Import and call any uploaded `.py` helper modules directly using their exact function signatures shown in `source_preview`.\n"
+        "   - Never leak test-set labels when choosing hyperparameters, polynomial degrees, or decision thresholds (use training CV / out-of-fold predictions).\n"
+        "   - Use `display(...)` for clean DataFrames and `plt.show()` for labeled plots.\n"
         "   - CRITICAL: If the uploaded Assignment Document Text contains the dataset inline (as a table, rows, CSV lines, or dictionary), you MUST construct the DataFrame using those EXACT rows, column names, and values from the PDF document (and save it to any referenced CSV filename such as 'cleaned_student_data.csv' via to_csv(index=False)). NEVER invent unrelated dummy data when the data is provided in the PDF!\n"
         "   - CRITICAL: User-uploaded dataset files listed in the prompt are real assignment inputs available in the notebook's working directory. Load the relevant uploaded file by its exact filename and use its actual columns and records. NEVER replace an uploaded dataset with generated, random, synthetic, or sample data; do not overwrite the uploaded source file. If an uploaded file cannot be read, report the error instead of fabricating data.\n"
         "   - If a question creates, cleans, or transforms a DataFrame and a subsequent question references an output CSV (such as 'cleaned_student_data.csv'), explicitly save it via df.to_csv('cleaned_student_data.csv', index=False) so later cells can load it cleanly.\n"
+        "3. Whenever a part asks for a written explanation, N-sentence interpretation, recommendation, or by-hand mathematical calculation, include a dedicated `\"cell_type\": \"markdown\"` cell written in plain, direct engineering prose (no AI clichés like 'delve', 'pivotal', '**Reasoning**:') obeying exact sentence-count limits.\n"
         "4. DO NOT add robotic AI commentary, promotional disclaimers, textbook lectures, or 'Generated by AI' labels. Keep it 100% focused, practical, and authentic to a student assignment.\n"
         f"{optimization_instructions}"
         "5. Output a valid JSON object matching:\n"
         "{\n"
         '  "cells": [\n'
-        '    {\n'
-        '      "cell_type": "code",\n'
-        '      "source": "# Question I - ...\\nimport pandas as pd\\n..."\n'
-        '    }\n'
+        '    {"cell_type": "markdown", "source": "## 1a"},\n'
+        '    {"cell_type": "code", "source": "import pandas as pd\\n..."},\n'
+        '    {"cell_type": "markdown", "source": "Concise 2-sentence interpretation..."}\n'
         '  ]\n'
         "}"
     )

@@ -36,7 +36,8 @@ from backend.database import to_course_slug
 logger = logging.getLogger("lecturescribe.colab_kernel")
 
 COLAB_WORK_ROOT = os.path.join("/tmp", "lecturescribe_colab")
-DEFAULT_CELL_TIMEOUT_SEC = 45
+DEFAULT_CELL_TIMEOUT_SEC = int(os.getenv("COLAB_DEFAULT_CELL_TIMEOUT_SEC", "180"))
+MAX_CELL_TIMEOUT_SEC = int(os.getenv("COLAB_MAX_CELL_TIMEOUT_SEC", "600"))
 KERNEL_IDLE_TTL_SEC = 15 * 60  # 15 minutes
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
 MAX_ACTIVE_KERNELS = int(os.getenv("COLAB_MAX_ACTIVE_KERNELS", "32"))
@@ -1144,15 +1145,61 @@ def delete_session_file(session_id: str, course_name: str, filename: str) -> boo
     return removed_local
 
 
+MAX_WORKSPACE_FILE_PREVIEW_CHARS = 6000
+MAX_TOTAL_WORKSPACE_CONTEXT_CHARS = 16000
+_PREVIEWABLE_TEXT_EXTENSIONS = frozenset({".py", ".txt", ".md", ".json", ".yaml", ".yml"})
+
+
+def _preview_workspace_text_file(filepath: str, max_chars: int = MAX_WORKSPACE_FILE_PREVIEW_CHARS) -> Optional[str]:
+    """Read a bounded UTF-8 source/text preview for helper modules (.py, .txt, .md, .json, .yaml), skipping binaries."""
+    ext = os.path.splitext(filepath)[1].lower()
+    if ext not in _PREVIEWABLE_TEXT_EXTENSIONS:
+        return None
+    try:
+        with open(filepath, "rb") as fh:
+            raw_chunk = fh.read(max_chars * 2 + 256)
+        if b"\x00" in raw_chunk:
+            return None
+        decoded = raw_chunk.decode("utf-8-sig", errors="replace").strip()
+        if not decoded:
+            return None
+        if len(decoded) > max_chars:
+            return decoded[:max_chars] + "\n# ... [truncated]"
+        return decoded
+    except Exception:
+        return None
+
+
 def get_dataset_schema_context(session_id: str) -> str:
-    """Format uploaded workspace files and CSV schemas for Co-Pilot grounding."""
+    """Format uploaded workspace files, CSV schemas, and helper .py/text file contents for Co-Pilot grounding."""
     files = list_session_files(session_id)
     if not files:
         return ""
-    lines = ["Workspace Dataset Files Available in Current Working Directory (load directly by filename):"]
+    work_dir = get_session_work_dir(session_id)
+    lines = ["Workspace Dataset & Helper Files Available in Current Working Directory (load/import directly by filename):"]
+    code_blocks: List[str] = []
+    used_preview_chars = 0
     for f in files:
-        desc = f"- `{f['filename']}` ({f['size_bytes']} bytes)"
+        fname = f["filename"]
+        desc = f"- `{fname}` ({f['size_bytes']} bytes)"
         if f.get("columns"):
             desc += f" | Columns: {', '.join(f['columns'])}"
         lines.append(desc)
+        remaining = MAX_TOTAL_WORKSPACE_CONTEXT_CHARS - used_preview_chars
+        if remaining >= 200:
+            try:
+                _, full_path = _resolve_contained_workspace_path(work_dir, fname)
+                preview = _preview_workspace_text_file(full_path, max_chars=min(MAX_WORKSPACE_FILE_PREVIEW_CHARS, remaining))
+                if preview:
+                    lang = "python" if fname.lower().endswith(".py") else ""
+                    code_blocks.append(f"#### Helper File Content: `{fname}`\n```{lang}\n{preview}\n```")
+                    used_preview_chars += len(preview)
+            except Exception:
+                continue
+    if code_blocks:
+        logger.info(
+            f"[NotebookContext] Included {len(code_blocks)} helper file preview(s) "
+            f"({used_preview_chars} chars) for session_id={session_id}"
+        )
+        lines.append("\n" + "\n\n".join(code_blocks))
     return "\n".join(lines)

@@ -516,3 +516,163 @@ def test_notebook_state_persists_content_title_and_chat_history():
     assert "x = 42" in loaded["draft_markdown"]
     assert loaded["notebook_json"]["cells"][0]["source"] == ["x = 42\n"]
     assert loaded["chat_history"] == chat_history
+
+
+def test_dataset_schema_context_previews_py_helpers_and_skips_binaries():
+    sid = "colab_test_py_preview_01"
+    helper_src = b"def gradient_check(loss_fn, tau=0.5):\n    return 1e-9\n"
+    binary_src = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    try:
+        upload_session_file(sid, "ML Paradigms", "simclr_given.py", helper_src)
+        upload_session_file(sid, "ML Paradigms", "fake.py", binary_src)
+        ctx = get_dataset_schema_context(sid)
+        assert "simclr_given.py" in ctx
+        assert "def gradient_check(loss_fn, tau=0.5):" in ctx
+        assert "IHDR" not in ctx
+    finally:
+        delete_session_file(sid, "ML Paradigms", "simclr_given.py")
+        delete_session_file(sid, "ML Paradigms", "fake.py")
+
+
+def test_colab_notebook_chat_pins_full_multipart_brief_across_turns(monkeypatch):
+    captured_prompts = []
+
+    def fake_llm(system_prompt, user_prompt, **kwargs):
+        captured_prompts.append((system_prompt, user_prompt, kwargs.get("preferred_model")))
+        return json.dumps({"reply": "Added Task 7.", "actions": []})
+
+    monkeypatch.setattr("backend.assignment_studio_service._call_studio_llm", fake_llm)
+
+    init = client.post(
+        "/api/course/ML%20Paradigms/assignments/studio/notebook/new",
+        json={"title": "WattWatch.ipynb", "force_new": True},
+    ).json()
+    sid = init["session_id"]
+
+    long_brief = (
+        "Task 1a: Clean dataset.\n"
+        + ("Filler detail line for Tasks 2-6.\n" * 40)
+        + "Task 7b: Train SimCLRNet for 60 epochs with tau=0.5 and report ARI_MARKER_7B."
+    )
+    resp = client.post(
+        f"/api/course/ML%20Paradigms/assignments/studio/{sid}/notebook/chat",
+        json={
+            "message": "Now implement Task 7b using the helper module.",
+            "chat_history": [
+                {"role": "user", "content": long_brief},
+                {"role": "assistant", "content": "Completed Tasks 1-6."},
+            ],
+            "cells": [],
+        },
+    )
+    assert resp.status_code == 200
+    assert captured_prompts
+    _, u_prompt, chosen_model = captured_prompts[-1]
+    assert "PINNED ASSIGNMENT BRIEF" in u_prompt
+    assert "ARI_MARKER_7B" in u_prompt
+    assert chosen_model == "gemini-4-carbon"
+
+
+def test_notebook_agent_stream_executes_auto_repairs_nan_and_enforces_rbac(monkeypatch):
+    call_idx = {"n": 0}
+
+    def fake_agent_llm(system_prompt, user_prompt, **kwargs):
+        call_idx["n"] += 1
+        if "Execution Planner" in system_prompt:
+            return json.dumps({
+                "groups": [{
+                    "id": "step_1",
+                    "title": "Task 1 (1a)",
+                    "parts": ["1a"],
+                    "goal": "Compute clean mean and explain in 1 sentence.",
+                    "needs_written_explanation": True,
+                }]
+            })
+        if "executing step" in system_prompt:
+            return json.dumps({
+                "cells": [
+                    {"cell_type": "markdown", "source": "## 1a"},
+                    {"cell_type": "code", "source": "print('NT-Xent Loss: nan')"},
+                ]
+            })
+        if "debugging a Python cell" in system_prompt:
+            return json.dumps({
+                "updated_source": "vals = [10, 20, 30]\nprint(f'Clean mean = {sum(vals)/len(vals):.1f}')"
+            })
+        if "AFTER seeing real execution outputs" in system_prompt:
+            assert "Clean mean = 20.0" in user_prompt
+            return json.dumps({
+                "markdown_cells": ["The verified clean mean from the run is 20.0 across 3 samples."]
+            })
+        return json.dumps({})
+
+    monkeypatch.setattr("backend.notebook_agent_service._call_studio_llm", fake_agent_llm)
+
+    init = client.post(
+        "/api/course/ML%20Paradigms/assignments/studio/notebook/new",
+        json={"title": "Agent_Verify.ipynb", "force_new": True},
+    ).json()
+    sid = init["session_id"]
+
+    try:
+        # 1. Negative validation check: extra="forbid" -> 422
+        bad_resp = client.post(
+            f"/api/course/ML%20Paradigms/assignments/studio/{sid}/notebook/agent-stream",
+            json={"message": "Solve 1a", "unexpected_field": True},
+        )
+        assert bad_resp.status_code == 422
+
+        # 2. Negative auth check: unauthenticated -> 401
+        saved_auth = client.headers.pop("Authorization", None)
+        unauth_resp = client.post(
+            f"/api/course/ML%20Paradigms/assignments/studio/{sid}/notebook/agent-stream",
+            json={"message": "Solve 1a"},
+        )
+        assert unauth_resp.status_code == 401
+        if saved_auth:
+            client.headers["Authorization"] = saved_auth
+
+        # 3. Negative IDOR check: different student cannot access owner's studio session -> 403
+        other_token = create_session_token("intruder@iiitdwd.ac.in")
+        monkeypatch.setattr(
+            db_manager,
+            "get_user_profile",
+            lambda e: {"email": (e or "").strip().lower(), "name": "Other", "role": "student", "system_role": "student"},
+        )
+        idor_resp = client.post(
+            f"/api/course/ML%20Paradigms/assignments/studio/{sid}/notebook/agent-stream",
+            json={"message": "Solve 1a"},
+            headers={"Authorization": f"Bearer {other_token}"},
+        )
+        assert idor_resp.status_code == 403
+
+        # Restore owner profile and run happy-path SSE with NaN self-repair
+        monkeypatch.setattr(
+            db_manager,
+            "get_user_profile",
+            lambda e: {"email": (e or "").strip().lower(), "name": "Dipesh", "role": "tutor", "system_role": "tutor"},
+        )
+        sse_resp = client.post(
+            f"/api/course/ML%20Paradigms/assignments/studio/{sid}/notebook/agent-stream",
+            json={"message": "Solve Task 1a and explain."},
+        )
+        assert sse_resp.status_code == 200
+        assert "text/event-stream" in sse_resp.headers.get("content-type", "")
+        events = [
+            json.loads(ln[5:].strip())
+            for ln in sse_resp.text.splitlines()
+            if ln.startswith("data:")
+        ]
+        step_events = [e for e in events if e.get("type") == "step"]
+        assert any(e["step"]["id"] == "plan" and e["step"]["status"] == "done" for e in step_events)
+        assert any("auto-repaired" in (e["step"].get("detail") or "") for e in step_events)
+        done_evts = [e for e in events if e.get("type") == "done"]
+        assert len(done_evts) == 1
+        assert done_evts[0]["status"] == "success"
+        cells_out = done_evts[0]["notebook_json"]["cells"]
+        assert len(cells_out) == 3
+        assert "20.0" in "".join(cells_out[2]["source"])
+    finally:
+        ks = colab_kernel_manager._sessions.pop(sid, None)
+        if ks:
+            ks.shutdown()

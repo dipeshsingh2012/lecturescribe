@@ -105,10 +105,22 @@ class LLMRouter:
         "gemini-pro-latest",
         "gemini-3.8-flash",
     )
+    QUIZ_TELEMETRY_TTL_SEC = 300.0
+    QUIZ_MIN_CALLS_FOR_DEMOTION = 5
+    QUIZ_DEMOTION_SUCCESS_RATE = 0.40
+    QUIZ_CONVENTION_ORDER = (
+        "gemini-flash-lite-latest",
+        "openai/gpt-oss-120b",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite-preview",
+    )
 
     def __init__(self):
         self._lock = threading.Lock()
         self._last_redis_sync = 0.0
+        self._quiz_telemetry_cache: Dict[str, Dict[str, Any]] = {}
+        self._quiz_telemetry_loaded_at: float = 0.0
+        self._http_session = requests.Session()
         self._models: Dict[str, ModelSpec] = {
             # --- Google Gemini Active Models (1M Context, Massive Throughput) ---
             "gemini-3.8-flash": ModelSpec(
@@ -723,6 +735,96 @@ class LLMRouter:
 
         return cooldown_sec
 
+    def _get_quiz_telemetry_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        """Load cached rolling quiz + 7d LLM audit telemetry (5-min TTL, safe DB fallback)."""
+        now = time.time()
+        with self._lock:
+            if now - self._quiz_telemetry_loaded_at < self.QUIZ_TELEMETRY_TTL_SEC:
+                return dict(self._quiz_telemetry_cache)
+        merged: Dict[str, Dict[str, Any]] = {}
+        try:
+            from backend.database import db_manager
+            if not getattr(db_manager, "postgres_url", ""):
+                return {}
+            quiz_dash = db_manager.get_llm_audit_dashboard(window="30d", task_type="quiz") or {}
+            all_dash = db_manager.get_llm_audit_dashboard(window="7d") or {}
+            for weight, dash in ((0.75, quiz_dash), (0.25, all_dash)):
+                for row in dash.get("models") or []:
+                    name = str(row.get("model_name") or "").strip()
+                    calls = int(row.get("total_calls") or 0)
+                    if not name or calls <= 0:
+                        continue
+                    rate = float(row.get("success_rate") or 0.0) / 100.0
+                    avg_ms = float(row["avg_latency_ms"]) if row.get("avg_latency_ms") is not None else None
+                    slot = merged.setdefault(name, {"calls": 0, "w_sum": 0.0, "w_rate": 0.0, "w_lat": 0.0, "w_lat_sum": 0.0})
+                    slot["calls"] += calls
+                    eff_w = weight * min(calls, 50)
+                    slot["w_sum"] += eff_w
+                    slot["w_rate"] += eff_w * rate
+                    if avg_ms is not None and rate > 0.0:
+                        slot["w_lat"] += eff_w * avg_ms
+                        slot["w_lat_sum"] += eff_w
+            snapshot = {
+                name: {
+                    "calls": s["calls"],
+                    "success_rate": (s["w_rate"] / s["w_sum"]) if s["w_sum"] > 0 else 0.0,
+                    "avg_latency_ms": (s["w_lat"] / s["w_lat_sum"]) if s["w_lat_sum"] > 0 else None,
+                }
+                for name, s in merged.items()
+            }
+            with self._lock:
+                self._quiz_telemetry_cache = snapshot
+                self._quiz_telemetry_loaded_at = now
+            return snapshot
+        except Exception as exc:
+            logger.warning("[LLMRouter] state=quiz_telemetry_fallback error=%s", exc)
+            return {}
+
+    def _score_quiz_candidate(
+        self,
+        spec: ModelSpec,
+        est_tokens: int,
+        telemetry: Dict[str, Dict[str, Any]],
+    ) -> tuple[int, float, int]:
+        """Rank a TaskType.QUIZ candidate using saved telemetry + convention priors."""
+        stats = telemetry.get(spec.name) or {}
+        calls = int(stats.get("calls") or 0)
+        obs_rate = float(stats.get("success_rate") or 0.0)
+        avg_ms = stats.get("avg_latency_ms")
+
+        degraded = calls >= self.QUIZ_MIN_CALLS_FOR_DEMOTION and obs_rate < self.QUIZ_DEMOTION_SUCCESS_RATE
+        tpm_tight = spec.provider == "groq" and est_tokens > int(spec.tpm_limit * 0.70)
+        tier = 2 if degraded else (1 if tpm_tight else 0)
+
+        # Bayesian-smoothed reliability so low-sample models blend smoothly with priors
+        prior_calls = 4.0
+        prior_rate = 0.78 if spec.name in self.QUIZ_CONVENTION_ORDER else 0.65
+        smoothed_rate = ((calls * obs_rate) + (prior_calls * prior_rate)) / (calls + prior_calls)
+
+        if avg_ms is not None and not degraded:
+            speed_score = max(0.0, 1.0 - min(float(avg_ms), 15000.0) / 15000.0)
+        else:
+            speed_score = 0.75 if (spec.provider == "groq" or "flash-lite" in spec.name.lower()) else 0.45
+
+        conv_idx = self.QUIZ_CONVENTION_ORDER.index(spec.name) if spec.name in self.QUIZ_CONVENTION_ORDER else len(self.QUIZ_CONVENTION_ORDER)
+        conv_fit = max(0.2, 1.0 - (conv_idx * 0.18))
+        if not spec.supports_json:
+            conv_fit *= 0.5
+        composite = (0.55 * smoothed_rate) + (0.30 * speed_score) + (0.15 * conv_fit)
+        return (tier, -round(composite, 4), spec.priority)
+
+    def get_quiz_race_pair(self, est_tokens: int = 0) -> List[str]:
+        """Return up to 2 top healthy QUIZ models, preferring distinct providers for sharding/hedging."""
+        candidates = self.get_candidate_models(TaskType.QUIZ, est_tokens=est_tokens)
+        if not candidates:
+            return []
+        telemetry = self._get_quiz_telemetry_snapshot()
+        healthy = [c for c in candidates if self._score_quiz_candidate(c, est_tokens, telemetry)[0] == 0]
+        pool = healthy or candidates
+        primary = pool[0]
+        backup = next((c for c in pool[1:] if c.provider != primary.provider), pool[1] if len(pool) > 1 else None)
+        return [primary.name, backup.name] if backup else [primary.name]
+
     def get_candidate_models(
         self,
         task_type: TaskType,
@@ -784,11 +886,14 @@ class LLMRouter:
                 return (provider_weight, m.priority)
             candidates.sort(key=submission_sort)
 
-        elif task_type in (TaskType.SUMMARY_SECTIONS, TaskType.QUIZ):
+        elif task_type == TaskType.SUMMARY_SECTIONS:
             # Fast structured JSON outputs: Gemini Flash Lite and Groq are both high performance.
-            def structured_sort(m: ModelSpec):
-                return m.priority
-            candidates.sort(key=structured_sort)
+            candidates.sort(key=lambda m: m.priority)
+
+        elif task_type == TaskType.QUIZ:
+            # Data-backed + convention ranking: demote <40% models and favor fast, resilient JSON models.
+            telemetry = self._get_quiz_telemetry_snapshot()
+            candidates.sort(key=lambda m: self._score_quiz_candidate(m, est_tokens, telemetry))
 
         elif task_type == TaskType.CORRECTION:
             # Multimodal audio cues require Gemini first
@@ -859,6 +964,7 @@ class LLMRouter:
         temperature: float = 0.2,
         max_tokens: int = 4096,
         groq_max_tokens: Optional[int] = None,
+        thinking_budget: Optional[int] = None,
         timeout: int = 60,
         groq_timeout: Optional[int] = None,
         preferred_model: Optional[str] = None,
@@ -899,7 +1005,7 @@ class LLMRouter:
             multimodal=multimodal,
             preferred_model=preferred_model,
         )
-        do_post = post_fn or requests.post
+        do_post = post_fn or self._http_session.post
         use_groq_json = json_mode if groq_json_mode is None else groq_json_mode
         eff_groq_max = groq_max_tokens if groq_max_tokens is not None else min(max_tokens, 4096)
         eff_groq_timeout = groq_timeout if groq_timeout is not None else timeout
@@ -1149,6 +1255,8 @@ class LLMRouter:
                     }
                     if use_groq_json:
                         payload["response_format"] = {"type": "json_object"}
+                    if thinking_budget == 0 and "gpt-oss" in model_name.lower():
+                        payload["reasoning_effort"] = "low"
 
                     resp = do_post(
                         "https://api.groq.com/openai/v1/chat/completions",

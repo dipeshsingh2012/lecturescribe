@@ -40,6 +40,10 @@
    - Right-click any video link: **"🎓 Open Video in LectureScribe"**.
    - Configurable host endpoints for local development (`localhost:5173`) and production deployment.
 
+7. **LMS Quiz Capture (`mod/quiz/review.php`):**
+   - Automatically detects Moodle Quiz Review pages (including paginated multi-page reviews, auto-fetching `showall=1` or sequential `&page=0..N`).
+   - Provides a single **`📥 Send to LectureScribe`** action (popup & floating pill) that extracts clean structured JSON (zero raw HTML) and sends strictly to your local LectureScribe backend (`http://localhost:8000/api/extension/import-quiz`) using your synced LectureScribe session token.
+
 
 ---
 

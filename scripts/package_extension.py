@@ -12,9 +12,10 @@ Usage:
   python3 scripts/package_extension.py --set firefox# Configure extension/manifest.json for Firefox
 """
 
+import copy
+import json
 import sys
 import zipfile
-import json
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -28,17 +29,36 @@ def get_base_manifest():
         return json.load(f)
 
 
-def set_active_manifest(target: str):
-    data = get_base_manifest()
-    if target == "firefox":
-        data["background"] = {"scripts": ["background/background.js"]}
-        print("🦊 Set extension/manifest.json background to background.scripts (Firefox)")
-    elif target == "chrome":
+def configure_manifest_for_target(base_data: dict, target: str) -> dict:
+    """Build browser-specific MV3 popup manifest for Chrome or Firefox."""
+    data = copy.deepcopy(base_data)
+    if not isinstance(data.get("action"), dict):
+        data["action"] = {}
+    data["action"]["default_popup"] = "popup/popup.html"
+    perms = list(dict.fromkeys(data.get("permissions") or []))
+    data["permissions"] = [p for p in perms if p != "sidePanel"]
+    data.pop("side_panel", None)
+    data.pop("sidebar_action", None)
+    if target == "chrome":
         data["background"] = {"service_worker": "background/background.js"}
-        print("🌐 Set extension/manifest.json background to background.service_worker (Chrome/Chromium)")
+    elif target == "firefox":
+        data["background"] = {"scripts": ["background/background.js"]}
     else:
-        print(f"Unknown target: {target}. Choose 'chrome' or 'firefox'.")
+        raise ValueError(f"Unknown target: {target}. Choose 'chrome' or 'firefox'.")
+    return data
+
+
+def set_active_manifest(target: str):
+    base_data = get_base_manifest()
+    try:
+        data = configure_manifest_for_target(base_data, target)
+    except ValueError as exc:
+        print(str(exc))
         sys.exit(1)
+    if target == "firefox":
+        print("🦊 Configured extension/manifest.json for Firefox (background.scripts + popup)")
+    else:
+        print("🌐 Configured extension/manifest.json for Chrome/Chromium (service_worker + popup)")
 
     with open(MANIFEST_PATH, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
@@ -60,9 +80,8 @@ def create_bundles():
                 continue
             files_to_pack.append((path, rel_path))
 
-    # 1. Chrome Bundle (with service_worker)
-    chrome_manifest = dict(base_data)
-    chrome_manifest["background"] = {"service_worker": "background/background.js"}
+    # 1. Chrome Bundle (service_worker + side_panel)
+    chrome_manifest = configure_manifest_for_target(base_data, "chrome")
     chrome_zip = DIST_DIR / f"lecturescribe-v{version}-chrome.zip"
     with zipfile.ZipFile(chrome_zip, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("manifest.json", json.dumps(chrome_manifest, indent=2) + "\n")
@@ -70,9 +89,8 @@ def create_bundles():
             zf.write(abs_p, rel_p)
     print(f"✅ Chrome archive:  {chrome_zip} ({chrome_zip.stat().st_size} bytes)")
 
-    # 2. Firefox Bundle (with background.scripts)
-    firefox_manifest = dict(base_data)
-    firefox_manifest["background"] = {"scripts": ["background/background.js"]}
+    # 2. Firefox Bundle (background.scripts + sidebar_action)
+    firefox_manifest = configure_manifest_for_target(base_data, "firefox")
     firefox_zip = DIST_DIR / f"lecturescribe-v{version}-firefox.zip"
     with zipfile.ZipFile(firefox_zip, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("manifest.json", json.dumps(firefox_manifest, indent=2) + "\n")

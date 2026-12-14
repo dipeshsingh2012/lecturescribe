@@ -58,6 +58,15 @@ from backend.calendar_ai_service import (
     sync_predicted_quizzes_to_calendar,
 )
 from backend.whatsapp_service import whatsapp_service
+from backend.lms_quiz_service import ExtensionImportQuizRequest, import_extension_lms_quiz
+from backend.quiz_solver_service import (
+    ExtensionQuickSolveRequest,
+    SolveQuizRequest,
+    load_and_authorize_quiz,
+    quick_solve_ephemeral_questions,
+    stream_solve_quiz_record,
+)
+from backend.auth_dependencies import get_current_user as _ext_get_current_user
 
 # Import extraction and service modules
 from backend.video_client import (
@@ -2078,6 +2087,45 @@ def extension_import(req: ExtensionImportRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to import lecture: {str(e)}")
+
+
+@app.post("/api/extension/quick-solve")
+def extension_quick_solve(
+    req: ExtensionQuickSolveRequest,
+    current_user: Dict[str, Any] = Depends(_ext_get_current_user),
+):
+    """Statelessly solve visible quiz question(s) for the extension without DB persistence."""
+    request_id = uuid.uuid4().hex[:12]
+    try:
+        return quick_solve_ephemeral_questions(req=req, current_user=current_user, request_id=request_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("[QuizSolver] state=quick_solve_error request_id=%s error=%s", request_id, exc)
+        raise HTTPException(status_code=500, detail="Failed to quick-solve quiz question.")
+
+
+@app.post("/api/extension/import-quiz")
+def extension_import_quiz(
+    req: ExtensionImportQuizRequest,
+    current_user: Dict[str, Any] = Depends(_ext_get_current_user),
+):
+    """Import a structured Original LMS quiz captured by the browser extension."""
+    try:
+        return import_extension_lms_quiz(
+            req=req,
+            user_email=str(current_user.get("email") or ""),
+            db=db_manager,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "[ExtQuizImport] Unhandled import error for user=%s: %s",
+            current_user.get("email"),
+            exc,
+        )
+        raise
 
 
 @app.post("/api/moodle/map-video", response_model=MoodleVideoMapResponse)
@@ -4753,6 +4801,39 @@ def delete_course_quiz_history_run(course_name: str, quiz_id: str, email: Option
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Quiz history for '{clean_id}' could not be deleted.")
     return {"status": "success", "success": True, "quiz_id": clean_id}
+
+
+@app.post("/api/course/{course_name}/quiz/history/{quiz_id}/solve")
+def solve_course_quiz_history_run(
+    course_name: str,
+    quiz_id: str,
+    req: SolveQuizRequest,
+    current_user: Dict[str, Any] = Depends(_ext_get_current_user),
+):
+    """Solve archived/imported quiz questions with Course RAG and stream SSE updates."""
+    request_id = uuid.uuid4().hex[:12]
+    record = load_and_authorize_quiz(
+        course_name=str(course_name or "").strip(),
+        quiz_id=str(quiz_id or "").strip(),
+        current_user=current_user,
+        db=db_manager,
+        request_id=request_id,
+    )
+    return StreamingResponse(
+        stream_solve_quiz_record(
+            record=record,
+            req=req,
+            current_user=current_user,
+            db=db_manager,
+            request_id=request_id,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ==============================================================================
@@ -7883,12 +7964,18 @@ def compile_studio_ipynb_endpoint(
     return res
 
 
+from backend.colab_kernel_service import (
+    DEFAULT_CELL_TIMEOUT_SEC as _DEFAULT_COLAB_TIMEOUT_SEC,
+    MAX_CELL_TIMEOUT_SEC as _MAX_COLAB_TIMEOUT_SEC,
+)
+
+
 class ColabExecuteCellRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     cell_index: int = Field(default=0, ge=0, le=500)
     code: str = Field(default="", max_length=200000)
     notebook_json: Optional[Dict[str, Any]] = None
-    timeout_sec: int = Field(default=45, ge=5, le=120)
+    timeout_sec: int = Field(default=_DEFAULT_COLAB_TIMEOUT_SEC, ge=5, le=_MAX_COLAB_TIMEOUT_SEC)
 
 
 class ColabExecuteAllRequest(BaseModel):
@@ -7896,7 +7983,7 @@ class ColabExecuteAllRequest(BaseModel):
     cells: Optional[List[Dict[str, Any]]] = None
     draft_markdown: Optional[str] = Field(default=None, max_length=500000)
     restart_first: bool = False
-    timeout_sec: int = Field(default=45, ge=5, le=120)
+    timeout_sec: int = Field(default=_DEFAULT_COLAB_TIMEOUT_SEC, ge=5, le=_MAX_COLAB_TIMEOUT_SEC)
 
 
 class ColabStateSaveRequest(BaseModel):
@@ -7965,7 +8052,7 @@ def colab_execute_cell_endpoint(
         cell_index=payload.cell_index,
         code=payload.code,
         notebook_json=payload.notebook_json,
-        timeout_sec=max(5, min(payload.timeout_sec, 120)),
+        timeout_sec=max(5, min(payload.timeout_sec, _MAX_COLAB_TIMEOUT_SEC)),
     )
 
 
@@ -7986,7 +8073,7 @@ def colab_execute_cell_stream_endpoint(
             cell_index=payload.cell_index,
             code=payload.code,
             notebook_json=payload.notebook_json,
-            timeout_sec=max(5, min(payload.timeout_sec, 120)),
+            timeout_sec=max(5, min(payload.timeout_sec, _MAX_COLAB_TIMEOUT_SEC)),
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -8031,7 +8118,7 @@ def colab_execute_all_endpoint(
         cells=payload.cells,
         draft_markdown=payload.draft_markdown,
         restart_first=payload.restart_first,
-        timeout_sec=max(5, min(payload.timeout_sec, 120)),
+        timeout_sec=max(5, min(payload.timeout_sec, _MAX_COLAB_TIMEOUT_SEC)),
     )
 
 
@@ -8208,6 +8295,16 @@ class ColabNotebookChatRequest(BaseModel):
     active_cell_index: Optional[int] = Field(default=None, ge=0, le=500)
 
 
+class ColabNotebookAgentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(..., min_length=1, max_length=30000)
+    chat_history: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=50)
+    cells: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=200)
+    model_name: Optional[str] = Field(default=None, max_length=120)
+    max_steps: int = Field(default=8, ge=1, le=10)
+    restart_kernel_first: bool = Field(default=False)
+
+
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/chat")
 def colab_notebook_chat_endpoint(
     course_name: str,
@@ -8231,6 +8328,33 @@ def colab_notebook_chat_endpoint(
         )
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/agent-stream")
+def colab_notebook_agent_stream_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabNotebookAgentRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    from backend.notebook_agent_service import stream_notebook_agent_run
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    clean_sid = session_id.strip()
+    _require_studio_session_access(clean_course, clean_sid, current_user)
+    return StreamingResponse(
+        stream_notebook_agent_run(
+            session_id=clean_sid,
+            course_name=clean_course,
+            message=payload.message,
+            chat_history=payload.chat_history,
+            initial_cells=payload.cells,
+            model_name=payload.model_name,
+            max_steps=payload.max_steps,
+            restart_kernel_first=payload.restart_kernel_first,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers in ColabNotebookEditor.jsx or elsewhere.

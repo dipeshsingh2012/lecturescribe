@@ -2867,7 +2867,8 @@ class RelationalDBManager:
         answers: Optional[Dict[str, Any]] = None,
         score: int = 0,
         total_questions: int = 0,
-        completed: bool = False
+        completed: bool = False,
+        overwrite_quiz_json: bool = False,
     ) -> bool:
         """Persist a course quiz run/attempt into history."""
         if not course_name or not quiz_id or not quiz_data:
@@ -2893,6 +2894,9 @@ class RelationalDBManager:
         found_mem = False
         for item in self._course_quiz_history_memory:
             if item.get("quiz_id") == quiz_id:
+                if overwrite_quiz_json:
+                    item["quiz_json"] = quiz_data
+                    item["course_name"] = canonical_name
                 item["answers"] = answers_dict
                 item["score"] = score
                 item["total_questions"] = tot_q
@@ -2924,15 +2928,23 @@ class RelationalDBManager:
         conn = None
         try:
             conn = self._get_connection()
+            overwrite_sql = (
+                "quiz_json = EXCLUDED.quiz_json, "
+                "course_slug = EXCLUDED.course_slug, "
+                "course_name = EXCLUDED.course_name, "
+                if overwrite_quiz_json
+                else ""
+            )
             with conn:
                 with conn.cursor() as cursor:
-                    cursor.execute("""
+                    cursor.execute(f"""
                         INSERT INTO lecturescribe_course_quiz_history 
                             (quiz_id, course_slug, course_name, course_id, user_email, quiz_json, answers, score, total_questions, completed, updated_at)
                         VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, CURRENT_TIMESTAMP)
                         ON CONFLICT (quiz_id)
                         DO UPDATE SET
                             course_id = COALESCE(EXCLUDED.course_id, lecturescribe_course_quiz_history.course_id),
+                            {overwrite_sql}
                             answers = EXCLUDED.answers,
                             score = EXCLUDED.score,
                             total_questions = EXCLUDED.total_questions,
@@ -2953,7 +2965,7 @@ class RelationalDBManager:
                     conn.commit()
             return True
         except Exception as e:
-            print(f"[PostgreSQL Warning] save_course_quiz_history error for '{quiz_id}': {e}")
+            logger.warning("[Database] save_course_quiz_history PostgreSQL error for '%s': %s", quiz_id, e)
             return True
         finally:
             if conn:
@@ -2987,6 +2999,9 @@ class RelationalDBManager:
                     "source": (item.get("quiz_json") or {}).get("source", "ai_generated"),
                     "is_original_lms": bool((item.get("quiz_json") or {}).get("is_original_lms", False) or (item.get("quiz_json") or {}).get("source") == "original_lms"),
                     "source_label": (item.get("quiz_json") or {}).get("source_label", ""),
+                    "has_answer_key": bool((item.get("quiz_json") or {}).get("has_answer_key", True)),
+                    "attempt_mode": (item.get("quiz_json") or {}).get("attempt_mode", ""),
+                    "ai_solved_count": int(((item.get("quiz_json") or {}).get("ai_solve_meta") or {}).get("solved_count") or 0),
                     "reference_quiz_id": (item.get("quiz_json") or {}).get("reference_quiz_id", ""),
                     "reference_quiz_title": (item.get("quiz_json") or {}).get("reference_quiz_title", ""),
                     "difficulty": (item.get("quiz_json") or {}).get("difficulty", "medium"),
@@ -3013,6 +3028,9 @@ class RelationalDBManager:
                                    COALESCE(quiz_json->>'source', 'ai_generated') AS source,
                                    COALESCE((quiz_json->>'is_original_lms')::boolean, false) AS is_original_lms,
                                    COALESCE(quiz_json->>'source_label', '') AS source_label,
+                                   COALESCE((quiz_json->>'has_answer_key')::boolean, true) AS has_answer_key,
+                                   COALESCE(quiz_json->>'attempt_mode', '') AS attempt_mode,
+                                   COALESCE((quiz_json->'ai_solve_meta'->>'solved_count')::int, 0) AS ai_solved_count,
                                    COALESCE(quiz_json->>'reference_quiz_id', '') AS reference_quiz_id,
                                    COALESCE(quiz_json->>'reference_quiz_title', '') AS reference_quiz_title,
                                    COALESCE(quiz_json->>'difficulty', 'medium') AS difficulty,
@@ -3031,6 +3049,9 @@ class RelationalDBManager:
                                    COALESCE(quiz_json->>'source', 'ai_generated') AS source,
                                    COALESCE((quiz_json->>'is_original_lms')::boolean, false) AS is_original_lms,
                                    COALESCE(quiz_json->>'source_label', '') AS source_label,
+                                   COALESCE((quiz_json->>'has_answer_key')::boolean, true) AS has_answer_key,
+                                   COALESCE(quiz_json->>'attempt_mode', '') AS attempt_mode,
+                                   COALESCE((quiz_json->'ai_solve_meta'->>'solved_count')::int, 0) AS ai_solved_count,
                                    COALESCE(quiz_json->>'reference_quiz_id', '') AS reference_quiz_id,
                                    COALESCE(quiz_json->>'reference_quiz_title', '') AS reference_quiz_title,
                                    COALESCE(quiz_json->>'difficulty', 'medium') AS difficulty,
@@ -3058,6 +3079,9 @@ class RelationalDBManager:
                             "source": src,
                             "is_original_lms": is_orig,
                             "source_label": r.get("source_label") or ("Original LMS" if is_orig else ""),
+                            "has_answer_key": bool(r.get("has_answer_key", True)),
+                            "attempt_mode": r.get("attempt_mode") or "",
+                            "ai_solved_count": int(r.get("ai_solved_count") or 0),
                             "reference_quiz_id": r.get("reference_quiz_id") or "",
                             "reference_quiz_title": r.get("reference_quiz_title") or "",
                             "difficulty": r.get("difficulty") or "medium",
@@ -3082,6 +3106,9 @@ class RelationalDBManager:
                     "source": (item.get("quiz_json") or {}).get("source", "ai_generated"),
                     "is_original_lms": bool((item.get("quiz_json") or {}).get("is_original_lms", False) or (item.get("quiz_json") or {}).get("source") == "original_lms"),
                     "source_label": (item.get("quiz_json") or {}).get("source_label", ""),
+                    "has_answer_key": bool((item.get("quiz_json") or {}).get("has_answer_key", True)),
+                    "attempt_mode": (item.get("quiz_json") or {}).get("attempt_mode", ""),
+                    "ai_solved_count": int(((item.get("quiz_json") or {}).get("ai_solve_meta") or {}).get("solved_count") or 0),
                     "reference_quiz_id": (item.get("quiz_json") or {}).get("reference_quiz_id", ""),
                     "reference_quiz_title": (item.get("quiz_json") or {}).get("reference_quiz_title", ""),
                     "difficulty": (item.get("quiz_json") or {}).get("difficulty", "medium"),

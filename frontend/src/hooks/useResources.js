@@ -30,6 +30,7 @@ export function useResources(activeVideoId, selectedCourse, googleUser) {
         }
         if (validTab !== 'quiz') {
           url.searchParams.delete('quiz');
+          url.searchParams.delete('mode');
         }
         window.history.replaceState({}, '', url.pathname + (url.search || ''));
       } catch (e) {

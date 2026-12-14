@@ -1,7 +1,8 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { API_BASE } from '../utils/constants';
-import { normalizeCourseSlug, getCourseTabFromPath, getCourseQuizIdFromPath } from '../utils/routing';
+import { normalizeCourseSlug, getCourseTabFromPath, getCourseQuizIdFromPath, getCourseQuizModeFromPath } from '../utils/routing';
 import { requestDetailedQuizExplanation } from '../utils/quizHelpers';
+import { useQuizSolverStream } from './useQuizSolverStream';
 
 export function filterAcademicQuestions(questions) {
   if (!Array.isArray(questions)) return [];
@@ -57,10 +58,11 @@ export default function useCourseQuiz(courseName, userEmail = null) {
   const [explanationLoading, setExplanationLoading] = useState({});
   const [expandedExplanation, setExpandedExplanation] = useState({});
 
-  // History & Review/Replay states
+  // History & Review/Replay/Solve states
   const [quizHistory, setQuizHistory] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [reviewMode, setReviewMode] = useState(false);
+  const [solveMode, setSolveMode] = useState(false);
   const [replayingQuizId, setReplayingQuizId] = useState(null);
 
   // Quiz Complexity & Settings state
@@ -117,6 +119,7 @@ export default function useCourseQuiz(courseName, userEmail = null) {
     setQuizGenerating(Boolean(generate));
     setQuizError(null);
     setReviewMode(false);
+    setSolveMode(false);
     setReplayingQuizId(null);
     setQuizSubmitted(false);
     setAutoSubmitted(false);
@@ -251,6 +254,7 @@ export default function useCourseQuiz(courseName, userEmail = null) {
       setDetailedExplanations({});
       setQuizError(null);
       setReviewMode(false);
+      setSolveMode(false);
       setReplayingQuizId(null);
       setHasFetched(false);
       if (courseSlug) {
@@ -298,9 +302,9 @@ export default function useCourseQuiz(courseName, userEmail = null) {
         const total = quizData?.questions?.length || 0;
         const currentScore = (quizData?.questions || []).reduce((acc, q) => {
           const choice = next[q.id];
-          return choice === q.correct_index ? acc + 1 : acc;
+          return Number.isInteger(q.correct_index) && choice === q.correct_index ? acc + 1 : acc;
         }, 0);
-        const isDone = total > 0 && Object.keys(next).length === total;
+        const isDone = !solveMode && total > 0 && Object.keys(next).length === total;
 
         fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/quiz/answers`, {
           method: 'POST',
@@ -319,7 +323,7 @@ export default function useCourseQuiz(courseName, userEmail = null) {
 
       return next;
     });
-  }, [courseSlug, quizData, replayingQuizId, userEmail, fetchQuizHistory, quizSubmitted, autoSubmitted, reviewMode]);
+  }, [courseSlug, quizData, replayingQuizId, userEmail, fetchQuizHistory, quizSubmitted, autoSubmitted, reviewMode, solveMode]);
 
   const clearAnswer = useCallback((questionId) => {
     if (quizSubmitted || autoSubmitted || reviewMode) return;
@@ -331,7 +335,7 @@ export default function useCourseQuiz(courseName, userEmail = null) {
       if (courseSlug) {
         const currentScore = (quizData?.questions || []).reduce((acc, q) => {
           const choice = next[q.id];
-          return choice === q.correct_index ? acc + 1 : acc;
+          return Number.isInteger(q.correct_index) && choice === q.correct_index ? acc + 1 : acc;
         }, 0);
 
         fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/quiz/answers`, {
@@ -354,9 +358,10 @@ export default function useCourseQuiz(courseName, userEmail = null) {
   const finishQuiz = useCallback(() => {
     if (!courseSlug || !quizData) return;
     setQuizSubmitted(true);
+    setSolveMode(false);
     const currentScore = (quizData?.questions || []).reduce((acc, q) => {
       const choice = selectedAnswers[q.id];
-      return choice === q.correct_index ? acc + 1 : acc;
+      return Number.isInteger(q.correct_index) && choice === q.correct_index ? acc + 1 : acc;
     }, 0);
 
     fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/quiz/answers`, {
@@ -375,6 +380,7 @@ export default function useCourseQuiz(courseName, userEmail = null) {
   const resetQuiz = useCallback(() => {
     setSelectedAnswers({});
     setReviewMode(false);
+    setSolveMode(false);
     setQuizSubmitted(false);
     setAutoSubmitted(false);
     setExamStarted(false);
@@ -392,6 +398,7 @@ export default function useCourseQuiz(courseName, userEmail = null) {
   const exitReplay = useCallback(() => {
     setReplayingQuizId(null);
     setReviewMode(false);
+    setSolveMode(false);
     setQuizSubmitted(false);
     setAutoSubmitted(false);
     setExamStarted(false);
@@ -421,8 +428,10 @@ export default function useCourseQuiz(courseName, userEmail = null) {
     }
   }, [courseSlug, userEmail, replayingQuizId, exitReplay]);
 
-  const loadPastQuiz = useCallback(async (quizId, forReplay = false) => {
+  const loadPastQuiz = useCallback(async (quizId, modeOrForReplay = false) => {
     if (!courseSlug || !quizId) return;
+    const isSolve = modeOrForReplay === 'solve';
+    const isReplay = modeOrForReplay === true || modeOrForReplay === 'replay';
     setQuizLoading(true);
     try {
       const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/quiz/history/${encodeURIComponent(quizId)}`);
@@ -447,10 +456,20 @@ export default function useCourseQuiz(courseName, userEmail = null) {
       const isPastTimed = sanitized.timed !== false;
       const pastSeconds = isPastTimed ? ((sanitized.duration_minutes || sanitized.time_limit_minutes || 20) * 60) : null;
 
-      if (forReplay) {
+      if (isSolve) {
+        setReplayingQuizId(quizId);
+        setSelectedAnswers(data.answers || {});
+        setReviewMode(false);
+        setSolveMode(true);
+        setQuizSubmitted(false);
+        setAutoSubmitted(false);
+        setExamStarted(true);
+        setTimeLeft(null);
+      } else if (isReplay) {
         setReplayingQuizId(quizId);
         setSelectedAnswers({});
         setReviewMode(false);
+        setSolveMode(false);
         setQuizSubmitted(false);
         setAutoSubmitted(false);
         setExamStarted(false);
@@ -459,6 +478,7 @@ export default function useCourseQuiz(courseName, userEmail = null) {
         setReplayingQuizId(null);
         setSelectedAnswers(data.answers || {});
         setReviewMode(true);
+        setSolveMode(false);
         setExamStarted(true);
       }
     } catch (err) {
@@ -466,10 +486,123 @@ export default function useCourseQuiz(courseName, userEmail = null) {
       setQuizError(err.message || 'Unable to open past quiz');
     } finally {
       setQuizLoading(false);
+      setHasFetched(true);
     }
   }, [courseSlug]);
 
-  // Sync active quiz_id into the URL query string (?tab=quiz&quiz=<quiz_id>)
+  const enterSolveMode = useCallback(() => {
+    const activeId = quizData?.quiz_id || replayingQuizId || null;
+    if (activeId) {
+      setReplayingQuizId(activeId);
+    }
+    setReviewMode(false);
+    setSolveMode(true);
+    setQuizSubmitted(false);
+    setAutoSubmitted(false);
+    setExamStarted(true);
+    setTimeLeft(null);
+  }, [quizData?.quiz_id, replayingQuizId]);
+
+  const applyAiSolution = useCallback((questionId, aiSolution) => {
+    if (questionId == null || !aiSolution) return;
+    setQuizData((prev) => {
+      if (!prev || !Array.isArray(prev.questions)) return prev;
+      const nextQuestions = prev.questions.map((q) =>
+        Number(q.id) === Number(questionId) ? { ...q, ai_solution: aiSolution } : q
+      );
+      const solvedCount = nextQuestions.filter((q) => Number.isInteger(q.ai_solution?.predicted_index)).length;
+      return {
+        ...prev,
+        questions: nextQuestions,
+        ai_solve_meta: {
+          ...(prev.ai_solve_meta || {}),
+          model: aiSolution.model || prev.ai_solve_meta?.model,
+          solved_count: solvedCount,
+          total_questions: nextQuestions.length
+        }
+      };
+    });
+    if (Number.isInteger(aiSolution.predicted_index) && aiSolution.predicted_index >= 0) {
+      setSelectedAnswers((prev) => ({
+        ...prev,
+        [questionId]: aiSolution.predicted_index
+      }));
+    }
+  }, []);
+
+  const handleSolveDone = useCallback((doneEvt) => {
+    if (doneEvt?.ai_solve_meta) {
+      setQuizData((prev) => (prev ? { ...prev, ai_solve_meta: doneEvt.ai_solve_meta } : prev));
+    }
+    if (doneEvt?.answers && typeof doneEvt.answers === 'object') {
+      setSelectedAnswers((prev) => ({ ...prev, ...doneEvt.answers }));
+    }
+    fetchQuizHistory();
+  }, [fetchQuizHistory]);
+
+  const solverStream = useQuizSolverStream({
+    courseSlug,
+    onQuestionSolved: applyAiSolution,
+    onSolveDone: handleSolveDone
+  });
+
+  const applyAllAiAnswers = useCallback(() => {
+    if (quizSubmitted || autoSubmitted || reviewMode) return;
+    const questionsList = quizData?.questions || [];
+    if (!questionsList.length) return;
+    setSelectedAnswers((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const q of questionsList) {
+        const pred = q.ai_solution?.predicted_index;
+        if (Number.isInteger(pred) && pred >= 0 && pred < (q.options?.length || 0)) {
+          if (next[q.id] !== pred) {
+            next[q.id] = pred;
+            changed = true;
+          }
+        }
+      }
+      if (!changed) return prev;
+      if (courseSlug) {
+        const currentScore = questionsList.reduce((acc, q) => {
+          const choice = next[q.id];
+          return Number.isInteger(q.correct_index) && choice === q.correct_index ? acc + 1 : acc;
+        }, 0);
+        fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/quiz/answers`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            user_email: userEmail || 'anonymous',
+            answers: next,
+            score: currentScore,
+            completed: false,
+            quiz_id: quizData?.quiz_id || replayingQuizId
+          })
+        }).catch((e) => console.warn('Database answer save error:', e));
+      }
+      return next;
+    });
+  }, [quizSubmitted, autoSubmitted, reviewMode, quizData, courseSlug, userEmail, replayingQuizId]);
+
+  const clearAllAnswers = useCallback(() => {
+    if (quizSubmitted || autoSubmitted || reviewMode) return;
+    setSelectedAnswers({});
+    if (courseSlug && (quizData?.quiz_id || replayingQuizId)) {
+      fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/quiz/answers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          user_email: userEmail || 'anonymous',
+          answers: {},
+          score: 0,
+          completed: false,
+          quiz_id: quizData?.quiz_id || replayingQuizId
+        })
+      }).catch((e) => console.warn('Database answer clear error:', e));
+    }
+  }, [quizSubmitted, autoSubmitted, reviewMode, courseSlug, quizData?.quiz_id, replayingQuizId, userEmail]);
+
+  // Sync active quiz_id and optional mode=solve into URL query string (?tab=quiz&quiz=<quiz_id>)
   const activeQuizId = replayingQuizId || quizData?.quiz_id || null;
   useEffect(() => {
     if (typeof window === 'undefined' || !courseSlug) return;
@@ -477,17 +610,25 @@ export default function useCourseQuiz(courseName, userEmail = null) {
     try {
       const url = new URL(window.location.href);
       const currentParam = url.searchParams.get('quiz');
+      const currentMode = url.searchParams.get('mode');
+      const targetMode = solveMode ? 'solve' : null;
       if (activeQuizId) {
-        if (currentParam !== activeQuizId) {
+        if (currentParam !== activeQuizId || currentMode !== targetMode) {
           url.searchParams.set('quiz', activeQuizId);
+          if (targetMode) {
+            url.searchParams.set('mode', targetMode);
+          } else {
+            url.searchParams.delete('mode');
+          }
           window.history.replaceState({}, '', url.pathname + (url.search || ''));
         }
-      } else if (currentParam && hasFetched) {
+      } else if ((currentParam || currentMode) && hasFetched) {
         url.searchParams.delete('quiz');
+        url.searchParams.delete('mode');
         window.history.replaceState({}, '', url.pathname + (url.search || ''));
       }
     } catch (_) {}
-  }, [activeQuizId, courseSlug, hasFetched]);
+  }, [activeQuizId, solveMode, courseSlug, hasFetched]);
 
   // Deep-link: auto-load a specific quiz if ?quiz=<quiz_id> is present in the URL
   const deepLinkedQuizRef = useRef('');
@@ -496,19 +637,20 @@ export default function useCourseQuiz(courseName, userEmail = null) {
     if (getCourseTabFromPath() !== 'quiz') return;
     const urlQuizId = getCourseQuizIdFromPath();
     if (!urlQuizId) return;
-    const key = `${courseSlug}:${urlQuizId}`;
+    const urlQuizMode = getCourseQuizModeFromPath();
+    const key = `${courseSlug}:${urlQuizId}:${urlQuizMode || 'review'}`;
     if (deepLinkedQuizRef.current === key) return;
     if (quizData?.quiz_id === urlQuizId || replayingQuizId === urlQuizId) {
       deepLinkedQuizRef.current = key;
       return;
     }
     deepLinkedQuizRef.current = key;
-    loadPastQuiz(urlQuizId, false);
+    loadPastQuiz(urlQuizId, urlQuizMode === 'solve' ? 'solve' : false);
   }, [courseSlug, quizData?.quiz_id, replayingQuizId, loadPastQuiz]);
 
   const totalQuestions = quizData?.questions?.length || 0;
   const answeredCount = Object.keys(selectedAnswers).length;
-  const isCompleted = totalQuestions > 0 && (answeredCount === totalQuestions || reviewMode || quizSubmitted || autoSubmitted);
+  const isCompleted = totalQuestions > 0 && ((!solveMode && answeredCount === totalQuestions) || reviewMode || quizSubmitted || autoSubmitted);
 
   // Countdown Timer & Auto-Submit on Expiry (active in timed mode)
   useEffect(() => {
@@ -545,7 +687,7 @@ export default function useCourseQuiz(courseName, userEmail = null) {
 
   const score = (quizData?.questions || []).reduce((acc, q) => {
     const userChoice = selectedAnswers[q.id];
-    return userChoice === q.correct_index ? acc + 1 : acc;
+    return Number.isInteger(q.correct_index) && userChoice === q.correct_index ? acc + 1 : acc;
   }, 0);
 
   const marksPerQuestion = 0.5;
@@ -559,11 +701,21 @@ export default function useCourseQuiz(courseName, userEmail = null) {
       acc[key] = { total: 0, correct: 0, lecture_id: q.lecture_id };
     }
     acc[key].total += 1;
-    if (selectedAnswers[q.id] === q.correct_index) {
+    if (Number.isInteger(q.correct_index) && selectedAnswers[q.id] === q.correct_index) {
       acc[key].correct += 1;
     }
     return acc;
   }, {});
+
+  const hasOfficialAnswerKey = (quizData?.questions || []).some((q) => Number.isInteger(q.correct_index));
+  const aiSolvedCount = (quizData?.questions || []).filter((q) =>
+    Number.isInteger(q.ai_solution?.predicted_index)
+  ).length;
+  const aiScore = (quizData?.questions || []).reduce((acc, q) => {
+    const userChoice = selectedAnswers[q.id];
+    const pred = q.ai_solution?.predicted_index;
+    return Number.isInteger(pred) && userChoice === pred ? acc + 1 : acc;
+  }, 0);
 
   return {
     quizData,
@@ -595,6 +747,14 @@ export default function useCourseQuiz(courseName, userEmail = null) {
     loadPastQuiz,
     deleteQuizHistory,
     reviewMode,
+    solveMode,
+    enterSolveMode,
+    hasOfficialAnswerKey,
+    aiSolvedCount,
+    aiScore,
+    applyAllAiAnswers,
+    clearAllAnswers,
+    ...solverStream,
     // @deprecated-unused [Audit: 2026-12-07] [Confidence: Medium] - Scheduled for removal. Reason: Hook return exposure never destructured by callers (used internally only).
     setReviewMode,
     replayingQuizId,

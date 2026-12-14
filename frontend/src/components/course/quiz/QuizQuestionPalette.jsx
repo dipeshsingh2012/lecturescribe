@@ -17,6 +17,7 @@ export default function QuizQuestionPalette({
   sidebarOpen,
   setSidebarOpen,
   reviewMode = false,
+  solveMode = false,
   timeLeft = 1800,
   formatTime,
   answeredCount = 0,
@@ -68,7 +69,7 @@ export default function QuizQuestionPalette({
       </Box>
 
       {/* 30-Minute Timer Box */}
-      {!reviewMode && (
+      {!reviewMode && !solveMode && timeLeft !== null && timeLeft !== undefined && (
         <Box
           sx={{
             p: 1.5,
@@ -129,7 +130,12 @@ export default function QuizQuestionPalette({
         {questions.map((q, idx) => {
           const ans = selectedAnswers[q.id];
           const hasAnswered = ans !== undefined;
-          const wasCorrect = ans === q.correct_index;
+          const hasOfficialKey = Number.isInteger(q.correct_index);
+          const aiPred = q.ai_solution?.predicted_index;
+          const hasAiKey = Number.isInteger(aiPred);
+          const hasKey = hasOfficialKey || hasAiKey;
+          const activeKey = hasOfficialKey ? q.correct_index : aiPred;
+          const wasCorrect = hasKey && ans === activeKey;
           const isSelected = idx === currentIdx;
 
           return (
@@ -138,6 +144,7 @@ export default function QuizQuestionPalette({
               size="small"
               onClick={() => setCurrentIdx(idx)}
               sx={{
+                position: 'relative',
                 minWidth: 0,
                 height: 36,
                 p: 0,
@@ -147,7 +154,9 @@ export default function QuizQuestionPalette({
                 border: isSelected ? `2px solid ${primaryColor}` : `1px solid ${cardBorder}`,
                 bgcolor: hasAnswered
                   ? isGradedReview
-                    ? wasCorrect
+                    ? !hasKey
+                      ? 'rgba(99, 102, 241, 0.22)'
+                      : wasCorrect
                       ? 'rgba(34, 197, 94, 0.25)'
                       : 'rgba(239, 68, 68, 0.25)'
                     : 'rgba(34, 197, 94, 0.2)'
@@ -156,7 +165,9 @@ export default function QuizQuestionPalette({
                   : 'rgba(255, 255, 255, 0.03)',
                 color: hasAnswered
                   ? isGradedReview
-                    ? wasCorrect
+                    ? !hasKey
+                      ? primaryColor
+                      : wasCorrect
                       ? '#22c55e'
                       : '#ef4444'
                     : '#22c55e'
@@ -169,13 +180,27 @@ export default function QuizQuestionPalette({
               }}
             >
               {idx + 1}
+              {hasAiKey && (
+                <Box
+                  component="span"
+                  sx={{
+                    position: 'absolute',
+                    top: 3,
+                    right: 3,
+                    width: 5,
+                    height: 5,
+                    borderRadius: '50%',
+                    bgcolor: '#c084fc'
+                  }}
+                />
+              )}
             </Button>
           );
         })}
       </Box>
 
       {/* Legend */}
-      {isGradedReview ? (
+      {isGradedReview && questions.some((q) => Number.isInteger(q.correct_index)) ? (
         <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-around', mb: 2.5, px: 0.5 }}>
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.6 }}>
             <Box sx={{ width: 8, height: 8, borderRadius: '50%', bgcolor: '#22c55e' }} />

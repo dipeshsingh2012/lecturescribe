@@ -37,6 +37,11 @@ export default function QuizResultsSummary({
   fetchOrGenerateQuiz,
   handleBackToOverview,
   quizSettings = {},
+  hasOfficialAnswerKey = true,
+  aiSolvedCount = 0,
+  aiScore = 0,
+  activeKeySource = null,
+  onChangeKeySource,
   themeStyles = {}
 }) {
   const {
@@ -48,8 +53,15 @@ export default function QuizResultsSummary({
     cardShadow = '0 8px 24px rgba(0,0,0,0.2)'
   } = themeStyles;
 
-  const percentage = totalQuestions > 0 ? Math.round((score / totalQuestions) * 100) : 0;
-  const isPassing = percentage >= 70;
+  const canCompareBoth = hasOfficialAnswerKey && aiSolvedCount > 0;
+  const useAiKey = (!hasOfficialAnswerKey && aiSolvedCount > 0) || (canCompareBoth && activeKeySource === 'ai');
+  const isUnkeyedPending = !hasOfficialAnswerKey && aiSolvedCount === 0;
+  const displayScore = useAiKey ? aiScore : score;
+  const displayTotal = useAiKey ? aiSolvedCount : totalQuestions;
+  const displayEarnedMarks = useAiKey ? Number((aiScore * marksPerQuestion).toFixed(1)) : calcEarnedMarks;
+  const displayTotalMarks = useAiKey ? Number((aiSolvedCount * marksPerQuestion).toFixed(1)) : calcTotalMarks;
+  const percentage = displayTotal > 0 ? Math.round((displayScore / displayTotal) * 100) : 0;
+  const isPassing = isUnkeyedPending ? true : percentage >= 70;
 
   const currentDiff = quizSettings?.difficulty || 'medium';
   let nextDifficultyRecommendation = null;
@@ -115,32 +127,81 @@ export default function QuizResultsSummary({
           <Award size={44} />
         </Box>
 
+        {canCompareBoth && typeof onChangeKeySource === 'function' && (
+          <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.75, mb: 2, p: 0.5, borderRadius: 2, border: `1px solid ${cardBorder}` }}>
+            <Typography variant="caption" sx={{ color: textSecondary, fontWeight: 700, px: 1 }}>
+              Grade Against:
+            </Typography>
+            <Button
+              size="small"
+              variant={useAiKey ? 'contained' : 'text'}
+              onClick={() => onChangeKeySource('ai')}
+              sx={{ textTransform: 'none', fontSize: '0.75rem', fontWeight: 700, bgcolor: useAiKey ? '#7c3aed' : 'transparent', color: useAiKey ? '#fff' : textSecondary }}
+            >
+              AI Solved
+            </Button>
+            <Button
+              size="small"
+              variant={!useAiKey ? 'contained' : 'text'}
+              onClick={() => onChangeKeySource('moodle')}
+              sx={{ textTransform: 'none', fontSize: '0.75rem', fontWeight: 700, bgcolor: !useAiKey ? '#059669' : 'transparent', color: !useAiKey ? '#fff' : textSecondary }}
+            >
+              Moodle Key
+            </Button>
+          </Box>
+        )}
+
+        {useAiKey && (
+          <Alert severity="info" icon={<Sparkles size={18} />} sx={{ mb: 3, textAlign: 'left', borderRadius: 2 }}>
+            <strong>{hasOfficialAnswerKey ? 'Graded vs. AI Solution:' : 'Graded vs. AI Solution (No Moodle Key):'}</strong>{' '}
+            {hasOfficialAnswerKey
+              ? `Comparing your selections against LectureScribe Course-RAG AI predictions (${aiSolvedCount} solved). Switch to Moodle Key above to view Moodle's grading.`
+              : `This quiz has no Moodle review key yet. Score shown is compared against LectureScribe Course-RAG AI predictions (${aiSolvedCount} solved).`}
+          </Alert>
+        )}
+
         <Typography variant="h4" sx={{ fontWeight: 800, color: textPrimary, mb: 1 }}>
-          {percentage}%
+          {isUnkeyedPending ? 'Pending Key' : `${percentage}%`}
         </Typography>
 
         <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 1.5, mb: 1.5 }}>
           <Chip
-            label={`Score: ${calcEarnedMarks} / ${calcTotalMarks} Marks (${marksPerQuestion} mark each)`}
+            label={
+              isUnkeyedPending
+                ? 'Responses Saved · No Moodle Key Yet'
+                : useAiKey
+                ? `AI-Graded: ${displayEarnedMarks} / ${displayTotalMarks} Marks (${aiScore}/${aiSolvedCount})`
+                : `Score: ${calcEarnedMarks} / ${calcTotalMarks} Marks (${marksPerQuestion} mark each)`
+            }
             size="medium"
             sx={{
               fontWeight: 800,
               fontSize: '0.88rem',
-              bgcolor: isPassing ? 'rgba(34, 197, 94, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-              color: isPassing ? '#22c55e' : '#ef4444'
+              bgcolor: isUnkeyedPending
+                ? 'rgba(99, 102, 241, 0.15)'
+                : isPassing
+                ? 'rgba(34, 197, 94, 0.15)'
+                : 'rgba(239, 68, 68, 0.15)',
+              color: isUnkeyedPending ? primaryColor : isPassing ? '#22c55e' : '#ef4444'
             }}
           />
         </Box>
 
-        <Typography variant="h6" sx={{ fontWeight: 700, color: isPassing ? '#22c55e' : '#ef4444', mb: 1 }}>
-          {percentage === 100
+        <Typography variant="h6" sx={{ fontWeight: 700, color: isUnkeyedPending ? primaryColor : isPassing ? '#22c55e' : '#ef4444', mb: 1 }}>
+          {isUnkeyedPending
+            ? 'Responses Saved · Awaiting Key'
+            : percentage === 100
             ? 'Flawless Mastery!'
             : isPassing
             ? 'Great Job! Course Knowledge Verified'
             : 'Keep Practicing! Review the Lectures Below'}
         </Typography>
         <Typography variant="body2" sx={{ color: textSecondary, mb: 2 }}>
-          You answered {score} out of {totalQuestions} questions correctly ({calcEarnedMarks} / {calcTotalMarks} marks) across all course lectures.
+          {isUnkeyedPending
+            ? `Your selections for ${totalQuestions} questions are saved. Run "Solve All with AI" or sync Moodle's review key later to compare.`
+            : useAiKey
+            ? `You matched ${aiScore} out of ${aiSolvedCount} AI-solved questions (${displayEarnedMarks} / ${displayTotalMarks} marks).`
+            : `You answered ${score} out of ${totalQuestions} questions correctly (${calcEarnedMarks} / ${calcTotalMarks} marks) across all course lectures.`}
         </Typography>
 
         <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 1, mb: 3 }}>

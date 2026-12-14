@@ -19,7 +19,8 @@ import {
   Trash2,
   ShieldCheck,
   Upload,
-  Sparkles
+  Sparkles,
+  Edit3
 } from 'lucide-react';
 
 export default function PastQuizzesAccordion({
@@ -234,16 +235,43 @@ export default function PastQuizzesAccordion({
                 </Box>
 
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
-                  <Chip
-                    label={`${run.score} / ${run.total_questions || totalQuestions} (${pct}%)`}
-                    size="small"
-                    sx={{
-                      fontWeight: 700,
-                      fontSize: '0.75rem',
-                      bgcolor: pct >= 70 ? 'rgba(34, 197, 94, 0.15)' : 'rgba(245, 158, 11, 0.15)',
-                      color: pct >= 70 ? '#22c55e' : '#f59e0b'
-                    }}
-                  />
+                  {(run.has_answer_key === false || run.attempt_mode === 'in_progress') ? (
+                    <Chip
+                      label="In Progress · No Key"
+                      size="small"
+                      sx={{
+                        fontWeight: 700,
+                        fontSize: '0.75rem',
+                        bgcolor: 'rgba(99, 102, 241, 0.15)',
+                        color: primaryColor
+                      }}
+                    />
+                  ) : (
+                    <Chip
+                      label={`${run.score} / ${run.total_questions || totalQuestions} (${pct}%)`}
+                      size="small"
+                      sx={{
+                        fontWeight: 700,
+                        fontSize: '0.75rem',
+                        bgcolor: pct >= 70 ? 'rgba(34, 197, 94, 0.15)' : 'rgba(245, 158, 11, 0.15)',
+                        color: pct >= 70 ? '#22c55e' : '#f59e0b'
+                      }}
+                    />
+                  )}
+                  {run.ai_solved_count > 0 && (
+                    <Chip
+                      icon={<Sparkles size={11} />}
+                      label={`AI Solved ${run.ai_solved_count}/${run.total_questions || totalQuestions}`}
+                      size="small"
+                      sx={{
+                        fontWeight: 700,
+                        fontSize: '0.7rem',
+                        bgcolor: 'rgba(168, 85, 247, 0.15)',
+                        color: '#c084fc',
+                        '& .MuiChip-icon': { color: '#c084fc', ml: '4px' }
+                      }}
+                    />
+                  )}
 
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
                     {(run.is_original_lms || run.source === 'original_lms') && typeof onGenerateSimilar === 'function' && (
@@ -265,6 +293,41 @@ export default function PastQuizzesAccordion({
                           }}
                         >
                           Generate Similar
+                        </Button>
+                      </Tooltip>
+                    )}
+                    {typeof loadPastQuiz === 'function' && (
+                      <Tooltip title="Open in editable Manual Solve mode (or run Course-RAG AI inside)">
+                        <Button
+                          size="small"
+                          aria-label="Manual Solve"
+                          variant={run.has_answer_key === false || run.attempt_mode === 'in_progress' ? 'contained' : 'outlined'}
+                          onClick={() => {
+                            loadPastQuiz(run.quiz_id, 'solve');
+                            setReviewingQuestions(false);
+                            setShowSummaryView(false);
+                            setCurrentIdx(0);
+                          }}
+                          startIcon={<Edit3 size={13} />}
+                          sx={{
+                            textTransform: 'none',
+                            fontSize: '0.75rem',
+                            fontWeight: 700,
+                            borderRadius: 1.5,
+                            ...(run.has_answer_key === false || run.attempt_mode === 'in_progress'
+                              ? {
+                                  bgcolor: '#7c3aed',
+                                  color: '#fff',
+                                  '&:hover': { bgcolor: '#6d28d9' }
+                                }
+                              : {
+                                  borderColor: 'rgba(168, 85, 247, 0.45)',
+                                  color: '#c084fc',
+                                  '&:hover': { borderColor: '#c084fc', bgcolor: 'rgba(168, 85, 247, 0.08)' }
+                                })
+                          }}
+                        >
+                          Manual Solve
                         </Button>
                       </Tooltip>
                     )}

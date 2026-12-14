@@ -893,4 +893,289 @@ describe('CourseQuiz Component', () => {
       difficulty: 'hard'
     }));
   });
+
+  it('renders in-progress LMS quiz questions with null correct_index neutrally without marking Incorrect', () => {
+    const inProgressQuiz = {
+      course_name: 'Machine Learning',
+      course_slug: 'machine-learning',
+      has_answer_key: false,
+      attempt_mode: 'in_progress',
+      questions: [
+        {
+          id: 1,
+          question: 'Which method reduces variance?',
+          options: ['Bagging', 'Underfitting'],
+          correct_index: null,
+          explanation: 'Answer key not yet available (imported from in-progress LMS attempt).'
+        }
+      ]
+    };
+
+    render(
+      <CourseQuiz
+        courseName="Machine Learning"
+        quizData={inProgressQuiz}
+        quizLoading={false}
+        selectedAnswers={{ 1: 0 }}
+        totalQuestions={1}
+        answeredCount={1}
+        examStarted={true}
+        isCompleted={false}
+        reviewMode={true}
+        currentTheme={mockTheme}
+      />
+    );
+
+    expect(screen.getByText(/Answer Key Pending \(In-Progress LMS Quiz\)/i)).toBeInTheDocument();
+    expect(screen.queryByText('Incorrect')).not.toBeInTheDocument();
+  });
+
+  it('renders Solve button & AI Solved badge in PastQuizzesAccordion and invokes solve mode', () => {
+    const loadPastQuiz = vi.fn();
+    render(
+      <CourseQuiz
+        courseName="Machine Learning"
+        quizData={null}
+        quizLoading={false}
+        quizHistory={[
+          {
+            quiz_id: 'lms_attempt_14677_cmid_3838',
+            quiz_title: 'Quiz 1',
+            score: 0,
+            total_questions: 5,
+            completed: false,
+            is_original_lms: true,
+            has_answer_key: false,
+            attempt_mode: 'in_progress',
+            ai_solved_count: 3,
+            created_at: '2026-12-14T10:00:00Z'
+          }
+        ]}
+        loadPastQuiz={loadPastQuiz}
+        currentTheme={mockTheme}
+      />
+    );
+
+    expect(screen.getByText(/AI Solved 3\/5/i)).toBeInTheDocument();
+    const solveBtn = screen.getByRole('button', { name: /^Manual Solve$/i });
+    fireEvent.click(solveBtn);
+    expect(loadPastQuiz).toHaveBeenCalledWith('lms_attempt_14677_cmid_3838', 'solve');
+  });
+
+  it('renders Interactive Solve Mode toolbar, live SSE trace, AI solution card, and Use AI Answer action', () => {
+    const solveAllQuestions = vi.fn();
+    const solveSingleQuestion = vi.fn();
+    const selectAnswer = vi.fn();
+    const applyAllAiAnswers = vi.fn();
+
+    const quizWithAi = {
+      quiz_id: 'lms_attempt_14677_cmid_3838',
+      course_name: 'Machine Learning',
+      has_answer_key: true,
+      questions: [
+        {
+          id: 1,
+          question: 'Which method reduces variance?',
+          options: ['Bagging', 'Underfitting'],
+          correct_index: 0,
+          ai_solution: {
+            predicted_index: 0,
+            confidence: 'high',
+            reasoning: 'Bagging reduces variance by averaging bootstrap models.',
+            citations: [{ source_type: 'lecture', title: 'Lecture 3', ref: '12:10' }],
+            model: 'Gemini 4 Neon',
+            response_time_ms: 420
+          }
+        }
+      ]
+    };
+
+    render(
+      <CourseQuiz
+        courseName="Machine Learning"
+        quizData={quizWithAi}
+        quizLoading={false}
+        totalQuestions={1}
+        answeredCount={0}
+        selectedAnswers={{}}
+        solveMode={true}
+        aiSolvedCount={1}
+        solverSteps={[{ id: 'rag', label: 'Course RAG context ready', status: 'done', detail: '1 slide deck(s) loaded' }]}
+        isTraceExpanded={true}
+        solveAllQuestions={solveAllQuestions}
+        solveSingleQuestion={solveSingleQuestion}
+        selectAnswer={selectAnswer}
+        applyAllAiAnswers={applyAllAiAnswers}
+        currentTheme={mockTheme}
+      />
+    );
+
+    expect(screen.getByText(/Interactive Solve Mode · Untimed/i)).toBeInTheDocument();
+    expect(screen.getByText(/Live AI Solver Trace \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Course RAG context ready/i)).toBeInTheDocument();
+    expect(screen.getByText(/AI Solved: Option \(A\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Matches Moodle Key/i)).toBeInTheDocument();
+    expect(screen.getByText(/Lecture 3 · 12:10/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Use AI Answer/i }));
+    expect(selectAnswer).toHaveBeenCalledWith(1, 0);
+
+    fireEvent.click(screen.getByRole('button', { name: /Re-solve All with AI/i }));
+    expect(solveAllQuestions).toHaveBeenCalledWith('lms_attempt_14677_cmid_3838', { forceResolve: true });
+
+    fireEvent.click(screen.getByRole('button', { name: /Re-solve question with AI/i }));
+    expect(solveSingleQuestion).toHaveBeenCalledWith('lms_attempt_14677_cmid_3838', 1, { forceResolve: true });
+  });
+
+  it('renders Graded vs. AI Solution summary when official key is absent and AI solutions exist', () => {
+    render(
+      <CourseQuiz
+        courseName="Machine Learning"
+        quizData={{
+          quiz_id: 'q_unkeyed',
+          questions: [
+            {
+              id: 1,
+              question: 'Q1',
+              options: ['A', 'B'],
+              correct_index: null,
+              ai_solution: { predicted_index: 0, confidence: 'high', reasoning: 'Reason' }
+            }
+          ]
+        }}
+        quizLoading={false}
+        autoSubmitted={true}
+        score={0}
+        totalQuestions={1}
+        isCompleted={true}
+        hasOfficialAnswerKey={false}
+        aiSolvedCount={1}
+        aiScore={1}
+        currentTheme={mockTheme}
+      />
+    );
+
+    expect(screen.getByText(/Graded vs\. AI Solution \(No Moodle Key\)/i)).toBeInTheDocument();
+    expect(screen.getByText('100%')).toBeInTheDocument();
+    expect(screen.getByText(/You matched 1 out of 1 AI-solved questions/i)).toBeInTheDocument();
+  });
+
+  it('supports Manual Solve, Clear Answers, and Hide AI Hints toggle in CourseQuiz', () => {
+    const enterSolveMode = vi.fn();
+    const clearAllAnswers = vi.fn();
+    const selectAnswer = vi.fn();
+    const quizWithAi = {
+      quiz_id: 'lms_attempt_14677_cmid_3838',
+      course_name: 'Machine Learning',
+      has_answer_key: false,
+      questions: [
+        {
+          id: 1,
+          question: 'Which method reduces variance?',
+          options: ['Bagging', 'Underfitting'],
+          correct_index: null,
+          ai_solution: {
+            predicted_index: 0,
+            confidence: 'high',
+            reasoning: 'Bagging reduces variance.',
+            citations: []
+          }
+        }
+      ]
+    };
+
+    render(
+      <CourseQuiz
+        courseName="Machine Learning"
+        quizData={quizWithAi}
+        quizLoading={false}
+        totalQuestions={1}
+        answeredCount={1}
+        selectedAnswers={{ 1: 0 }}
+        solveMode={true}
+        aiSolvedCount={1}
+        enterSolveMode={enterSolveMode}
+        clearAllAnswers={clearAllAnswers}
+        selectAnswer={selectAnswer}
+        currentTheme={mockTheme}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: /^Manual Solve$/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Clear Answers/i }));
+    expect(clearAllAnswers).toHaveBeenCalledTimes(1);
+
+    // Hide AI Hints hides the AI card & badge so the user can solve manually without spoilers
+    expect(screen.getByText(/Bagging reduces variance\./i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Hide AI Hints/i }));
+    expect(screen.queryByText(/Bagging reduces variance\./i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Show AI Hints/i })).toBeInTheDocument();
+
+    // Options remain clickable in manual mode
+    fireEvent.click(screen.getByText('Underfitting'));
+    expect(selectAnswer).toHaveBeenCalledWith(1, 1);
+  });
+
+  it('lets user choose between AI Answer and Moodle Key on disagreement and toggle Grade Against key', () => {
+    const selectAnswer = vi.fn();
+    const quizBoth = {
+      quiz_id: 'lms_both',
+      course_name: 'Machine Learning',
+      has_answer_key: true,
+      questions: [
+        {
+          id: 1,
+          question: 'Which method reduces variance?',
+          options: ['Bagging', 'Boosting'],
+          correct_index: 1,
+          ai_solution: { predicted_index: 0, confidence: 'high', reasoning: 'Bagging reduces variance.' }
+        }
+      ]
+    };
+
+    const { rerender } = render(
+      <CourseQuiz
+        courseName="Machine Learning"
+        quizData={quizBoth}
+        quizLoading={false}
+        totalQuestions={1}
+        answeredCount={1}
+        selectedAnswers={{ 1: 0 }}
+        solveMode={true}
+        hasOfficialAnswerKey={true}
+        aiSolvedCount={1}
+        aiScore={1}
+        score={0}
+        selectAnswer={selectAnswer}
+        currentTheme={mockTheme}
+      />
+    );
+
+    expect(screen.getByText(/Differs from Moodle Key/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Use Moodle Key/i }));
+    expect(selectAnswer).toHaveBeenCalledWith(1, 1);
+
+    // Summary allows toggling Grade Against: AI Solved vs Moodle Key
+    rerender(
+      <CourseQuiz
+        courseName="Machine Learning"
+        quizData={quizBoth}
+        quizLoading={false}
+        autoSubmitted={true}
+        totalQuestions={1}
+        answeredCount={1}
+        selectedAnswers={{ 1: 0 }}
+        isCompleted={true}
+        hasOfficialAnswerKey={true}
+        aiSolvedCount={1}
+        aiScore={1}
+        score={0}
+        currentTheme={mockTheme}
+      />
+    );
+
+    expect(screen.getByText('100%')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Moodle Key$/i }));
+    expect(screen.getByText('0%')).toBeInTheDocument();
+  });
 });

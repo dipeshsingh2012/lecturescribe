@@ -41,6 +41,9 @@ import ImportLmsQuizModal from './quiz/ImportLmsQuizModal';
 import QuizBriefingCard from './quiz/QuizBriefingCard';
 import QuizResultsSummary from './quiz/QuizResultsSummary';
 import QuizQuestionPalette from './quiz/QuizQuestionPalette';
+import QuizSolverToolbar from './quiz/QuizSolverToolbar';
+import QuizSolverTraceAccordion from './quiz/QuizSolverTraceAccordion';
+import QuizAiSolutionCard from './quiz/QuizAiSolutionCard';
 import QuestionFeedback from '../quiz/QuestionFeedback';
 
 export default function CourseQuiz({
@@ -77,6 +80,23 @@ export default function CourseQuiz({
   loadPastQuiz,
   deleteQuizHistory,
   reviewMode = false,
+  solveMode = false,
+  enterSolveMode,
+  hasOfficialAnswerKey = true,
+  aiSolvedCount = 0,
+  aiScore = 0,
+  applyAllAiAnswers,
+  clearAllAnswers,
+  solvingQuiz = false,
+  solvingQuestionId = null,
+  solverSteps = [],
+  isTraceExpanded = true,
+  setIsTraceExpanded,
+  solverError = null,
+  clearSolverError,
+  solveAllQuestions,
+  solveSingleQuestion,
+  cancelSolve,
   replayingQuizId = null,
   exitReplay,
   timeLeft = 1800,
@@ -104,6 +124,21 @@ export default function CourseQuiz({
   const [deletingQuizId, setDeletingQuizId] = useState(null);
   const [replayBannerDismissed, setReplayBannerDismissed] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [hideAiHints, setHideAiHints] = useState(false);
+  const [activeKeySource, setActiveKeySource] = useState('ai');
+
+  const effectiveKeySource =
+    hasOfficialAnswerKey && aiSolvedCount > 0
+      ? activeKeySource
+      : (aiSolvedCount > 0 && !hasOfficialAnswerKey ? 'ai' : 'moodle');
+
+  React.useEffect(() => {
+    if (solvingQuiz) setHideAiHints(false);
+  }, [solvingQuiz]);
+
+  React.useEffect(() => {
+    setHideAiHints(false);
+  }, [quizData?.quiz_id]);
 
   const handleBackToOverview = () => {
     setShowSummaryView(false);
@@ -124,7 +159,7 @@ export default function CourseQuiz({
     setReplayBannerDismissed(false);
   }, [replayingQuizId]);
 
-  const isStarted = examStarted || localExamStarted || Boolean(answeredCount > 0) || isCompleted || reviewMode || Boolean(replayingQuizId) || autoSubmitted;
+  const isStarted = examStarted || localExamStarted || Boolean(answeredCount > 0) || isCompleted || reviewMode || solveMode || Boolean(replayingQuizId) || autoSubmitted;
 
   const handleStartExam = () => {
     if (typeof startExam === 'function') startExam();
@@ -148,9 +183,9 @@ export default function CourseQuiz({
     }
   };
 
-  const isGradedReview = !replayingQuizId && (isCompleted || reviewMode || autoSubmitted);
+  const isGradedReview = !replayingQuizId && !solveMode && (isCompleted || reviewMode || autoSubmitted);
   const isExamActive = !isGradedReview;
-  const canSelectOption = (!reviewMode || Boolean(replayingQuizId)) && !autoSubmitted;
+  const canSelectOption = (!reviewMode || Boolean(replayingQuizId) || solveMode) && !autoSubmitted;
 
   const calcTotalMarks = totalMarks !== undefined ? totalMarks : Number((totalQuestions * marksPerQuestion).toFixed(1));
   const calcEarnedMarks = earnedMarks !== undefined ? earnedMarks : Number((score * marksPerQuestion).toFixed(1));
@@ -549,6 +584,11 @@ export default function CourseQuiz({
           fetchOrGenerateQuiz={fetchOrGenerateQuiz}
           handleBackToOverview={handleBackToOverview}
           quizSettings={quizSettings}
+          hasOfficialAnswerKey={hasOfficialAnswerKey}
+          aiSolvedCount={aiSolvedCount}
+          aiScore={aiScore}
+          activeKeySource={effectiveKeySource}
+          onChangeKeySource={setActiveKeySource}
           themeStyles={themeStyles}
         />
       </Box>
@@ -561,7 +601,14 @@ export default function CourseQuiz({
 
   const currentChoice = selectedAnswers[currentQ.id];
   const isAnswered = currentChoice !== undefined;
-  const isCorrect = currentChoice === currentQ.correct_index;
+  const hasMoodleKey = Number.isInteger(currentQ.correct_index);
+  const aiPredIdx = currentQ.ai_solution?.predicted_index;
+  const activeKeyIdx =
+    effectiveKeySource === 'ai' && Number.isInteger(aiPredIdx)
+      ? aiPredIdx
+      : (hasMoodleKey ? currentQ.correct_index : (Number.isInteger(aiPredIdx) ? aiPredIdx : null));
+  const hasAnswerKey = Number.isInteger(activeKeyIdx);
+  const isCorrect = hasAnswerKey && currentChoice === activeKeyIdx;
 
   const handleNext = () => {
     if (currentIdx < totalQuestions - 1) {
@@ -583,12 +630,18 @@ export default function CourseQuiz({
 
   return (
     <Box sx={{ width: '100%', py: 3, px: { xs: 1, sm: 3 }, maxWidth: 1360, mx: 'auto' }}>
-      {renderBreadcrumbs(reviewingQuestions ? 'Question Review' : (isGradedReview || reviewMode ? 'Review Mode' : 'Course Exam'))}
+      {renderBreadcrumbs(
+        solveMode
+          ? 'Solve Quiz'
+          : reviewingQuestions
+          ? 'Question Review'
+          : (isGradedReview || reviewMode ? 'Review Mode' : 'Course Exam')
+      )}
       {/* Top Collapsible Past Quizzes Accordion */}
       {renderPastQuizzes()}
 
       {/* Replay Mode Banner */}
-      {replayingQuizId && !replayBannerDismissed && (
+      {replayingQuizId && !solveMode && !replayBannerDismissed && (
         <Alert
           severity="warning"
           sx={{
@@ -653,6 +706,16 @@ export default function CourseQuiz({
                   sx={{ textTransform: 'none', fontWeight: 700 }}
                 >
                   Active Quiz
+                </Button>
+              )}
+              {typeof enterSolveMode === 'function' && (
+                <Button
+                  color="inherit"
+                  size="small"
+                  onClick={enterSolveMode}
+                  sx={{ textTransform: 'none', fontWeight: 700 }}
+                >
+                  Manual Solve
                 </Button>
               )}
               <Button
@@ -874,6 +937,37 @@ export default function CourseQuiz({
         </Box>
       </Box>
 
+      {/* Interactive Solve & Course-RAG AI Solver Toolbar + Live Execution Trace */}
+      <QuizSolverToolbar
+        quizId={quizData?.quiz_id || replayingQuizId}
+        solveMode={solveMode}
+        reviewMode={reviewMode}
+        totalQuestions={totalQuestions}
+        answeredCount={answeredCount}
+        aiSolvedCount={aiSolvedCount}
+        solvingQuiz={solvingQuiz}
+        hideAiHints={hideAiHints}
+        hasMoodleKey={hasOfficialAnswerKey}
+        activeKeySource={effectiveKeySource}
+        onChangeKeySource={setActiveKeySource}
+        onToggleHideAiHints={() => setHideAiHints((prev) => !prev)}
+        onClearAllAnswers={clearAllAnswers}
+        onSolveAll={solveAllQuestions}
+        onCancelSolve={cancelSolve}
+        onEnterSolveMode={enterSolveMode}
+        onApplyAllAiAnswers={applyAllAiAnswers}
+        themeStyles={themeStyles}
+      />
+      <QuizSolverTraceAccordion
+        solverSteps={solverSteps}
+        isTraceExpanded={isTraceExpanded}
+        setIsTraceExpanded={setIsTraceExpanded}
+        solverError={solverError}
+        clearSolverError={clearSolverError}
+        solvingQuiz={solvingQuiz}
+        themeStyles={themeStyles}
+      />
+
       {/* Main 2-Column Responsive Body (Question Area + Collapsible Sidebar) */}
       <Box sx={{ display: 'flex', gap: 3, alignItems: 'flex-start', flexDirection: { xs: 'column', md: 'row' } }}>
         {/* Left Column: 1 Question Per Page */}
@@ -1022,7 +1116,7 @@ export default function CourseQuiz({
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5, mb: 3 }}>
               {currentQ.options.map((optText, optIdx) => {
                 const isUserChoice = currentChoice === optIdx;
-                const isCorrectOption = optIdx === currentQ.correct_index;
+                const isCorrectOption = hasAnswerKey && optIdx === activeKeyIdx;
 
                 let optBg = 'rgba(255, 255, 255, 0.03)';
                 let optBorder = cardBorder;
@@ -1033,8 +1127,8 @@ export default function CourseQuiz({
                       width: 26,
                       height: 26,
                       borderRadius: '50%',
-                      bgcolor: isUserChoice && !isGradedReview ? primaryColor : 'rgba(255, 255, 255, 0.06)',
-                      color: isUserChoice && !isGradedReview ? '#fff' : textSecondary,
+                      bgcolor: isUserChoice && (!isGradedReview || !hasAnswerKey) ? primaryColor : 'rgba(255, 255, 255, 0.06)',
+                      color: isUserChoice && (!isGradedReview || !hasAnswerKey) ? '#fff' : textSecondary,
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
@@ -1047,7 +1141,7 @@ export default function CourseQuiz({
                   </Box>
                 );
 
-                if (isGradedReview && isAnswered) {
+                if (isGradedReview && isAnswered && hasAnswerKey) {
                   if (isCorrectOption) {
                     optBg = 'rgba(34, 197, 94, 0.15)';
                     optBorder = '#22c55e';
@@ -1096,6 +1190,22 @@ export default function CourseQuiz({
                         onCueClick={(ts) => handleSelectLecture && handleSelectLecture(currentQ.lecture_id, courseName, ts)}
                       />
                     </Typography>
+                    {!hideAiHints &&
+                      Number.isInteger(currentQ.ai_solution?.predicted_index) &&
+                      currentQ.ai_solution.predicted_index === optIdx && (
+                        <Chip
+                          label="AI"
+                          size="small"
+                          sx={{
+                            height: 20,
+                            fontSize: '0.66rem',
+                            fontWeight: 800,
+                            bgcolor: 'rgba(168, 85, 247, 0.2)',
+                            color: '#c084fc',
+                            flexShrink: 0
+                          }}
+                        />
+                      )}
                   </Box>
                 );
               })}
@@ -1119,6 +1229,24 @@ export default function CourseQuiz({
               </Box>
             )}
 
+            {/* Per-Question Course-RAG AI Solution Card */}
+            {!hideAiHints && (
+              <QuizAiSolutionCard
+                question={currentQ}
+                quizId={quizData?.quiz_id || replayingQuizId}
+                optionLabels={OPTION_LABELS}
+                solveMode={solveMode}
+                solvingQuestionId={solvingQuestionId}
+                solvingQuiz={solvingQuiz}
+                onSolveQuestion={solveSingleQuestion}
+                onSelectAnswer={canSelectOption ? selectAnswer : undefined}
+                onTimestampClick={(ts) =>
+                  currentQ.lecture_id && handleSelectLecture && handleSelectLecture(currentQ.lecture_id, courseName, ts)
+                }
+                themeStyles={themeStyles}
+              />
+            )}
+
             {/* Feedback & Static Explanation */}
             {isGradedReview && isAnswered && (
               <Box
@@ -1126,12 +1254,24 @@ export default function CourseQuiz({
                   mt: 3,
                   p: 2.5,
                   borderRadius: 2,
-                  bgcolor: isCorrect ? 'rgba(34, 197, 94, 0.08)' : 'rgba(239, 68, 68, 0.08)',
-                  border: `1px solid ${isCorrect ? 'rgba(34, 197, 94, 0.25)' : 'rgba(239, 68, 68, 0.25)'}`
+                  bgcolor: !hasAnswerKey
+                    ? 'rgba(99, 102, 241, 0.08)'
+                    : isCorrect
+                    ? 'rgba(34, 197, 94, 0.08)'
+                    : 'rgba(239, 68, 68, 0.08)',
+                  border: `1px solid ${
+                    !hasAnswerKey
+                      ? 'rgba(99, 102, 241, 0.25)'
+                      : isCorrect
+                      ? 'rgba(34, 197, 94, 0.25)'
+                      : 'rgba(239, 68, 68, 0.25)'
+                  }`
                 }}
               >
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
-                  {isCorrect ? (
+                  {!hasAnswerKey ? (
+                    <Clock size={18} color={primaryColor} />
+                  ) : isCorrect ? (
                     <CheckCircle2 size={18} color="#22c55e" />
                   ) : (
                     <XCircle size={18} color="#ef4444" />
@@ -1140,10 +1280,14 @@ export default function CourseQuiz({
                     variant="subtitle2"
                     sx={{
                       fontWeight: 700,
-                      color: isCorrect ? '#22c55e' : '#ef4444'
+                      color: !hasAnswerKey ? primaryColor : isCorrect ? '#22c55e' : '#ef4444'
                     }}
                   >
-                    {isCorrect ? 'Correct! (+0.5 Mark)' : 'Incorrect'}
+                    {!hasAnswerKey
+                      ? 'Answer Key Pending (In-Progress LMS Quiz)'
+                      : isCorrect
+                      ? 'Correct! (+0.5 Mark)'
+                      : 'Incorrect'}
                   </Typography>
                 </Box>
 
@@ -1296,6 +1440,7 @@ export default function CourseQuiz({
           sidebarOpen={sidebarOpen}
           setSidebarOpen={setSidebarOpen}
           reviewMode={reviewMode}
+          solveMode={solveMode}
           timeLeft={timeLeft}
           formatTime={formatTime}
           answeredCount={answeredCount}

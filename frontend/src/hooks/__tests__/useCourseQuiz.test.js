@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { renderHook, act } from '@testing-library/react';
+import { renderHook, act, waitFor } from '@testing-library/react';
 import useCourseQuiz, { filterAcademicQuestions, sanitizeCourseQuizData } from '../useCourseQuiz';
 
 describe('useCourseQuiz hook', () => {
@@ -595,5 +595,159 @@ describe('useCourseQuiz hook', () => {
 
     expect(result.current.quizData.difficulty).toBe('hard');
     expect(result.current.timeLeft).toBeNull(); // Untimed mode
+  });
+
+  it('sets hasFetched=true after deep-linked loadPastQuiz and preserves the deep-linked quiz', async () => {
+    window.history.replaceState({}, '', '/course/machine-learning?tab=quiz&quiz=lms_attempt_14677_cmid_3838');
+    global.fetch = vi.fn((url) => {
+      if (String(url).includes('/quiz/history/lms_attempt_14677_cmid_3838')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            quiz_id: 'lms_attempt_14677_cmid_3838',
+            answers: { 1: 0 },
+            quiz_json: {
+              quiz_id: 'lms_attempt_14677_cmid_3838',
+              source: 'original_lms',
+              questions: [
+                { id: 1, question: 'Deep link Q?', options: ['A', 'B'], correct_index: null },
+              ],
+            },
+          }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ history: [] }),
+      });
+    });
+
+    const { result } = renderHook(() => useCourseQuiz('Machine Learning', 'student@example.com'));
+
+    await waitFor(() => {
+      expect(result.current.quizData?.quiz_id).toBe('lms_attempt_14677_cmid_3838');
+    });
+    expect(result.current.hasFetched).toBe(true);
+    expect(result.current.reviewMode).toBe(true);
+    window.history.replaceState({}, '', '/');
+  });
+
+  it('opens ?mode=solve deep-link in editable Solve Mode without locking on last answer', async () => {
+    window.history.replaceState({}, '', '/course/machine-learning?tab=quiz&quiz=lms_attempt_14677_cmid_3838&mode=solve');
+    global.fetch = vi.fn((url) => {
+      if (String(url).includes('/quiz/history/lms_attempt_14677_cmid_3838')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            quiz_id: 'lms_attempt_14677_cmid_3838',
+            answers: { 1: 0 },
+            quiz_json: {
+              quiz_id: 'lms_attempt_14677_cmid_3838',
+              source: 'original_lms',
+              has_answer_key: false,
+              questions: [
+                { id: 1, question: 'Q1?', options: ['A', 'B'], correct_index: null },
+                { id: 2, question: 'Q2?', options: ['C', 'D'], correct_index: null }
+              ]
+            }
+          })
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ history: [] })
+      });
+    });
+
+    const { result } = renderHook(() => useCourseQuiz('Machine Learning', 'student@example.com'));
+
+    await waitFor(() => {
+      expect(result.current.quizData?.quiz_id).toBe('lms_attempt_14677_cmid_3838');
+    });
+
+    expect(result.current.solveMode).toBe(true);
+    expect(result.current.reviewMode).toBe(false);
+    expect(result.current.timeLeft).toBeNull();
+    expect(result.current.selectedAnswers).toEqual({ 1: 0 });
+    expect(result.current.hasOfficialAnswerKey).toBe(false);
+
+    // Selecting the final remaining question in Solve Mode keeps isCompleted false until Finish Quiz
+    act(() => {
+      result.current.selectAnswer(2, 1);
+    });
+    expect(result.current.selectedAnswers).toEqual({ 1: 0, 2: 1 });
+    expect(result.current.isCompleted).toBe(false);
+
+    // Clear answer still works in Solve Mode
+    act(() => {
+      result.current.clearAnswer(2);
+    });
+    expect(result.current.selectedAnswers).toEqual({ 1: 0 });
+
+    window.history.replaceState({}, '', '/');
+  });
+
+  it('auto-selects AI-predicted options on solve and supports clearAllAnswers for manual solving', async () => {
+    const encoder = new TextEncoder();
+    const sseBody = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"type":"question_solved","question_id":1,"ai_solution":{"predicted_index":1,"confidence":"high","reasoning":"R1","model":"Gemini 4 Neon"}}\n\n'
+          )
+        );
+        controller.enqueue(
+          encoder.encode(
+            'data: {"type":"done","quiz_id":"q_solve","solved_count":1,"total_questions":1,"ai_solve_meta":{"solved_count":1,"total_questions":1,"model":"Gemini 4 Neon"},"answers":{"1":1}}\n\n'
+          )
+        );
+        controller.close();
+      }
+    });
+
+    global.fetch = vi.fn((url) => {
+      if (String(url).endsWith('/solve')) {
+        return Promise.resolve({ ok: true, body: sseBody });
+      }
+      if (String(url).includes('/quiz/history/q_solve')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            quiz_id: 'q_solve',
+            answers: {},
+            quiz_json: {
+              quiz_id: 'q_solve',
+              questions: [{ id: 1, question: 'Q1?', options: ['A', 'B'], correct_index: null }]
+            }
+          })
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ history: [] }) });
+    });
+
+    const { result } = renderHook(() => useCourseQuiz('Machine Learning', 'student@example.com'));
+    await act(async () => {
+      await result.current.loadPastQuiz('q_solve', 'solve');
+    });
+    await act(async () => {
+      await result.current.solveAllQuestions('q_solve');
+    });
+
+    // AI solve automatically selects predicted option (1) without needing a second click
+    expect(result.current.aiSolvedCount).toBe(1);
+    expect(result.current.quizData.questions[0].correct_index).toBeNull();
+    expect(result.current.selectedAnswers).toEqual({ 1: 1 });
+    expect(result.current.aiScore).toBe(1);
+
+    // User can clear answers to switch to fresh manual solving, then re-apply AI answers if desired
+    act(() => {
+      result.current.clearAllAnswers();
+    });
+    expect(result.current.selectedAnswers).toEqual({});
+
+    act(() => {
+      result.current.applyAllAiAnswers();
+    });
+    expect(result.current.selectedAnswers).toEqual({ 1: 1 });
   });
 });

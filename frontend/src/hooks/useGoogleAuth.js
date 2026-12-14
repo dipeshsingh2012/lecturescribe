@@ -65,6 +65,16 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
     } catch {}
   };
 
+  const clearSessionToken = () => {
+    setSessionToken('');
+    try {
+      localStorage.removeItem('lecturescribe_session_token');
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('lecturescribe:auth-token-updated'));
+      }
+    } catch {}
+  };
+
   const updateLocalUserProfile = (patch) => {
     if (!patch || typeof patch !== 'object') return;
     setGoogleUser((prev) => {
@@ -111,6 +121,8 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
         const data = await res.json();
         if (data.session_token) {
           persistSessionToken(data.session_token);
+        } else if (headers.Authorization) {
+          clearSessionToken();
         }
         const effective = data.effective_role === 'tutor' ? 'tutor' : 'student';
         setUserRoleState(effective);
@@ -121,6 +133,8 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
           localStorage.setItem('lecturescribe_user_role', effective);
         } catch {}
         return effective;
+      } else if (res.status === 401 && headers.Authorization && !resolvedGoogleToken) {
+        clearSessionToken();
       }
     } catch (err) {
       console.warn('Could not sync user role session:', err);
@@ -182,6 +196,24 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState('login');
   const pollIntervalRef = useRef(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('extension_connect') !== '1') return;
+      url.searchParams.delete('extension_connect');
+      const cleanUrl = `${url.pathname}${url.search}${url.hash}` || '/';
+      window.history.replaceState({}, '', cleanUrl);
+      const existingToken = localStorage.getItem('lecturescribe_session_token') || '';
+      if (!existingToken) {
+        setAuthModalMode('login');
+        setAuthModalOpen(true);
+      } else {
+        window.dispatchEvent(new Event('lecturescribe:auth-token-updated'));
+      }
+    } catch {}
+  }, []);
 
   // Prefetch Google OAuth client_id on mount so Sign-In popup opens synchronously on click
   // (avoids losing user-gesture activation and getting blocked in Incognito windows).

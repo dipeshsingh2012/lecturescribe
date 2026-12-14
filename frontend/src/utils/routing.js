@@ -114,6 +114,13 @@ export const getCourseQuizIdFromPath = (path = (typeof window !== 'undefined' ? 
   return qid && qid.trim() ? qid.trim() : null;
 };
 
+export const getCourseQuizModeFromPath = (path = (typeof window !== 'undefined' ? `${window.location.pathname}${window.location.search}` : '/')) => {
+  if (!path) return null;
+  const query = path.includes('?') ? path.slice(path.indexOf('?') + 1).split('#')[0] : '';
+  const mode = new URLSearchParams(query).get('mode');
+  return mode && mode.trim().toLowerCase() === 'solve' ? 'solve' : null;
+};
+
 export const normalizeCourseSlug = (str) => {
   if (!str) return '';
   return str.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');

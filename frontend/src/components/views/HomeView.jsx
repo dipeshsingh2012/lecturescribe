@@ -67,7 +67,7 @@ import useCourseQuiz from '../../hooks/useCourseQuiz';
 import { useCourseTutor } from '../../hooks/useCourseTutor';
 import { useCourseAssignments } from '../../hooks/useCourseAssignments';
 import useCourseSummary from '../../hooks/useCourseSummary';
-import { toCanonicalCourseName } from '../../utils/routing';
+import { getCourseQuizIdFromPath, toCanonicalCourseName } from '../../utils/routing';
 
 export const isVideoUrlOrId = (val) => {
   if (!val || typeof val !== 'string') return false;
@@ -215,10 +215,12 @@ export default function HomeView({
   );
 
   // Automatically check for an existing course quiz on Course Quiz tab, but do NOT eagerly generate a new one
+  // or race when a specific ?quiz=<quiz_id> deep-link is requested.
   useEffect(() => {
     if (
       courseViewTab === 'quiz' &&
       selectedCourse &&
+      !getCourseQuizIdFromPath() &&
       !courseQuiz.quizData &&
       !courseQuiz.quizLoading &&
       !courseQuiz.quizError &&
@@ -1106,6 +1108,23 @@ export default function HomeView({
           loadPastQuiz={courseQuiz.loadPastQuiz}
           deleteQuizHistory={courseQuiz.deleteQuizHistory}
           reviewMode={courseQuiz.reviewMode}
+          solveMode={courseQuiz.solveMode}
+          enterSolveMode={courseQuiz.enterSolveMode}
+          hasOfficialAnswerKey={courseQuiz.hasOfficialAnswerKey}
+          aiSolvedCount={courseQuiz.aiSolvedCount}
+          aiScore={courseQuiz.aiScore}
+          applyAllAiAnswers={courseQuiz.applyAllAiAnswers}
+          clearAllAnswers={courseQuiz.clearAllAnswers}
+          solvingQuiz={courseQuiz.solvingQuiz}
+          solvingQuestionId={courseQuiz.solvingQuestionId}
+          solverSteps={courseQuiz.solverSteps}
+          isTraceExpanded={courseQuiz.isTraceExpanded}
+          setIsTraceExpanded={courseQuiz.setIsTraceExpanded}
+          solverError={courseQuiz.solverError}
+          clearSolverError={courseQuiz.clearSolverError}
+          solveAllQuestions={courseQuiz.solveAllQuestions}
+          solveSingleQuestion={courseQuiz.solveSingleQuestion}
+          cancelSolve={courseQuiz.cancelSolve}
           replayingQuizId={courseQuiz.replayingQuizId}
           exitReplay={courseQuiz.exitReplay}
           timeLeft={courseQuiz.timeLeft}

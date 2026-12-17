@@ -64,11 +64,6 @@ export const isCalendarPath = (path = (typeof window !== 'undefined' ? window.lo
   return /^\/calendar(?:\/|$|\?)/i.test(path);
 };
 
-export const isLlmAuditPath = (path = (typeof window !== 'undefined' ? window.location.pathname : '/')) => {
-  if (!path) return false;
-  return /^\/llm-audit(?:\/|$|\?)/i.test(path);
-};
-
 export const isProfilePath = (path = (typeof window !== 'undefined' ? window.location.pathname : '/')) => {
   if (!path) return false;
   return /^\/profile(?:\/|$|\?)/i.test(path);

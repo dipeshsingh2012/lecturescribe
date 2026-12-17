@@ -743,11 +743,9 @@ class LLMRouter:
                 return dict(self._quiz_telemetry_cache)
         merged: Dict[str, Dict[str, Any]] = {}
         try:
-            from backend.database import db_manager
-            if not getattr(db_manager, "postgres_url", ""):
-                return {}
-            quiz_dash = db_manager.get_llm_audit_dashboard(window="30d", task_type="quiz") or {}
-            all_dash = db_manager.get_llm_audit_dashboard(window="7d") or {}
+            from backend.llm_audit import fetch_llm_pulse_dashboard
+            quiz_dash = fetch_llm_pulse_dashboard(window="30d", task_type="quiz") or {}
+            all_dash = fetch_llm_pulse_dashboard(window="7d") or {}
             for weight, dash in ((0.75, quiz_dash), (0.25, all_dash)):
                 for row in dash.get("models") or []:
                     name = str(row.get("model_name") or "").strip()
@@ -934,6 +932,20 @@ class LLMRouter:
 
         else:
             candidates.sort(key=lambda m: m.priority)
+
+        # Apply dynamic LLM-Pulse routing policy (if configured for this domain & no explicit user override)
+        if not preferred_model:
+            try:
+                from backend.llm_audit import resolve_llm_pulse_route
+                policy_models = resolve_llm_pulse_route(task_type.value)
+                if policy_models:
+                    by_name = {c.name: c for c in candidates}
+                    hoisted = [by_name[m] for m in policy_models if m in by_name]
+                    if hoisted:
+                        hoisted_names = {c.name for c in hoisted}
+                        candidates = hoisted + [c for c in candidates if c.name not in hoisted_names]
+            except Exception:
+                pass
 
         # Hoist user's selected/preferred model to the very top if requested
         if preferred_model:

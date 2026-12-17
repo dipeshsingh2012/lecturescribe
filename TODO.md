@@ -45,6 +45,14 @@
   - In `LecturePlayer.jsx`: If `gcs_video_url` exists in the lecture payload, switch from external `<iframe>` to native HTML5 `<video>` player with WebVTT subtitle track.
   - Adapt `useLecturePlayer` to sync transcript cues using standard `video.ontimeupdate` and `video.currentTime`.
 
+## LLM-Pulse Observability & Multi-Model Routing Rollout
+
+- [x] **Backfill & Local Integration:** Backfilled 1,245 historical audit events to `llm-pulse` Cloud Run / Neon DB, replaced `backend/llm_audit.py` with a thin fail-open `llm-pulse` adapter, wired `resolve_llm_pulse_route` into `backend/llm_router.py`, and removed redundant `/api/llm-audit/*` routes, `database.py` audit methods, and `LLMAuditView.jsx`.
+- [ ] **Production Env Vars:** Set `LLM_PULSE_CONTROL_PLANE_URL=https://llm-pulse-control-plane-436441672388.us-central1.run.app`, `LLM_PULSE_API_KEY` (from `llm-pulse/.env` `LECTURESCRIBE_PROD_API_KEY`), and `LLM_PULSE_ENV=prod` in LectureScribe's production deployment environment.
+- [ ] **Optional Cloud Run Sidecar:** Attach `us-central1-docker.pkg.dev/llm-pulse-2012/llm-pulse/sidecar:latest` on `127.0.0.1:4319` (`LLM_PULSE_SIDECAR_URL=http://127.0.0.1:4319`) for `<1ms` local policy cache & SQLite spill-to-disk buffering.
+- [ ] **Feedback Loop Wiring:** Emit explicit/implicit user feedback (`POST /v1/feedback`) from AI Tutor thumbs/regenerations and edited summaries/notes back to `llm-pulse` with `trace_id`.
+- [ ] **Archive Table Cleanup:** Once production streaming into `llm-pulse` is verified for 1–2 weeks, manually drop the archived `lecturescribe_llm_audit_logs` table from LectureScribe's `neondb`.
+
 ## Completed
 - [x] Adaptive HLS fragmented MP4 downloader & muxer via `yt-dlp` and `imageio-ffmpeg` in `backend/gcs_storage.py`.
 - [x] Stream progressive MP4 & adaptive HLS directly into Google Cloud Storage bucket (`gs://lecturescribe-resources`).

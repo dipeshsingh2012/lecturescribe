@@ -6,7 +6,7 @@ import Snackbar from '@mui/material/Snackbar';
 import Alert from '@mui/material/Alert';
 
 import { useThemeStore, LMS_THEMES, applyThemeCssVariables, createAppMuiTheme } from './store/themeStore';
-import { parsePathRoute, getLectureTabFromPath, getCourseTabFromPath, normalizeCourseSlug, isCalendarPath, isLlmAuditPath, isProfilePath } from './utils/routing';
+import { parsePathRoute, getLectureTabFromPath, getCourseTabFromPath, normalizeCourseSlug, isCalendarPath, isProfilePath } from './utils/routing';
 
 import { useGoogleAuth } from './hooks/useGoogleAuth';
 import { useUserLibrary } from './hooks/useUserLibrary';
@@ -23,7 +23,6 @@ import Header from './components/layout/Header';
 import MobileBottomNav from './components/layout/MobileBottomNav';
 import HomeView from './components/views/HomeView';
 import CalendarView from './components/views/CalendarView';
-import LLMAuditView from './components/views/LLMAuditView';
 import LectureWorkspace from './components/views/LectureWorkspace';
 import CourseNotepadView from './components/views/CourseNotepadView';
 import LoadingView from './components/views/LoadingView';
@@ -351,12 +350,6 @@ export default function App() {
             navigateTo('/calendar');
           }}
           isCalendarPage={isCalendarPath(currentPath)}
-          onNavigateLlmAudit={() => {
-            setActiveNoteId(null);
-            setActiveData(null);
-            navigateTo('/llm-audit');
-          }}
-          isLlmAuditPage={isLlmAuditPath(currentPath)}
           userLibrary={library.userLibrary}
           userMenuAnchor={userMenuAnchor}
           setUserMenuAnchor={setUserMenuAnchor}
@@ -395,8 +388,6 @@ export default function App() {
             onOpenSetPassword={() => auth.openAuthModal('set-password')}
             onBackHome={handleNavigateHome}
           />
-        ) : isLlmAuditPath(currentPath) ? (
-          <LLMAuditView onNavigateBack={handleNavigateHome} />
         ) : isCalendarPath(currentPath) ? (
           <CalendarView
             currentTheme={currentTheme}

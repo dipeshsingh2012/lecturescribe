@@ -11,6 +11,7 @@ const AUTH_TOKEN_STORAGE_KEY = "lecturescribe_session_token";
 const TAB_QUIZ_STORAGE_KEY = "_ls_tab_quiz_state_";
 const TAB_QUIZ_IMPORT_STORAGE_KEY = "_ls_tab_quiz_import_state_";
 const TAB_FLOW_STORAGE_KEY = "_ls_tab_flow_state_";
+const TAB_DOCK_STORAGE_KEY = "_ls_tab_dock_active_";
 const FLOW_STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_ADVANCE_PAGES = 300;
 const QUIZ_IMPORT_TIMEOUT_MS = 15000;
@@ -274,6 +275,25 @@ async function setTabFlowState(tabId, state) {
   return next;
 }
 
+async function getTabDockActive(tabId) {
+  if (!tabId) return false;
+  const res = await getSessionStorageArea().get(TAB_DOCK_STORAGE_KEY).catch(() => ({}));
+  return Boolean(res?.[TAB_DOCK_STORAGE_KEY]?.[String(tabId)]);
+}
+
+async function setTabDockActive(tabId, active) {
+  if (!tabId) return false;
+  const area = getSessionStorageArea();
+  const res = await area.get(TAB_DOCK_STORAGE_KEY).catch(() => ({}));
+  const map = { ...(res?.[TAB_DOCK_STORAGE_KEY] || {}) };
+  if (active) map[String(tabId)] = true; else delete map[String(tabId)];
+  await area.set({ [TAB_DOCK_STORAGE_KEY]: map }).catch(() => {});
+  try {
+    ext.tabs?.sendMessage?.(tabId, { type: "LS_DOCK_STATE", active: Boolean(active) })?.catch?.(() => {});
+  } catch (_) {}
+  return Boolean(active);
+}
+
 async function reportFlowState(tabId, state) {
   const saved = await setTabFlowState(tabId, state);
   const safeSend = (p) => { try { p?.catch?.(() => {}); } catch (_) {} };
@@ -304,7 +324,7 @@ async function postQuickSolve(apiBase, token, payload) {
   return { resp, data };
 }
 
-async function quickSolveVisibleTabQuestions(tabId, settings) {
+async function quickSolveVisibleTabQuestions(tabId, settings, { flowMode = null } = {}) {
   const apiBase = (settings?.apiUrl || "").trim().replace(/\/+$/, "");
   if (!isLocalhostUrl(apiBase)) {
     return { success: false, stage: "solve", error: "Localhost LectureScribe API URL is required." };
@@ -325,7 +345,7 @@ async function quickSolveVisibleTabQuestions(tabId, settings) {
     rag_fallback: true,
   };
   const qLabel = questions.length === 1 ? `Q${questions[0].id}` : `${questions.length} question(s)`;
-  await reportFlowState(tabId, { status: "running", stage: "solve", text: `Solving ${qLabel} with AI...` });
+  await reportFlowState(tabId, { status: "running", stage: "solve", flowMode, text: `Solving ${qLabel} with AI...` });
   let { resp, data } = await postQuickSolve(apiBase, token, payload);
   if (resp.status === 401) {
     await ext.storage.local.remove(AUTH_TOKEN_STORAGE_KEY).catch(() => {});
@@ -385,7 +405,7 @@ function advanceDoneText(res, progress) {
 
 async function runAdvanceStep(tabId, qaPairs, progress, pageUrl) {
   const label = `Marking page ${progress.pagesMarked + 1}...`;
-  await reportFlowState(tabId, { status: "running", stage: "advance", advance: true, pageUrl, progress, text: label });
+  await reportFlowState(tabId, { status: "running", stage: "advance", flowMode: "mark", advance: true, pageUrl, progress, text: label });
   const res = await applyEphemeralQaPairsToTab(tabId, qaPairs, { autoSubmit: true, markAnswers: true, advance: true });
   const live = await getTabFlowState(tabId);
   if (live?.status !== "running") return { success: false, stage: "cancel", error: "Stopped." };
@@ -395,7 +415,7 @@ async function runAdvanceStep(tabId, qaPairs, progress, pageUrl) {
   }
   const next = { pagesMarked: progress.pagesMarked + 1, markedTotal: progress.markedTotal + (res.appliedCount || 0) };
   if (res.submitted) {
-    await reportFlowState(tabId, { status: "running", stage: "advance", advance: true, pageUrl, progress: next, text: `Page ${next.pagesMarked} marked, moving to the next page...` });
+    await reportFlowState(tabId, { status: "running", stage: "advance", flowMode: "mark", advance: true, pageUrl, progress: next, text: `Page ${next.pagesMarked} marked, moving to the next page...` });
     return { success: true, mode: "advance", running: true, ...next };
   }
   const result = { mode: "advance", ...next, atLastPage: Boolean(res.atLastPage), incomplete: Boolean(res.incomplete) };
@@ -410,15 +430,8 @@ async function continueAdvanceFlow(tabId, quiz) {
   }
   const state = await getTabFlowState(tabId);
   if (state?.overlayActive && quiz?.pageUrl && quiz.pageUrl !== state.pageUrl) {
-    const solved = await quickSolveVisibleTabQuestions(tabId, await getSettings());
-    if (!solved?.success) {
-      await reportFlowState(tabId, { status: "error", stage: solved?.stage || "solve", text: solved?.error || "Quick solve failed.", overlayActive: true, pageUrl: quiz.pageUrl });
-      return;
-    }
-    const res = await applyEphemeralQaPairsToTab(tabId, solved.qa_pairs, { autoSubmit: false, markAnswers: false });
-    if (res?.success) {
-      await reportFlowState(tabId, { status: "done", stage: "update", text: `Highlighted ${res.overlayCount}/${res.visibleQuestions} solution(s) (${solved.model})`, pageUrl: quiz.pageUrl, overlayActive: true, result: summarizeFlowResult(res) });
-    }
+    await reportFlowState(tabId, null);
+    await ext.tabs?.sendMessage?.(tabId, { type: "CLEAR_LECTURESCRIBE_OVERLAY" }).catch(() => {});
     return;
   }
   const isActive = state?.advance && state.status === "running" && state.stage === "advance";
@@ -429,7 +442,7 @@ async function continueAdvanceFlow(tabId, quiz) {
       await reportFlowState(tabId, { status: "done", stage: "update", text: advanceDoneText({}, state.progress), result: { mode: "advance", ...state.progress, atLastPage: true } });
       return;
     }
-    const solved = await quickSolveVisibleTabQuestions(tabId, await getSettings());
+    const solved = await quickSolveVisibleTabQuestions(tabId, await getSettings(), { flowMode: "mark" });
     if (!solved?.success) {
       await reportFlowState(tabId, { status: "error", stage: solved?.stage || "solve", text: solved?.error || "Failed to solve current question." });
       return;
@@ -448,12 +461,14 @@ async function importSolveAndUpdateLms(explicitTabId, { autoSubmit = false, mark
   if (current?.status === "running") {
     return { success: false, stage: current.stage, error: "A one-shot run is already in progress for this tab (use Stop on the page to cancel)." };
   }
+  await setTabDockActive(explicitTabId, true);
   const fail = async (stage, res) => {
     await reportFlowState(explicitTabId, { status: "error", stage, text: res?.error || "Flow failed." });
     return { ...res, stage };
   };
   const quiz = await getTabQuizState(explicitTabId);
-  const solved = await quickSolveVisibleTabQuestions(explicitTabId, await getSettings());
+  const flowMode = markAnswers ? "mark" : "hint";
+  const solved = await quickSolveVisibleTabQuestions(explicitTabId, await getSettings(), { flowMode });
   if (!solved.success) return fail(solved.stage || "solve", solved);
   if (advance && markAnswers) {
     advanceBusyTabs.add(explicitTabId);
@@ -466,7 +481,7 @@ async function importSolveAndUpdateLms(explicitTabId, { autoSubmit = false, mark
       if (pending) continueAdvanceFlow(explicitTabId, pending);
     }
   }
-  await reportFlowState(explicitTabId, { status: "running", stage: "update", text: "Applying answers on Moodle..." });
+  await reportFlowState(explicitTabId, { status: "running", stage: "update", flowMode, text: "Applying answers on Moodle..." });
   const updateRes = await applyEphemeralQaPairsToTab(explicitTabId, solved.qa_pairs, { autoSubmit, markAnswers });
   if (!updateRes?.success) return fail("update", updateRes);
   const result = summarizeFlowResult(updateRes);
@@ -686,6 +701,7 @@ ext.tabs.onRemoved.addListener((tabId) => {
   setTabQuizState(tabId, null);
   setTabQuizImportState(tabId, null);
   setTabFlowState(tabId, null);
+  setTabDockActive(tabId, false);
 });
 
 ext.tabs.onUpdated.addListener((tabId, changeInfo) => {
@@ -695,6 +711,11 @@ ext.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (changeInfo.url) {
       setTabQuizImportState(tabId, null);
     }
+    getTabFlowState(tabId).then((flow) => {
+      if (flow && !(flow.advance && flow.status === "running")) {
+        reportFlowState(tabId, null);
+      }
+    }).catch(() => {});
     ext.action?.setBadgeText?.({ tabId, text: "" }).catch(() => {});
   }
 });
@@ -1123,7 +1144,15 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "GET_TAB_FLOW_STATE") {
-    getTabFlowState(tabId).then((state) => sendResponse({ success: true, state }));
+    Promise.all([getTabFlowState(tabId), getTabDockActive(tabId)]).then(([state, dockActive]) => {
+      sendResponse({ success: true, state, dockActive });
+    });
+    return true;
+  }
+
+  if (message.type === "SET_QUIZ_DOCK_ACTIVE") {
+    const targetTabId = message.tabId || tabId;
+    setTabDockActive(targetTabId, message.active === true).then((dockActive) => sendResponse({ success: true, dockActive }));
     return true;
   }
 

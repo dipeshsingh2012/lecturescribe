@@ -31,6 +31,7 @@ const FLOW_BUTTONS = [
 ];
 const SAVE_BUTTON_LABEL = "💾 Save";
 let overlaySessionActive = false;
+let activeFlowMode = null;
 
 // DOM Elements
 const backendStatusPill = document.getElementById("backend-status");
@@ -605,23 +606,40 @@ async function handleClearOverlay(tabId, resultEl) {
   setQuizResult(resultEl, "success", "✓ Removed Moodle overlay");
 }
 
-function setFlowButtonsBusy(busy) {
+function setFlowButtonsBusy(busy, mode = activeFlowMode) {
+  activeFlowMode = busy ? (mode || activeFlowMode) : null;
   for (const b of FLOW_BUTTONS) {
     const el = document.getElementById(b.id);
     if (!el) continue;
     el.disabled = busy;
-    el.textContent = busy ? "⏳ Working..." : b.label;
+    if (busy) {
+      const isActive = !activeFlowMode || b.mode === activeFlowMode;
+      el.textContent = isActive ? "⏳ Working..." : b.label;
+    } else {
+      el.textContent = b.label;
+    }
   }
   if (!busy) syncOverlayToggleButton();
 }
 
 function applyFlowState(tabId, state) {
-  if (!state || tabId !== activeTabId) return;
-  overlaySessionActive = Boolean(state.overlayActive);
+  if (tabId !== activeTabId) return;
   const resultEl = document.getElementById("quiz-import-result");
+  if (!state) {
+    const wasOverlayActive = overlaySessionActive;
+    overlaySessionActive = false;
+    setFlowButtonsBusy(false);
+    if (wasOverlayActive && resultEl) {
+      resultEl.hidden = true;
+      resultEl.className = "ls-quiz-result";
+      resultEl.innerHTML = "";
+    }
+    return;
+  }
+  overlaySessionActive = Boolean(state.overlayActive);
   if (!resultEl) return;
   if (state.status === "running") {
-    setFlowButtonsBusy(true);
+    setFlowButtonsBusy(true, state.flowMode || activeFlowMode);
     setQuizResult(resultEl, "loading", escapeHtml(state.text || "Working..."));
     return;
   }
@@ -640,7 +658,7 @@ async function handleAutoFlowClick(tabId, mode, resultEl) {
     await handleClearOverlay(tabId, resultEl);
     return;
   }
-  setFlowButtonsBusy(true);
+  setFlowButtonsBusy(true, mode);
   setQuizResult(resultEl, "loading", "Starting... You can close this popup; progress shows on the Moodle page.");
   try {
     const res = await sendWithTimeout(

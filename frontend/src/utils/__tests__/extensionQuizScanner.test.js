@@ -1098,6 +1098,199 @@ describe('Extension Popup LMS Quiz Section', () => {
     expect(doc.getElementById('quiz-auth-banner')).toBeNull();
     expect(doc.getElementById('quiz-import-result').className).toContain('is-success');
   });
+
+  it('shows Working only on Overlay Only button while solving and resets when overlay clears on page navigation', async () => {
+    let resolveSolve;
+    const { doc, mockChrome } = await mountPopup({
+      tabUrl: 'https://learning.iiitdwd.ac.in/mod/quiz/attempt.php?attempt=14800&cmid=3880',
+      quizResponse: {
+        pageMode: 'in_progress',
+        isReadOnly: false,
+        quiz_title: 'Quiz 1',
+        course_name: 'NLP',
+        totalCount: 1,
+        visibleCount: 1,
+        isPaginated: true,
+      },
+      onRuntimeSendMessage: (msg) => {
+        if (msg.type === 'IMPORT_SOLVE_UPDATE_LMS') {
+          return new Promise((resolve) => { resolveSolve = resolve; });
+        }
+        return undefined;
+      },
+    });
+
+    const markBtn = doc.getElementById('solve-mark-btn');
+    const hintBtn = doc.getElementById('solve-hint-btn');
+    expect(markBtn?.textContent).toContain('Quick Solve & Mark');
+    expect(hintBtn?.textContent).toContain('Overlay Only');
+
+    hintBtn.click();
+    expect(hintBtn.disabled).toBe(true);
+    expect(markBtn.disabled).toBe(true);
+    expect(hintBtn.textContent).toContain('Working...');
+    expect(markBtn.textContent).toContain('Quick Solve & Mark');
+    expect(markBtn.textContent).not.toContain('Working...');
+
+    const onMessage = mockChrome.runtime.onMessage.addListener.mock.calls[0][0];
+    onMessage({ type: 'QUIZ_FLOW_STATE_CHANGED', tabId: 42, state: { status: 'running', stage: 'solve', flowMode: 'hint', text: 'Solving Q1 with AI...' } });
+    expect(hintBtn.textContent).toContain('Working...');
+    expect(markBtn.textContent).not.toContain('Working...');
+
+    resolveSolve({ success: true, mode: 'overlay', overlayCount: 1, visibleQuestions: 1, overlayActive: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hintBtn.disabled).toBe(false);
+    expect(markBtn.disabled).toBe(false);
+    expect(hintBtn.textContent).toContain('Remove Overlay');
+    expect(doc.getElementById('quiz-import-result').textContent).toContain('Overlay active');
+
+    // Moving to the next LMS page clears flow state (state: null)
+    onMessage({ type: 'QUIZ_FLOW_STATE_CHANGED', tabId: 42, state: null });
+    expect(hintBtn.textContent).toContain('Overlay Only');
+    expect(doc.getElementById('quiz-import-result').hidden).toBe(true);
+  });
+
+  it('clears active overlay session in background when moving to the next LMS page', async () => {
+    const bgCode = fs.readFileSync(path.join(REPO_ROOT, 'extension/background/background.js'), 'utf8');
+    const sessionStore = new Map();
+    const sentTabMessages = [];
+    const sentRuntimeMessages = [];
+    let onMessageHandler = null;
+    let onUpdatedHandler = null;
+    const mockChrome = {
+      storage: {
+        session: {
+          get: vi.fn(async (k) => (typeof k === 'string' ? { [k]: sessionStore.get(k) } : Object.fromEntries(sessionStore))),
+          set: vi.fn(async (obj) => { Object.entries(obj).forEach(([k, v]) => sessionStore.set(k, v)); }),
+          remove: vi.fn(async (k) => { sessionStore.delete(k); }),
+        },
+        sync: { get: vi.fn(async () => ({ apiUrl: 'http://localhost:8000', webAppUrl: 'http://localhost:5173' })) },
+        local: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}), remove: vi.fn(async () => {}) },
+      },
+      tabs: {
+        onRemoved: { addListener: vi.fn() },
+        onUpdated: { addListener: (fn) => { onUpdatedHandler = fn; } },
+        sendMessage: vi.fn(async (tabId, msg) => { sentTabMessages.push({ tabId, msg }); return { success: true }; }),
+        query: vi.fn(async () => []),
+      },
+      runtime: {
+        onMessage: { addListener: (fn) => { onMessageHandler = fn; } },
+        onInstalled: { addListener: vi.fn() },
+        sendMessage: vi.fn(async (msg) => { sentRuntimeMessages.push(msg); return { success: true }; }),
+      },
+      action: { setBadgeText: vi.fn(async () => {}), setBadgeBackgroundColor: vi.fn(async () => {}) },
+      contextMenus: { create: vi.fn(), removeAll: vi.fn((cb) => cb?.()), onClicked: { addListener: vi.fn() } },
+      webRequest: { onBeforeRequest: { addListener: vi.fn() } },
+    };
+    const sandbox = { chrome: mockChrome, fetch: vi.fn(), URL, AbortController, setTimeout, clearTimeout, console };
+    vm.runInNewContext(bgCode, sandbox);
+
+    // Seed an active overlay session on page 0
+    sessionStore.set('_ls_tab_flow_state_', {
+      '42': {
+        status: 'done',
+        stage: 'update',
+        overlayActive: true,
+        updatedAt: Date.now(),
+        pageUrl: 'https://learning.iiitdwd.ac.in/mod/quiz/attempt.php?attempt=14800&cmid=3880',
+        result: { mode: 'overlay', overlayCount: 1, visibleQuestions: 1 },
+      },
+    });
+
+    // 1. Soft/SPA QUIZ_DETECTED on page 1 clears overlay session & sends CLEAR_LECTURESCRIBE_OVERLAY
+    onMessageHandler(
+      { type: 'QUIZ_DETECTED', quiz: { pageMode: 'in_progress', pageUrl: 'https://learning.iiitdwd.ac.in/mod/quiz/attempt.php?attempt=14800&cmid=3880&page=1' } },
+      { tab: { id: 42 } },
+      () => {},
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sessionStore.get('_ls_tab_flow_state_')?.['42']).toBeUndefined();
+    expect(sentTabMessages).toContainEqual({ tabId: 42, msg: { type: 'CLEAR_LECTURESCRIBE_OVERLAY' } });
+    expect(sandbox.fetch).not.toHaveBeenCalled();
+
+    // 2. Full page reload (tabs.onUpdated loading) also clears overlay session
+    sessionStore.set('_ls_tab_flow_state_', {
+      '42': { status: 'done', stage: 'update', overlayActive: true, updatedAt: Date.now(), pageUrl: 'https://learning.iiitdwd.ac.in/mod/quiz/attempt.php?attempt=14800&cmid=3880&page=1' },
+    });
+    sessionStore.set('_ls_tab_dock_active_', { '42': true });
+    onUpdatedHandler(42, { status: 'loading', url: 'https://learning.iiitdwd.ac.in/mod/quiz/attempt.php?attempt=14800&cmid=3880&page=2' });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sessionStore.get('_ls_tab_flow_state_')?.['42']).toBeUndefined();
+    expect(sessionStore.get('_ls_tab_dock_active_')?.['42']).toBe(true);
+    expect(sentRuntimeMessages).toContainEqual({ type: 'QUIZ_FLOW_STATE_CHANGED', tabId: 42, state: null });
+
+    // 3. Closing dock via SET_QUIZ_DOCK_ACTIVE disables sticky dock
+    onMessageHandler({ type: 'SET_QUIZ_DOCK_ACTIVE', active: false }, { tab: { id: 42 } }, () => {});
+    await new Promise((r) => setTimeout(r, 15));
+    expect(sessionStore.get('_ls_tab_dock_active_')?.['42']).toBeUndefined();
+  });
+
+  it('renders sticky Quiz Dock on subsequent Moodle pages once activated, triggers Overlay Only, and closes cleanly', async () => {
+    const scannerCode = fs.readFileSync(path.join(REPO_ROOT, 'extension/content/quizScanner.js'), 'utf8');
+    const doc = new DOMParser().parseFromString(
+      '<!DOCTYPE html><html><head><title>Quiz 2</title></head><body><form id="responseform"><div class="que multichoice"><div class="qtext">What is TTS?</div><div class="answer"><div class="r0"><input type="radio" name="q1" value="0"><label>Text to Speech</label></div></div></div></form></body></html>',
+      'text/html'
+    );
+    const windowObj = {
+      location: { href: 'https://learning.iiitdwd.ac.in/mod/quiz/attempt.php?attempt=14800&cmid=3880&page=1' },
+      sessionStorage: { getItem: () => '', setItem: () => {} },
+    };
+    windowObj.top = windowObj;
+    let onMessageHandler = null;
+    const sendMessage = vi.fn(async (msg) => {
+      if (msg.type === 'GET_TAB_FLOW_STATE') return { success: true, state: null, dockActive: true };
+      return { success: true };
+    });
+    const sandbox = {
+      chrome: {
+        runtime: {
+          onMessage: { addListener: (fn) => { onMessageHandler = fn; } },
+          sendMessage,
+        },
+      },
+      window: windowObj,
+      document: doc,
+      globalThis: {},
+      DOMParser,
+      URL,
+      URLSearchParams,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      console,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(scannerCode, sandbox);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const dock = doc.getElementById('ls-quiz-sticky-dock');
+    expect(dock).not.toBeNull();
+    const markBtn = dock.querySelector('[data-ls-dock-mode="mark"]');
+    const hintBtn = dock.querySelector('[data-ls-dock-mode="hint"]');
+    expect(markBtn?.textContent).toContain('Solve & Mark');
+    expect(hintBtn?.textContent).toContain('Overlay Only');
+
+    hintBtn.click();
+    expect(sendMessage).toHaveBeenCalledWith({
+      type: 'IMPORT_SOLVE_UPDATE_LMS',
+      markAnswers: false,
+      advance: false,
+      autoSubmit: false,
+    });
+    expect(hintBtn.disabled).toBe(true);
+    expect(markBtn.disabled).toBe(true);
+    expect(hintBtn.textContent).toContain('Working...');
+    expect(markBtn.textContent).not.toContain('Working...');
+
+    onMessageHandler({ type: 'LS_FLOW_PROGRESS', state: { status: 'done', overlayActive: true, text: 'Highlighted 1/1' } }, {}, () => {});
+    expect(hintBtn.disabled).toBe(false);
+    expect(hintBtn.textContent).toContain('Remove Overlay');
+
+    const closeBtn = dock.querySelector('[aria-label="Close LectureScribe dock"]');
+    closeBtn.click();
+    expect(doc.getElementById('ls-quiz-sticky-dock')).toBeNull();
+    expect(sendMessage).toHaveBeenCalledWith({ type: 'SET_QUIZ_DOCK_ACTIVE', active: false });
+  });
 });
 
 describe('lmsContext auth token synchronization', () => {

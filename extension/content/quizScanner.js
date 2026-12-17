@@ -715,6 +715,100 @@
     doc.body.appendChild(banner);
   }
 
+  let dockFlowState = null;
+
+  function updateStickyDockButtons(doc, state) {
+    const dock = doc?.getElementById?.("ls-quiz-sticky-dock");
+    if (!dock) return;
+    dockFlowState = state || null;
+    const isRunning = state?.status === "running";
+    const activeMode = isRunning ? (state.flowMode || null) : null;
+    const isOverlay = Boolean(state?.overlayActive);
+    const markBtn = dock.querySelector('[data-ls-dock-mode="mark"]');
+    const hintBtn = dock.querySelector('[data-ls-dock-mode="hint"]');
+    if (markBtn) {
+      markBtn.disabled = isRunning;
+      markBtn.textContent = isRunning && (!activeMode || activeMode === "mark") ? "⏳ Working..." : "⚡ Solve & Mark";
+    }
+    if (hintBtn) {
+      hintBtn.disabled = isRunning;
+      if (isRunning && (!activeMode || activeMode === "hint")) {
+        hintBtn.textContent = "⏳ Working...";
+      } else {
+        hintBtn.textContent = isOverlay ? "✕ Remove Overlay" : "👁 Overlay Only";
+      }
+    }
+  }
+
+  function removeStickyQuizDock(doc) {
+    doc?.getElementById?.("ls-quiz-sticky-dock")?.remove();
+  }
+
+  function renderStickyQuizDock(doc, ext, summary, state) {
+    if (!doc?.body || !summary) return;
+    if (summary.pageMode !== "in_progress" && summary.pageMode !== "review") return;
+    let dock = doc.getElementById("ls-quiz-sticky-dock");
+    if (!dock) {
+      dock = doc.createElement("div");
+      dock.id = "ls-quiz-sticky-dock";
+      dock.className = "ls-quiz-sticky-dock";
+      dock.setAttribute("role", "region");
+      dock.setAttribute("aria-label", "LectureScribe Quick Controls");
+
+      const brand = doc.createElement("span");
+      brand.className = "ls-quiz-dock-brand";
+      brand.textContent = "🎓 LectureScribe";
+      dock.appendChild(brand);
+
+      const triggerMode = (mode) => {
+        if (mode === "hint" && dockFlowState?.overlayActive) {
+          triggerRemoveOverlay(doc);
+          updateStickyDockButtons(doc, null);
+          return;
+        }
+        updateStickyDockButtons(doc, { status: "running", flowMode: mode });
+        safeSendRuntimeMessage(ext, {
+          type: "IMPORT_SOLVE_UPDATE_LMS",
+          markAnswers: mode === "mark",
+          advance: mode === "mark",
+          autoSubmit: false,
+        });
+      };
+
+      if (!summary.isReadOnly) {
+        const markBtn = doc.createElement("button");
+        markBtn.type = "button";
+        markBtn.className = "ls-quiz-overlay-btn is-primary";
+        markBtn.dataset.lsDockMode = "mark";
+        markBtn.textContent = "⚡ Solve & Mark";
+        markBtn.addEventListener("click", () => triggerMode("mark"));
+        dock.appendChild(markBtn);
+      }
+
+      const hintBtn = doc.createElement("button");
+      hintBtn.type = "button";
+      hintBtn.className = "ls-quiz-overlay-btn";
+      hintBtn.dataset.lsDockMode = "hint";
+      hintBtn.textContent = "👁 Overlay Only";
+      hintBtn.addEventListener("click", () => triggerMode("hint"));
+      dock.appendChild(hintBtn);
+
+      const closeBtn = doc.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "ls-quiz-overlay-btn is-close";
+      closeBtn.textContent = "✕";
+      closeBtn.title = "Close sticky dock";
+      closeBtn.setAttribute("aria-label", "Close LectureScribe dock");
+      closeBtn.addEventListener("click", () => {
+        removeStickyQuizDock(doc);
+        safeSendRuntimeMessage(ext, { type: "SET_QUIZ_DOCK_ACTIVE", active: false });
+      });
+      dock.appendChild(closeBtn);
+      doc.body.appendChild(dock);
+    }
+    updateStickyDockButtons(doc, state);
+  }
+
   function safeSendRuntimeMessage(ext, msg) {
     try {
       const maybePromise = ext?.runtime?.sendMessage?.(msg);
@@ -816,11 +910,22 @@
       }
       if (message?.type === "LS_FLOW_PROGRESS") {
         renderFlowBanner(document, message.state);
+        updateStickyDockButtons(document, message.state);
+        sendResponse({ success: true });
+        return false;
+      }
+      if (message?.type === "LS_DOCK_STATE") {
+        if (message.active) {
+          renderStickyQuizDock(document, ext, buildQuizSummary(), dockFlowState);
+        } else {
+          removeStickyQuizDock(document);
+        }
         sendResponse({ success: true });
         return false;
       }
       if (message?.type === "CLEAR_LECTURESCRIBE_OVERLAY") {
         clearLectureScribeOverlay(document);
+        updateStickyDockButtons(document, null);
         sendResponse({ success: true });
         return false;
       }
@@ -832,7 +937,12 @@
       safeSendRuntimeMessage(ext, { type: "QUIZ_DETECTED", quiz: summary });
       try {
         const p = ext.runtime.sendMessage({ type: "GET_TAB_FLOW_STATE" });
-        p?.then?.((res) => renderFlowBanner(document, res?.state))?.catch?.(() => {});
+        p?.then?.((res) => {
+          renderFlowBanner(document, res?.state);
+          if (res?.dockActive) {
+            renderStickyQuizDock(document, ext, summary, res?.state || null);
+          }
+        })?.catch?.(() => {});
       } catch (_) {}
     }
   }

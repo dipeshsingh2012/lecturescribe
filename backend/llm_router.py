@@ -8,6 +8,7 @@ so server restarts retain rate-limit and quota state across Google Gemini and Gr
 
 import os
 import json
+import logging
 import time
 import threading
 import contextvars
@@ -16,6 +17,8 @@ import requests
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Dict, List, Optional, Any
+
+logger = logging.getLogger("lecturescribe.llm_router")
 
 _last_call_meta_var: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
     "ls_llm_router_last_call_meta",
@@ -104,7 +107,11 @@ class LLMRouter:
         "gemini-4-neon",
         "gemini-pro-latest",
         "gemini-3.8-flash",
+        "gemini-flash-latest",
     )
+    TELEMETRY_TTL_SEC = 300.0
+    TELEMETRY_MIN_CALLS_FOR_DEMOTION = 3
+    TELEMETRY_DEMOTION_SUCCESS_RATE = 0.45
     QUIZ_TELEMETRY_TTL_SEC = 300.0
     QUIZ_MIN_CALLS_FOR_DEMOTION = 5
     QUIZ_DEMOTION_SUCCESS_RATE = 0.40
@@ -120,6 +127,8 @@ class LLMRouter:
         self._last_redis_sync = 0.0
         self._quiz_telemetry_cache: Dict[str, Dict[str, Any]] = {}
         self._quiz_telemetry_loaded_at: float = 0.0
+        self._general_telemetry_cache: Dict[str, Dict[str, Any]] = {}
+        self._general_telemetry_loaded_at: float = 0.0
         self._http_session = requests.Session()
         self._models: Dict[str, ModelSpec] = {
             # --- Google Gemini Active Models (1M Context, Massive Throughput) ---
@@ -691,26 +700,50 @@ class LLMRouter:
                 spec.last_error = str(error_msg)[:200]
                 now = time.time()
 
+                err_low = str(error_msg or "").lower()
                 if status_code == 429:
-                    # Rate limit / quota exhausted: 60s cooldown
-                    cooldown_sec = 60.0 * min(spec.consecutive_errors, 5)
-                    spec.cooldown_until = now + cooldown_sec
-                    print(f"⏳ [LLMRouter] Model '{model_name}' hit 429. Cooldown for {cooldown_sec:.0f}s (saved to Redis).")
+                    is_quota_exhausted = any(
+                        tok in err_low for tok in ("exceeded your current quota", "billing", "daily limit", "quota exceeded")
+                    )
+                    if is_quota_exhausted:
+                        cooldown_sec = 3600.0
+                        spec.cooldown_until = now + cooldown_sec
+                        logger.warning(
+                            "[LLMRouter] state=quota_429_cooldown model=%s cooldown_sec=%s consecutive_errors=%s",
+                            model_name,
+                            int(cooldown_sec),
+                            spec.consecutive_errors,
+                        )
+                    else:
+                        cooldown_sec = 60.0 * min(spec.consecutive_errors, 5)
+                        spec.cooldown_until = now + cooldown_sec
+                        logger.warning(
+                            "[LLMRouter] state=burst_429_cooldown model=%s cooldown_sec=%s consecutive_errors=%s",
+                            model_name,
+                            int(cooldown_sec),
+                            spec.consecutive_errors,
+                        )
                 elif status_code == 404:
-                    # Deprecated or nonexistent: 1 hour cooldown
-                    cooldown_sec = 3600.0
+                    cooldown_sec = 86400.0 if "no longer available" in err_low else 3600.0
                     spec.cooldown_until = now + cooldown_sec
-                    print(f"🚫 [LLMRouter] Model '{model_name}' returned 404 (deprecated). Cooldown for 1hr (saved to Redis).")
+                    logger.warning(
+                        "[LLMRouter] state=deprecated_404_cooldown model=%s cooldown_sec=%s",
+                        model_name,
+                        int(cooldown_sec),
+                    )
                 elif status_code in (500, 502, 503, 504):
-                    # Temporary server error or high demand: 20s cooldown
-                    cooldown_sec = 20.0
+                    cooldown_sec = 20.0 * min(spec.consecutive_errors, 3)
                     spec.cooldown_until = now + cooldown_sec
-                    print(f"⚠️ [LLMRouter] Model '{model_name}' returned {status_code}. Cooldown for 20s (saved to Redis).")
+                    logger.warning(
+                        "[LLMRouter] state=server_err_cooldown model=%s status=%s cooldown_sec=%s",
+                        model_name,
+                        status_code,
+                        int(cooldown_sec),
+                    )
                 elif status_code == 413:
-                    # Request too large for model TPM limit: 5s cooldown
                     cooldown_sec = 5.0
                     spec.cooldown_until = now + cooldown_sec
-                    print(f"⚠️ [LLMRouter] Model '{model_name}' returned 413 (Payload too large).")
+                    logger.warning("[LLMRouter] state=payload_413_cooldown model=%s cooldown_sec=5", model_name)
 
                 self._save_to_redis()
 
@@ -777,6 +810,101 @@ class LLMRouter:
         except Exception as exc:
             logger.warning("[LLMRouter] state=quiz_telemetry_fallback error=%s", exc)
             return {}
+
+    def _load_db_audit_telemetry(self, window_days: int = 7) -> Dict[str, Dict[str, Any]]:
+        """Fallback: aggregate rolling model reliability directly from lecturescribe_llm_audit_logs."""
+        try:
+            from backend.database import db_manager
+
+            conn = db_manager._get_connection()
+            if not conn:
+                return {}
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT model_name,
+                               COUNT(*) AS total_calls,
+                               SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS ok_calls,
+                               AVG(CASE WHEN status = 'success' THEN latency_ms END) AS avg_ms
+                        FROM lecturescribe_llm_audit_logs
+                        WHERE created_at >= NOW() - (%s || ' days')::interval
+                        GROUP BY model_name
+                        """,
+                        (int(window_days),),
+                    )
+                    rows = cur.fetchall()
+            finally:
+                conn.close()
+
+            snapshot: Dict[str, Dict[str, Any]] = {}
+            for row in rows:
+                if isinstance(row, dict):
+                    model_name = row.get("model_name")
+                    total_calls = row.get("total_calls")
+                    ok_calls = row.get("ok_calls")
+                    avg_ms = row.get("avg_ms")
+                else:
+                    model_name, total_calls, ok_calls, avg_ms = row
+                name = str(model_name or "").strip()
+                calls = int(total_calls or 0)
+                if not name or calls <= 0:
+                    continue
+                snapshot[name] = {
+                    "calls": calls,
+                    "success_rate": float(ok_calls or 0) / float(calls),
+                    "avg_latency_ms": float(avg_ms) if avg_ms is not None else None,
+                }
+            return snapshot
+        except Exception as exc:
+            logger.debug("[LLMRouter] state=db_telemetry_unavailable error=%s", exc)
+            return {}
+
+    def _get_general_telemetry_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        """Load cached 7d model reliability from LLM-Pulse first, falling back to Postgres audit logs."""
+        now = time.time()
+        with self._lock:
+            if now - self._general_telemetry_loaded_at < self.TELEMETRY_TTL_SEC:
+                return dict(self._general_telemetry_cache)
+
+        snapshot: Dict[str, Dict[str, Any]] = {}
+        source = "none"
+        try:
+            from backend.llm_audit import fetch_llm_pulse_dashboard
+
+            dash = fetch_llm_pulse_dashboard(window="7d") or {}
+            for row in dash.get("models") or []:
+                name = str(row.get("model_name") or "").strip()
+                calls = int(row.get("total_calls") or 0)
+                if not name or calls <= 0:
+                    continue
+                snapshot[name] = {
+                    "calls": calls,
+                    "success_rate": float(row.get("success_rate") or 0.0) / 100.0,
+                    "avg_latency_ms": float(row["avg_latency_ms"]) if row.get("avg_latency_ms") is not None else None,
+                }
+            if snapshot:
+                source = "llm_pulse"
+        except Exception as exc:
+            logger.warning("[LLMRouter] state=llm_pulse_telemetry_error error=%s", exc)
+
+        if not snapshot:
+            snapshot = self._load_db_audit_telemetry(window_days=7)
+            if snapshot:
+                source = "postgres_audit"
+
+        with self._lock:
+            self._general_telemetry_cache = snapshot
+            self._general_telemetry_loaded_at = now
+        if snapshot:
+            logger.info("[LLMRouter] state=telemetry_loaded source=%s models=%s", source, len(snapshot))
+        return snapshot
+
+    def _is_model_degraded(self, model_name: str, telemetry: Dict[str, Dict[str, Any]]) -> bool:
+        stats = telemetry.get(model_name) or {}
+        calls = int(stats.get("calls") or 0)
+        rate = float(stats.get("success_rate") or 0.0)
+        return calls >= self.TELEMETRY_MIN_CALLS_FOR_DEMOTION and rate < self.TELEMETRY_DEMOTION_SUCCESS_RATE
 
     def _score_quiz_candidate(
         self,
@@ -901,17 +1029,32 @@ class LLMRouter:
             candidates.sort(key=correction_sort)
 
         elif task_type == TaskType.ASSIGNMENT:
-            # Research synthesis, academic documents & notebook code solutions:
-            # Prioritize configured/best reasoning model (Gemini 4 Hydrogen -> Carbon -> Neon -> Pro -> 3.8 Flash)
-            # with automatic failover across active Gemini and Groq candidates.
+            # Telemetry-aware ranking for academic & notebook code solutions:
+            # Healthy capable models always outrank degraded/429-prone models, while
+            # flash-lite SLMs remain last resort unless all stronger models are unavailable.
             pref_chain = self._assignment_preference_chain()
             pref_rank = {name: idx for idx, name in enumerate(pref_chain)}
+            telemetry = self._get_general_telemetry_snapshot()
 
             def assignment_sort(m: ModelSpec):
+                degraded = self._is_model_degraded(m.name, telemetry)
+                stats = telemetry.get(m.name) or {}
+                calls = int(stats.get("calls") or 0)
+                obs_rate = float(stats.get("success_rate") or 0.0)
+                smoothed_rate = ((calls * obs_rate) + (3.0 * 0.75)) / (calls + 3.0)
+                name_low = m.name.lower()
+                is_lite = any(tok in name_low for tok in ("flash-lite", "8b-instant", "gemma-2b", "gemma-9b"))
+                if is_lite:
+                    return (3 if degraded else 2, 0, -round(smoothed_rate, 4), m.priority)
+                health_band = 1 if degraded else 0
                 if m.name in pref_rank:
-                    return (0, pref_rank[m.name], m.priority)
-                provider_weight = 1 if m.provider == "gemini" else 10
-                return (provider_weight, 999, m.priority)
+                    return (health_band, 0, pref_rank[m.name] if not degraded else -round(smoothed_rate, 4), m.priority)
+                if m.provider == "gemini":
+                    return (health_band, 1, -round(smoothed_rate, 4), m.priority)
+                is_large = any(tok in name_low for tok in ("120b", "70b", "32b", "27b"))
+                if is_large:
+                    return (health_band, 2, -round(smoothed_rate, 4), m.priority)
+                return (health_band, 3, -round(smoothed_rate, 4), m.priority)
             candidates.sort(key=assignment_sort)
 
         elif task_type == TaskType.TOPIC_TAGS:
@@ -947,14 +1090,14 @@ class LLMRouter:
             except Exception:
                 pass
 
-        # Hoist user's selected/preferred model to the very top if requested
+        # Hoist user's selected/preferred model to the very top if requested (respecting active cooldowns)
         if preferred_model:
             pref_name = preferred_model.strip()
             pref_spec = next((c for c in candidates if c.name == pref_name), None)
             if pref_spec:
                 candidates = [c for c in candidates if c.name != pref_name]
                 candidates.insert(0, pref_spec)
-            else:
+            elif not candidates:
                 with self._lock:
                     raw_spec = self._models.get(pref_name)
                     if raw_spec:

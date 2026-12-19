@@ -293,11 +293,23 @@ def sanitize_notebook_html(raw_html: str) -> str:
     return parser.get_html()
 
 
-def safe_weasyprint_url_fetcher(url: str, timeout: int = 10, ssl_context: Any = None) -> Dict[str, Any]:
+def safe_weasyprint_url_fetcher(url: str, timeout: int = 10, ssl_context: Any = None) -> Any:
     """Restrictive WeasyPrint url_fetcher allowing only inline data:image/* URIs (blocks SSRF & LFI)."""
     clean_url = (url or "").strip()
     if clean_url.lower().startswith("data:image/"):
         import weasyprint
-        return weasyprint.default_url_fetcher(clean_url, timeout=timeout, ssl_context=ssl_context)
-    logger.warning(f"[AssignmentAuth] Blocked disallowed WeasyPrint URL fetch: '{clean_url[:120]}'")
+        if hasattr(weasyprint, "default_url_fetcher"):
+            return weasyprint.default_url_fetcher(clean_url, timeout=timeout, ssl_context=ssl_context)
+        from weasyprint.urls import URLFetcher
+        return URLFetcher(
+            timeout=timeout,
+            ssl_context=ssl_context,
+            allowed_protocols=("data",),
+            fail_on_errors=False,
+        ).fetch(clean_url)
+    logger.warning("[AssignmentAuth] Blocked disallowed WeasyPrint URL fetch: '%s'", clean_url[:120])
     raise ValueError(f"Disallowed URL scheme in PDF compilation: {clean_url[:60]}")
+
+
+# WeasyPrint 63+ inspects `_fail_on_errors` on callable url_fetchers
+safe_weasyprint_url_fetcher._fail_on_errors = False

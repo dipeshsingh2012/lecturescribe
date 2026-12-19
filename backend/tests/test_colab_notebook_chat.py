@@ -245,4 +245,152 @@ def test_colab_notebook_chat_marks_active_cell_and_preserves_insert_after(monkey
     assert res["actions"][2]["insert_after"] is None
 
 
+def test_assignment_routing_demotes_flash_lite_below_reasoning_models():
+    from backend.llm_router import LLMRouter, TaskType
+
+    router = LLMRouter()
+    ordered = [m.name for m in router.get_candidate_models(TaskType.ASSIGNMENT)]
+    assert "gemini-flash-lite-latest" in ordered
+    lite_idx = ordered.index("gemini-flash-lite-latest")
+    for stronger in ("gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "gemini-flash-latest", "openai/gpt-oss-120b"):
+        if stronger in ordered:
+            assert ordered.index(stronger) < lite_idx, f"Expected {stronger} before gemini-flash-lite-latest: {ordered}"
+
+
+def test_kernel_environment_context_reports_cpu_and_gpu_hardware(monkeypatch):
+    import os
+    import backend.colab_kernel_service as kernel_svc
+
+    monkeypatch.setattr(os.path, "exists", lambda p: False if p == "/dev/nvidia0" else True)
+    cpu_ctx = kernel_svc.get_kernel_environment_context()
+    assert "Hardware: CPU-only" in cpu_ctx
+    assert "freeze early layers" in cpu_ctx
+
+    monkeypatch.setattr(os.path, "exists", lambda p: True if p == "/dev/nvidia0" else os.path.lexists(p))
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    gpu_ctx = kernel_svc.get_kernel_environment_context()
+    assert "Hardware: NVIDIA GPU detected" in gpu_ctx
+
+
+def test_colab_notebook_chat_rubric_self_audit_repairs_missing_requirements(monkeypatch):
+    import backend.assignment_studio_service as studio_svc
+    import backend.colab_kernel_service as kernel_svc
+
+    call_count = {"n": 0}
+
+    def fake_llm(system_prompt, user_prompt, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return json.dumps({
+                "reply": "Implemented Custom CNN + ResNet18 with class weights and Grad-CAM confidence scores.",
+                "actions": [
+                    {"type": "insert_code", "insert_after": None, "title": "Train", "content": "criterion = nn.CrossEntropyLoss()"},
+                    {"type": "insert_code", "insert_after": None, "title": "GradCAM", "content": "plt.title(f'Pred: {pred_class}')"},
+                ],
+            })
+        assert "Rubric Auditor" in system_prompt
+        return json.dumps({
+            "needs_repair": True,
+            "gaps": ["Class weights not passed to CrossEntropyLoss", "Grad-CAM missing softmax confidence score"],
+            "patches": [
+                {
+                    "op": "replace_action",
+                    "action_index": 0,
+                    "title": "Train with Class Weights",
+                    "content": "criterion = nn.CrossEntropyLoss(weight=class_weights)",
+                },
+                {
+                    "op": "append_code",
+                    "action_index": None,
+                    "title": "Model Comparison Plots",
+                    "content": "print('Side-by-side comparison table')",
+                },
+            ],
+        })
+
+    studio_svc._NOTEBOOK_COURSE_CTX_CACHE.clear()
+    monkeypatch.setattr(studio_svc, "_call_studio_llm", fake_llm)
+    monkeypatch.setattr(studio_svc, "gather_course_knowledge", lambda c, q: {})
+    monkeypatch.setattr(studio_svc, "append_studio_chat_message", lambda *a, **kw: None)
+    monkeypatch.setattr(kernel_svc, "get_dataset_schema_context", lambda sid: "No datasets.")
+
+    long_brief = (
+        "Case Study Assignment 1: Deep Learning for Dermascope Image Classification using DermaMNIST. "
+        "Tasks: Explore dataset, implement two CNNs (Custom CNN and Pretrained ResNet18), address class imbalance, "
+        "compute Accuracy, Precision, Recall, F1, Confusion Matrix, multiclass AUC, compare both models, "
+        "and visualize Grad-CAM heatmaps with predictions and confidence scores. "
+    ) * 4
+
+    res = studio_svc.colab_notebook_chat(
+        session_id="s_audit_test",
+        course_name="AI in Healthcare",
+        message="implement the above request",
+        chat_history=[{"role": "user", "content": long_brief}],
+        cells=[],
+    )
+
+    assert call_count["n"] == 2
+    assert res["actions"][0]["title"] == "Train with Class Weights"
+    assert "weight=class_weights" in res["actions"][0]["content"]
+    assert len(res["actions"]) == 3
+    assert res["actions"][2]["title"] == "Model Comparison Plots"
+
+
+def test_assignment_telemetry_demotes_429_exhausted_models_and_smart_cooldowns(monkeypatch):
+    from backend.llm_router import LLMRouter, TaskType
+
+    router = LLMRouter()
+    monkeypatch.setattr(router, "_save_to_redis", lambda: None)
+    monkeypatch.setattr(
+        router,
+        "_get_general_telemetry_snapshot",
+        lambda: {
+            "gemini-4-hydrogen": {"calls": 14, "success_rate": 0.78, "avg_latency_ms": 4200.0},
+            "gemini-4-carbon": {"calls": 8, "success_rate": 0.0, "avg_latency_ms": None},
+            "gemini-4-neon": {"calls": 8, "success_rate": 0.0, "avg_latency_ms": None},
+            "openai/gpt-oss-120b": {"calls": 17, "success_rate": 0.94, "avg_latency_ms": 1800.0},
+        },
+    )
+
+    ordered = [m.name for m in router.get_candidate_models(TaskType.ASSIGNMENT)]
+    assert ordered[0] == "gemini-4-hydrogen"
+    assert ordered.index("openai/gpt-oss-120b") < ordered.index("gemini-4-carbon")
+    assert ordered.index("gemini-4-carbon") < ordered.index("gemini-flash-lite-latest")
+
+    # Smart cooldown durations
+    quota_cd = router.record_error(
+        "gemini-4-carbon", 429, "You exceeded your current quota, please check your plan and billing details.", _skip_audit=True
+    )
+    burst_cd = router.record_error("gemini-4-hydrogen", 429, "Rate limit exceeded, retry shortly", _skip_audit=True)
+    dep_cd = router.record_error("gemini-4-argon", 404, "This model is no longer available to new users", _skip_audit=True)
+    assert quota_cd == 3600.0
+    assert burst_cd == 60.0
+    assert dep_cd == 86400.0
+
+
+def test_resolve_session_pinned_model_repins_degraded_model(monkeypatch):
+    import backend.assignment_studio_service as studio_svc
+    from backend.llm_router import ModelSpec
+
+    monkeypatch.delenv("NOTEBOOK_AGENT_MODEL", raising=False)
+    monkeypatch.delenv("NOTEBOOK_CHAT_MODEL", raising=False)
+    monkeypatch.setattr(
+        studio_svc.db_manager,
+        "get_assignment_by_id",
+        lambda sid: {"assignment_id": sid, "selected_model": "gemini-4-carbon"},
+    )
+    healthy_spec = ModelSpec(name="gemini-4-hydrogen", provider="gemini", context_window=1048576, tpm_limit=1000000)
+    monkeypatch.setattr(studio_svc.llm_router, "get_candidate_models", lambda *a, **kw: [healthy_spec])
+    monkeypatch.setattr(
+        studio_svc.llm_router,
+        "_get_general_telemetry_snapshot",
+        lambda: {"gemini-4-carbon": {"calls": 8, "success_rate": 0.0, "avg_latency_ms": None}},
+    )
+
+    target, should_pin = studio_svc._resolve_session_pinned_model("s_degraded_pin", prompt_hint="build CNN")
+    assert target == "gemini-4-hydrogen"
+    assert should_pin is True
+
+
+
 

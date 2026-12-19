@@ -36,25 +36,33 @@ from backend.database import to_course_slug
 logger = logging.getLogger("lecturescribe.colab_kernel")
 
 COLAB_WORK_ROOT = os.path.join("/tmp", "lecturescribe_colab")
+COLAB_PIP_CACHE_DIR = os.path.join(COLAB_WORK_ROOT, "_pip_cache")
 DEFAULT_CELL_TIMEOUT_SEC = int(os.getenv("COLAB_DEFAULT_CELL_TIMEOUT_SEC", "180"))
+PIP_CELL_TIMEOUT_SEC = int(os.getenv("COLAB_PIP_CELL_TIMEOUT_SEC", "420"))
+TRAIN_CELL_TIMEOUT_SEC = int(os.getenv("COLAB_TRAIN_CELL_TIMEOUT_SEC", "600"))
 MAX_CELL_TIMEOUT_SEC = int(os.getenv("COLAB_MAX_CELL_TIMEOUT_SEC", "600"))
+EXEC_HEARTBEAT_LOG_SEC = 15.0
 KERNEL_IDLE_TTL_SEC = 15 * 60  # 15 minutes
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
 MAX_ACTIVE_KERNELS = int(os.getenv("COLAB_MAX_ACTIVE_KERNELS", "32"))
 KERNEL_REAPER_INTERVAL_SEC = 60
 KERNEL_MAX_MEMORY_BYTES = int(os.getenv("COLAB_KERNEL_MAX_MEM_MB", "8192")) * 1024 * 1024
-KERNEL_MAX_FILE_BYTES = int(os.getenv("COLAB_KERNEL_MAX_FILE_MB", "100")) * 1024 * 1024
+KERNEL_MAX_FILE_BYTES = int(os.getenv("COLAB_KERNEL_MAX_FILE_MB", "2048")) * 1024 * 1024
 
 # Embedded persistent Python kernel worker script communicating over JSON-lines stdin/stdout
 _KERNEL_WORKER_SCRIPT = r"""
 import ast
 import base64
+import importlib
+import importlib.metadata as _importlib_metadata
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
+import threading
 import traceback
 import warnings
 
@@ -70,9 +78,17 @@ try:
 except Exception:
     pass
 
-# Keep real stdio handles for JSON-lines protocol
+# Isolate JSON-lines protocol onto a private non-inheritable FD so child processes
+# (subprocess.check_call, os.system) and C extensions writing to OS fd 1 (stdout)
+# can never corrupt the protocol pipe.
 _PROTO_IN = sys.stdin
-_PROTO_OUT = sys.stdout
+_PROTO_FD = os.dup(1)
+try:
+    os.dup2(2, 1)
+    os.set_inheritable(_PROTO_FD, False)
+except Exception:
+    pass
+_PROTO_OUT = os.fdopen(_PROTO_FD, "w", buffering=1, encoding="utf-8", closefd=True)
 
 _NAMESPACE = {"__name__": "__main__"}
 _ACTIVE_DISPLAY_OUTPUTS = []
@@ -143,38 +159,187 @@ except Exception:
     pass
 
 
+_SAFE_PIP_FLAGS = frozenset({
+    "-q", "--quiet", "-U", "--upgrade", "--no-deps", "--no-cache-dir",
+    "--prefer-binary", "--only-binary=:all:",
+})
+_SHELL_META_CHARS = frozenset("\n\r;&|`$(){}")
+_SAFE_PIP_SPEC_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?"
+    r"((==|!=|<=|>=|<|>|~=)[A-Za-z0-9._*+-]+(,(==|!=|<=|>=|<|>|~=)[A-Za-z0-9._*+-]+)*)?$"
+)
+
+
+def _parse_safe_pip_install(cmd_str: str):
+    # Validate a safe %pip install / !pip install command; return argv list or None.
+    if any(ch in _SHELL_META_CHARS for ch in cmd_str):
+        return None
+    try:
+        tokens = shlex.split(cmd_str)
+    except ValueError:
+        return None
+    if len(tokens) < 3 or tokens[0] not in ("pip", "pip3") or tokens[1] != "install":
+        return None
+    safe_args = []
+    pkg_count = 0
+    for tok in tokens[2:]:
+        if tok in _SAFE_PIP_FLAGS:
+            safe_args.append(tok)
+            continue
+        if tok.startswith("-") or "/" in tok or "\\" in tok or "://" in tok or tok.startswith("~"):
+            return None
+        if not _SAFE_PIP_SPEC_RE.match(tok):
+            return None
+        safe_args.append(tok)
+        pkg_count += 1
+    return safe_args if pkg_count > 0 else None
+
+
+def _is_pip_spec_satisfied(spec: str) -> bool:
+    try:
+        from packaging.requirements import Requirement
+        req = Requirement(spec)
+        dist = _importlib_metadata.distribution(req.name)
+        return not req.specifier or req.specifier.contains(dist.version, prereleases=True)
+    except Exception:
+        pkg_name = re.split(r"[<>=!~;\[]", spec, maxsplit=1)[0].strip()
+        if not pkg_name or any(op in spec for op in ("==", "!=", "<=", ">=", "<", ">", "~=")):
+            return False
+        try:
+            _importlib_metadata.distribution(pkg_name)
+            return True
+        except Exception:
+            return False
+
+
+def _filter_missing_pip_specs(safe_args):
+    if "-U" in safe_args or "--upgrade" in safe_args:
+        return list(safe_args), [], [a for a in safe_args if not a.startswith("-")]
+    flags, missing, satisfied = [], [], []
+    for tok in safe_args:
+        if tok.startswith("-"):
+            flags.append(tok)
+        elif _is_pip_spec_satisfied(tok):
+            satisfied.append(tok)
+        else:
+            missing.append(tok)
+    return flags + missing, satisfied, missing
+
+
+def _run_streaming_subprocess(cmd_or_argv, cmd_label: str, *, shell: bool = False):
+    proc = subprocess.Popen(
+        cmd_or_argv,
+        shell=shell,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    out_tail, err_tail = [], []
+
+    def _pump(pipe, dest, tail):
+        if pipe is None:
+            return
+        try:
+            for line in iter(pipe.readline, ""):
+                dest.write(line)
+                dest.flush()
+                stripped = line.strip()
+                if stripped:
+                    tail.append(stripped)
+                    if len(tail) > 10:
+                        del tail[:-10]
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    t_out = threading.Thread(target=_pump, args=(proc.stdout, sys.stdout, out_tail), daemon=True)
+    t_err = threading.Thread(target=_pump, args=(proc.stderr, sys.stderr, err_tail), daemon=True)
+    t_out.start()
+    t_err.start()
+    try:
+        returncode = proc.wait()
+    except KeyboardInterrupt:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        raise
+    finally:
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+
+    if returncode != 0:
+        detail_lines = err_tail or out_tail
+        detail = " | ".join(detail_lines[-3:]) if detail_lines else ""
+        suffix = f" — {detail}" if detail else ""
+        raise RuntimeError(f"Shell command exited with status {returncode}: {cmd_label}{suffix}")
+
+
 def _run_shell_magic(cmd: str):
-    # Execute a Jupyter/Colab !shell or %pip command only when explicitly enabled.
-    if os.environ.get("LS_ALLOW_SHELL_MAGICS", "false").strip().lower() != "true":
-        raise PermissionError(
-            "Shell magics (!cmd, %%bash, %pip) are disabled by sandbox policy."
-        )
+    # Execute safe `%pip`/`!pip install` into session site-packages (shell=False), or full shell magics when enabled.
     cmd_str = (cmd or "").strip()
     if not cmd_str:
         return
-    # Route pip/pip3 through the active kernel's exact Python interpreter into session site-packages
+    allow_shell = os.environ.get("LS_ALLOW_SHELL_MAGICS", "false").strip().lower() == "true"
+    allow_pip = os.environ.get("LS_ALLOW_PIP_INSTALL", "true").strip().lower() == "true"
+    site_dir = os.environ.get("LS_SESSION_SITE_PACKAGES", "").strip()
+
+    if not allow_shell:
+        if allow_pip:
+            safe_args = _parse_safe_pip_install(cmd_str)
+            if safe_args is not None:
+                filtered_args, satisfied, missing = _filter_missing_pip_specs(safe_args)
+                if satisfied:
+                    sys.stdout.write(f"[pip] Already satisfied in runtime: {', '.join(satisfied)}\n")
+                    sys.stdout.flush()
+                if not missing:
+                    return
+                argv = [sys.executable, "-m", "pip", "install", "--progress-bar=off"]
+                if "--prefer-binary" not in filtered_args:
+                    argv.append("--prefer-binary")
+                argv.extend(filtered_args)
+                if site_dir:
+                    os.makedirs(site_dir, exist_ok=True)
+                    argv.extend(["--target", site_dir])
+                sys.stdout.write(f"[pip] Installing {', '.join(missing)}...\n")
+                sys.stdout.flush()
+                _run_streaming_subprocess(argv, cmd_str, shell=False)
+                if site_dir and site_dir not in sys.path:
+                    sys.path.insert(0, site_dir)
+                importlib.invalidate_caches()
+                sys.stdout.write(f"[pip] Installed {', '.join(missing)} successfully.\n")
+                sys.stdout.flush()
+                return
+            first_tok = (cmd_str.split(None, 1)[0] if cmd_str.split(None, 1) else "").lower()
+            if first_tok in ("pip", "pip3"):
+                raise PermissionError(
+                    "Disallowed pip arguments or syntax by sandbox policy. "
+                    "Only standard PyPI package specs (e.g. `%pip install -q torch`) are permitted."
+                )
+        raise PermissionError(
+            "Shell magics (!cmd, %%bash) are disabled by sandbox policy. "
+            "Only safe `%pip install <package>` / `!pip install <package>` commands are permitted."
+        )
+
+    # Full shell magics mode (explicitly enabled via COLAB_ALLOW_SHELL_MAGICS=true)
     tokens = cmd_str.split(None, 1)
     if tokens and tokens[0] in ("pip", "pip3"):
         rest = tokens[1] if len(tokens) > 1 else ""
-        site_dir = os.environ.get("LS_SESSION_SITE_PACKAGES", "").strip()
         if rest.startswith("install") and site_dir and "--target" not in rest and " -t " not in f" {rest} ":
             os.makedirs(site_dir, exist_ok=True)
             rest = f"{rest} --target {shlex.quote(site_dir)}"
         cmd_str = f"{shlex.quote(sys.executable)} -m pip {rest}".strip()
-    proc = subprocess.run(cmd_str, shell=True, capture_output=True, text=True)
-    if proc.stdout:
-        sys.stdout.write(proc.stdout)
-        if not proc.stdout.endswith("\n"):
-            sys.stdout.write("\n")
-    if proc.stderr:
-        sys.stderr.write(proc.stderr)
-        if not proc.stderr.endswith("\n"):
-            sys.stderr.write("\n")
-    if proc.returncode != 0:
-        err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
-        detail = " | ".join(err_tail[-3:]) if err_tail else ""
-        suffix = f" — {detail}" if detail else ""
-        raise RuntimeError(f"Shell command exited with status {proc.returncode}: {cmd.strip()}{suffix}")
+    _run_streaming_subprocess(cmd_str, cmd.strip(), shell=True)
+    if site_dir and site_dir not in sys.path:
+        sys.path.insert(0, site_dir)
+    importlib.invalidate_caches()
 
 
 def _write_cell_file(filename: str, content: str, append: bool = False):
@@ -249,24 +414,122 @@ def _preprocess_ipython_magics(code: str) -> str:
     return "\n".join(out_lines)
 
 
-def _collect_matplotlib_figures():
+def _classify_plot_metadata(fig):
+    titles, xlabels, ylabels = [], [], []
+    try:
+        sup = getattr(fig, "_suptitle", None)
+        if sup is not None:
+            st = str(sup.get_text() or "").strip()
+            if st:
+                titles.append(st)
+        for ax in fig.get_axes():
+            t = str(ax.get_title() or "").strip()
+            if t:
+                titles.append(t)
+            xl = str(ax.get_xlabel() or "").strip()
+            if xl and xl not in xlabels:
+                xlabels.append(xl)
+            yl = str(ax.get_ylabel() or "").strip()
+            if yl and yl not in ylabels:
+                ylabels.append(yl)
+    except Exception:
+        pass
+    joined = " | ".join(titles + xlabels + ylabels).lower()
+    if "confusion" in joined:
+        plot_type = "confusion_matrix"
+    elif "grad-cam" in joined or "gradcam" in joined or "saliency" in joined or "shap" in joined:
+        plot_type = "gradcam_grid"
+    elif "roc" in joined or "auc" in joined or "true positive rate" in joined:
+        plot_type = "roc_curve"
+    elif "epoch" in joined and ("loss" in joined or "acc" in joined):
+        plot_type = "learning_curve"
+    elif "distribution" in joined or "imbalance" in joined or "class count" in joined:
+        plot_type = "class_distribution"
+    elif "sample" in joined or "representative" in joined:
+        plot_type = "sample_grid"
+    elif "comparison" in joined or "benchmark" in joined:
+        plot_type = "metric_comparison"
+    else:
+        plot_type = "figure"
+
+    model_name = ""
+    for cand in ("ResNet18", "ResNet50", "Custom CNN", "CustomCNN", "VGG16", "DenseNet", "EfficientNet", "MobileNet"):
+        if cand.lower() in joined:
+            model_name = "Custom CNN" if cand == "CustomCNN" else cand
+            break
+    facts_parts = []
+    if titles:
+        facts_parts.append(f"Title: {titles[0][:120]}")
+    if xlabels:
+        facts_parts.append(f"X: {xlabels[0][:60]}")
+    if ylabels:
+        facts_parts.append(f"Y: {ylabels[0][:60]}")
+    caption_facts = " | ".join(facts_parts) if facts_parts else f"Plot type: {plot_type}"
+    return plot_type, model_name, caption_facts
+
+
+def _record_artifact_manifest(png_bytes, plot_type, model_name, caption_facts, exec_count):
+    art_dir = os.path.join(os.getcwd(), ".ls_artifacts")
+    manifest_path = os.path.join(os.getcwd(), "artifacts.json")
+    width, height = 0, 0
+    if len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        width = int.from_bytes(png_bytes[16:20], "big")
+        height = int.from_bytes(png_bytes[20:24], "big")
+    try:
+        os.makedirs(art_dir, exist_ok=True)
+        existing = []
+        if os.path.exists(manifest_path):
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                loaded = json.load(mf)
+                if isinstance(loaded, list):
+                    existing = loaded
+        fig_id = f"fig_{len(existing) + 1}"
+        rel_path = os.path.join(".ls_artifacts", f"{fig_id}.png")
+        with open(os.path.join(os.getcwd(), rel_path), "wb") as pf:
+            pf.write(png_bytes)
+        entry = {
+            "id": fig_id,
+            "file_path": rel_path,
+            "execution_count": exec_count,
+            "plot_type": plot_type,
+            "model_name": model_name,
+            "caption_facts": caption_facts,
+            "dimensions": {"width": width, "height": height},
+        }
+        existing.append(entry)
+        with open(manifest_path, "w", encoding="utf-8") as mf:
+            json.dump(existing[-32:], mf, indent=2)
+        return entry
+    except Exception:
+        return {
+            "id": "",
+            "plot_type": plot_type,
+            "model_name": model_name,
+            "caption_facts": caption_facts,
+            "dimensions": {"width": width, "height": height},
+        }
+
+
+def _collect_matplotlib_figures(exec_count=None):
     outputs = []
     try:
         import matplotlib.pyplot as plt
         fig_nums = list(plt.get_fignums())
         for num in fig_nums:
             fig = plt.figure(num)
+            plot_type, model_name, caption_facts = _classify_plot_metadata(fig)
             buf = io.BytesIO()
             fig.savefig(buf, format="png", bbox_inches="tight", dpi=110)
-            buf.seek(0)
-            b64 = base64.b64encode(buf.read()).decode("ascii")
+            png_bytes = buf.getvalue()
+            b64 = base64.b64encode(png_bytes).decode("ascii")
+            art_entry = _record_artifact_manifest(png_bytes, plot_type, model_name, caption_facts, exec_count)
             outputs.append({
                 "output_type": "display_data",
                 "data": {
                     "image/png": b64,
                     "text/plain": ["<Figure>"]
                 },
-                "metadata": {}
+                "metadata": {"ls_artifact": art_entry}
             })
             plt.close(fig)
     except Exception:
@@ -300,33 +563,58 @@ def _format_execute_result(val, exec_count):
     }
 
 
+_PROTO_LOCK = threading.Lock()
+
+
+def _write_proto(payload_dict):
+    line = json.dumps(payload_dict) + "\n"
+    with _PROTO_LOCK:
+        _PROTO_OUT.write(line)
+        _PROTO_OUT.flush()
+
+
 class _StreamEmitter:
     def __init__(self, stream_name: str, req_id, backing_buf: io.StringIO, stream_events: bool):
         self._name = stream_name
         self._req_id = req_id
         self._buf = backing_buf
         self._stream_events = stream_events
+        self._buf_lock = threading.Lock()
 
     def write(self, text):
         if not text:
             return 0
         s = str(text)
-        self._buf.write(s)
+        with self._buf_lock:
+            self._buf.write(s)
         if self._stream_events:
             try:
-                _PROTO_OUT.write(json.dumps({
+                _write_proto({
                     "id": self._req_id,
                     "event": "stream",
                     "name": self._name,
                     "text": s,
-                }) + "\n")
-                _PROTO_OUT.flush()
+                })
             except Exception:
                 pass
         return len(s)
 
     def flush(self):
         pass
+
+
+def _collapse_carriage_returns(text: str) -> str:
+    if not text or "\r" not in text:
+        return text
+    normalized = text.replace("\r\n", "\n")
+    collapsed_lines = []
+    for line in normalized.split("\n"):
+        if "\r" in line:
+            parts = [p for p in line.split("\r") if p]
+            collapsed_lines.append(parts[-1] if parts else "")
+        else:
+            collapsed_lines.append(line)
+    return "\n".join(collapsed_lines)
 
 
 def _run_code(code: str, exec_count: int, req_id=None, stream_events: bool = False):
@@ -388,8 +676,8 @@ def _run_code(code: str, exec_count: int, req_id=None, stream_events: bool = Fal
         warnings.showwarning = old_showwarning
         sys.stdout, sys.stderr = old_stdout, old_stderr
 
-    out_text = stdout_buf.getvalue()
-    err_text = stderr_buf.getvalue()
+    out_text = _collapse_carriage_returns(stdout_buf.getvalue())
+    err_text = _collapse_carriage_returns(stderr_buf.getvalue())
     stream_outputs = []
     if out_text:
         if len(out_text) > 32000:
@@ -408,7 +696,7 @@ def _run_code(code: str, exec_count: int, req_id=None, stream_events: bool = Fal
             "text": err_text.splitlines(keepends=True)
         })
 
-    fig_outputs = _collect_matplotlib_figures()
+    fig_outputs = _collect_matplotlib_figures(exec_count=exec_count)
     disp_outputs = list(_ACTIVE_DISPLAY_OUTPUTS)
     _ACTIVE_DISPLAY_OUTPUTS.clear()
     res_output = _format_execute_result(last_val, exec_count) if status == "ok" else None
@@ -441,8 +729,7 @@ for raw_line in _PROTO_IN:
     }
     if stream_mode:
         resp["event"] = "done"
-    _PROTO_OUT.write(json.dumps(resp) + "\n")
-    _PROTO_OUT.flush()
+    _write_proto(resp)
 """
 
 
@@ -505,6 +792,8 @@ def _build_kernel_env(work_dir: str) -> Dict[str, str]:
     """Build a strict allowlist-sanitized environment for the notebook kernel subprocess."""
     env = {k: v for k, v in os.environ.items() if k in _KERNEL_ALLOWED_ENV_KEYS}
     env["HOME"] = work_dir
+    os.makedirs(COLAB_PIP_CACHE_DIR, exist_ok=True)
+    env["PIP_CACHE_DIR"] = COLAB_PIP_CACHE_DIR
     env["PYTHONUNBUFFERED"] = "1"
     env["MPLBACKEND"] = "Agg"
     env["MPLCONFIGDIR"] = os.path.join(work_dir, ".mplconfig")
@@ -513,11 +802,14 @@ def _build_kernel_env(work_dir: str) -> Dict[str, str]:
     os.makedirs(site_dir, exist_ok=True)
     env["LS_SESSION_SITE_PACKAGES"] = site_dir
     env["PYTHONPATH"] = site_dir
-    env.setdefault("OPENBLAS_NUM_THREADS", "2")
-    env.setdefault("OMP_NUM_THREADS", "2")
-    env.setdefault("MKL_NUM_THREADS", "2")
+    cpu_threads = str(min(4, max(2, os.cpu_count() or 2)))
+    env.setdefault("OPENBLAS_NUM_THREADS", cpu_threads)
+    env.setdefault("OMP_NUM_THREADS", cpu_threads)
+    env.setdefault("MKL_NUM_THREADS", cpu_threads)
     allow_shell = os.getenv("COLAB_ALLOW_SHELL_MAGICS", "false").strip().lower() in ("1", "true", "yes")
+    allow_pip = os.getenv("COLAB_ALLOW_PIP_INSTALL", "true").strip().lower() in ("1", "true", "yes")
     env["LS_ALLOW_SHELL_MAGICS"] = "true" if allow_shell else "false"
+    env["LS_ALLOW_PIP_INSTALL"] = "true" if allow_pip else "false"
     return env
 
 
@@ -557,6 +849,76 @@ def _sanitize_kernel_outputs(outputs: Any) -> List[Dict[str, Any]]:
     return cleaned
 
 
+_PIP_INSTALL_LINE_RE = re.compile(r"^\s*[%!]pip3?\s+install\b", re.MULTILINE)
+_TRAIN_CELL_RE = re.compile(
+    r"(?:\.backward\s*\(|optimizer\.step\s*\(|\btrain_model\s*\(|\btrainer\.train\s*\(|\.(?:fit|fit_generator)\s*\()"
+)
+
+
+def _code_has_pip_install(code: str) -> bool:
+    """Return True when cell code invokes a %pip or !pip install magic."""
+    return bool(_PIP_INSTALL_LINE_RE.search(code or ""))
+
+
+def _code_has_training_loop(code: str) -> bool:
+    """Return True when cell code invokes a deep-learning or ML model training loop."""
+    return bool(_TRAIN_CELL_RE.search(code or ""))
+
+
+def _resolve_cell_timeout(code: str, timeout_sec: int) -> int:
+    """Extend the default timeout automatically for pip install and ML training cells."""
+    if int(timeout_sec) != DEFAULT_CELL_TIMEOUT_SEC:
+        return int(timeout_sec)
+    if _code_has_training_loop(code):
+        return min(MAX_CELL_TIMEOUT_SEC, max(int(timeout_sec), TRAIN_CELL_TIMEOUT_SEC))
+    if _code_has_pip_install(code):
+        return min(MAX_CELL_TIMEOUT_SEC, max(int(timeout_sec), PIP_CELL_TIMEOUT_SEC))
+    return int(timeout_sec)
+
+
+def _code_preview(code: str, max_len: int = 120) -> str:
+    """Return a compact single-line preview of cell source for logs."""
+    first = " ".join((code or "").strip().splitlines()[:2])
+    return first[:max_len] + ("..." if len(first) > max_len else "")
+
+
+def _summarize_error_outputs(outputs: List[Dict[str, Any]]) -> str:
+    """Extract a short ename: evalue summary from kernel error outputs."""
+    for out in outputs or []:
+        if isinstance(out, dict) and out.get("output_type") == "error":
+            ename = str(out.get("ename") or "Error")
+            evalue = str(out.get("evalue") or "")[:200]
+            return f"{ename}: {evalue}" if evalue else ename
+    return ""
+
+
+def _build_kernel_error_payload(
+    status: str,
+    exec_num: int,
+    elapsed_ms: int,
+    ename: str,
+    evalue: str,
+    traceback_line: str,
+    *,
+    stream_done: bool = False,
+) -> Dict[str, Any]:
+    """Build a uniform error/timeout result dict for execute and execute_stream."""
+    payload: Dict[str, Any] = {
+        "status": status,
+        "execution_count": exec_num,
+        "elapsed_ms": elapsed_ms,
+        "outputs": [{
+            "output_type": "error",
+            "ename": ename,
+            "evalue": evalue,
+            "traceback": [traceback_line],
+        }],
+    }
+    if stream_done:
+        payload["type"] = "done"
+    return payload
+
+
 class ColabKernelSession:
     """Manages a single persistent Python subprocess kernel for a studio session."""
 
@@ -574,9 +936,16 @@ class ColabKernelSession:
     def _start_locked(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
             return
+        t0 = time.perf_counter()
         os.makedirs(self.work_dir, exist_ok=True)
         env = _build_kernel_env(self.work_dir)
         self._rx_buf.clear()
+        logger.info(
+            "[ColabKernel] state=starting session_id=%s work_dir=%s pip_cache=%s",
+            self.session_id,
+            self.work_dir,
+            env.get("PIP_CACHE_DIR", ""),
+        )
         self._proc = subprocess.Popen(
             [sys.executable, "-u", "-c", _KERNEL_WORKER_SCRIPT],
             stdin=subprocess.PIPE,
@@ -588,13 +957,24 @@ class ColabKernelSession:
             start_new_session=True,
             preexec_fn=_apply_kernel_rlimits,
         )
-        # Wait for ready handshake
         ready_line = self._readline_with_timeout(10.0)
+        elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
         if not ready_line:
+            logger.error(
+                "[ColabKernel] state=start_failed session_id=%s elapsed_ms=%s reason=handshake_timeout",
+                self.session_id,
+                elapsed_ms,
+            )
             self._kill_locked()
             raise RuntimeError("Python kernel failed to initialize.")
         self.state = "idle"
         self.last_used = time.time()
+        logger.info(
+            "[ColabKernel] state=started session_id=%s pid=%s elapsed_ms=%s",
+            self.session_id,
+            self._proc.pid,
+            elapsed_ms,
+        )
 
     def _readline_with_timeout(self, timeout_sec: float) -> Optional[str]:
         if not self._proc or not self._proc.stdout:
@@ -634,195 +1014,328 @@ class ColabKernelSession:
 
     def _kill_locked(self) -> None:
         if self._proc is not None:
+            pid = self._proc.pid
+            prev_state = self.state
+            logger.info(
+                "[ColabKernel] state=killing session_id=%s pid=%s prev_state=%s exec_count=%s",
+                self.session_id,
+                pid,
+                prev_state,
+                self.execution_count,
+            )
             try:
-                pgid = os.getpgid(self._proc.pid)
+                pgid = os.getpgid(pid)
                 os.killpg(pgid, signal.SIGKILL)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "[ColabKernel] state=killpg_notice session_id=%s pid=%s error=%s",
+                    self.session_id,
+                    pid,
+                    exc,
+                )
             try:
                 self._proc.kill()
                 self._proc.wait(timeout=3)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "[ColabKernel] state=kill_wait_notice session_id=%s pid=%s error=%s",
+                    self.session_id,
+                    pid,
+                    exc,
+                )
             self._proc = None
         self.state = "stopped"
 
+    def _begin_request_locked(self, code: str, timeout_sec: int, *, stream: bool) -> tuple:
+        self._start_locked()
+        self.execution_count += 1
+        exec_num = self.execution_count
+        self._req_counter += 1
+        req_id = self._req_counter
+        self.state = "running"
+        self.last_used = time.time()
+        effective_timeout = _resolve_cell_timeout(code, timeout_sec)
+        has_pip = _code_has_pip_install(code)
+        logger.info(
+            "[ColabKernel] state=exec_start mode=%s session_id=%s exec_count=%s req_id=%s timeout_sec=%s has_pip=%s code_len=%s preview=%r",
+            "stream" if stream else "sync",
+            self.session_id,
+            exec_num,
+            req_id,
+            effective_timeout,
+            has_pip,
+            len(code or ""),
+            _code_preview(code),
+        )
+        req_obj: Dict[str, Any] = {
+            "id": req_id,
+            "code": code or "",
+            "execution_count": exec_num,
+        }
+        if stream:
+            req_obj["stream"] = True
+        assert self._proc is not None and self._proc.stdin is not None
+        self._proc.stdin.write((json.dumps(req_obj) + "\n").encode("utf-8"))
+        self._proc.stdin.flush()
+        return exec_num, req_id, effective_timeout
+
+    def _log_exec_done(
+        self,
+        mode: str,
+        exec_num: int,
+        status: str,
+        elapsed_ms: int,
+        outputs: List[Dict[str, Any]],
+        stream_chunks: int = 0,
+    ) -> None:
+        err_summary = _summarize_error_outputs(outputs)
+        if status != "ok":
+            logger.warning(
+                "[ColabKernel] state=exec_done mode=%s session_id=%s exec_count=%s status=%s elapsed_ms=%s outputs=%s stream_chunks=%s error=%s",
+                mode,
+                self.session_id,
+                exec_num,
+                status,
+                elapsed_ms,
+                len(outputs),
+                stream_chunks,
+                err_summary or "none",
+            )
+            return
+        logger.info(
+            "[ColabKernel] state=exec_done mode=%s session_id=%s exec_count=%s status=%s elapsed_ms=%s outputs=%s stream_chunks=%s",
+            mode,
+            self.session_id,
+            exec_num,
+            status,
+            elapsed_ms,
+            len(outputs),
+            stream_chunks,
+        )
+
+    def _recover_after_timeout_locked(self, req_id: int, grace_sec: float = 3.0) -> bool:
+        """Attempt graceful SIGINT before SIGKILL so prior kernel variables survive a timeout."""
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGINT)
+                grace_deadline = time.monotonic() + grace_sec
+                while time.monotonic() < grace_deadline:
+                    remaining = grace_deadline - time.monotonic()
+                    line = self._readline_with_timeout(remaining)
+                    if not line:
+                        break
+                    try:
+                        msg = json.loads(line)
+                    except Exception:
+                        break
+                    if msg.get("id") == req_id and msg.get("event") != "stream":
+                        self.state = "idle"
+                        logger.info(
+                            "[ColabKernel] state=exec_timeout_graceful_interrupt session_id=%s req_id=%s",
+                            self.session_id,
+                            req_id,
+                        )
+                        return True
+            except Exception as exc:
+                logger.warning(
+                    "[ColabKernel] state=graceful_interrupt_failed session_id=%s req_id=%s error=%s",
+                    self.session_id,
+                    req_id,
+                    exc,
+                )
+        self._kill_locked()
+        return False
+
     def execute(self, code: str, timeout_sec: int = DEFAULT_CELL_TIMEOUT_SEC) -> Dict[str, Any]:
         with self._lock:
-            self._start_locked()
-            self.execution_count += 1
-            exec_num = self.execution_count
-            self._req_counter += 1
-            req_id = self._req_counter
-            self.state = "running"
-            self.last_used = time.time()
             t0 = time.perf_counter()
-
-            payload = json.dumps({
-                "id": req_id,
-                "code": code or "",
-                "execution_count": exec_num
-            }) + "\n"
-
             try:
-                assert self._proc is not None and self._proc.stdin is not None
-                self._proc.stdin.write(payload.encode("utf-8"))
-                self._proc.stdin.flush()
+                exec_num, req_id, effective_timeout = self._begin_request_locked(code, timeout_sec, stream=False)
             except Exception as write_err:
+                elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                logger.exception(
+                    "[ColabKernel] state=exec_write_error mode=sync session_id=%s exec_count=%s elapsed_ms=%s error=%s",
+                    self.session_id,
+                    self.execution_count,
+                    elapsed_ms,
+                    write_err,
+                )
                 self._kill_locked()
-                return {
-                    "status": "error",
-                    "execution_count": exec_num,
-                    "elapsed_ms": max(1, int((time.perf_counter() - t0) * 1000)),
-                    "outputs": [{
-                        "output_type": "error",
-                        "ename": "KernelWriteError",
-                        "evalue": str(write_err),
-                        "traceback": [f"KernelWriteError: {write_err}"]
-                    }]
-                }
+                return _build_kernel_error_payload(
+                    "error", self.execution_count, elapsed_ms,
+                    "KernelWriteError", str(write_err), f"KernelWriteError: {write_err}",
+                )
 
-            resp_line = self._readline_with_timeout(float(timeout_sec))
+            resp_line = self._readline_with_timeout(float(effective_timeout))
             elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
             self.last_used = time.time()
-
             if not resp_line:
-                # Timed out or kernel crashed -> recycle kernel cleanly
-                self._kill_locked()
-                return {
-                    "status": "timeout",
-                    "execution_count": exec_num,
-                    "elapsed_ms": elapsed_ms,
-                    "outputs": [{
-                        "output_type": "error",
-                        "ename": "TimeoutError",
-                        "evalue": f"Cell execution timed out after {timeout_sec}s. Kernel was restarted.",
-                        "traceback": [f"TimeoutError: Cell execution exceeded {timeout_sec}s limit."]
-                    }]
-                }
+                logger.error(
+                    "[ColabKernel] state=exec_timeout mode=sync session_id=%s exec_count=%s timeout_sec=%s elapsed_ms=%s",
+                    self.session_id,
+                    exec_num,
+                    effective_timeout,
+                    elapsed_ms,
+                )
+                preserved = self._recover_after_timeout_locked(req_id)
+                suffix = (
+                    "Execution was interrupted cleanly; kernel variables were preserved."
+                    if preserved
+                    else "Kernel was restarted."
+                )
+                return _build_kernel_error_payload(
+                    "timeout", exec_num, elapsed_ms, "TimeoutError",
+                    f"Cell execution timed out after {effective_timeout}s. {suffix}",
+                    f"TimeoutError: Cell execution exceeded {effective_timeout}s limit.",
+                )
 
             self.state = "idle"
             try:
                 resp = json.loads(resp_line)
+                status = resp.get("status", "ok")
+                outputs = _sanitize_kernel_outputs(resp.get("outputs", []))
+                self._log_exec_done("sync", exec_num, status, elapsed_ms, outputs)
                 return {
-                    "status": resp.get("status", "ok"),
+                    "status": status,
                     "execution_count": resp.get("execution_count", exec_num),
                     "elapsed_ms": elapsed_ms,
-                    "outputs": _sanitize_kernel_outputs(resp.get("outputs", []))
+                    "outputs": outputs,
                 }
             except Exception as parse_err:
-                return {
-                    "status": "error",
-                    "execution_count": exec_num,
-                    "elapsed_ms": elapsed_ms,
-                    "outputs": [{
-                        "output_type": "error",
-                        "ename": "KernelProtocolError",
-                        "evalue": str(parse_err),
-                        "traceback": [f"KernelProtocolError: {parse_err}"]
-                    }]
-                }
+                logger.warning(
+                    "[ColabKernel] state=protocol_error session_id=%s exec_count=%s elapsed_ms=%s error=%s",
+                    self.session_id,
+                    exec_num,
+                    elapsed_ms,
+                    parse_err,
+                )
+                self._kill_locked()
+                return _build_kernel_error_payload(
+                    "error", exec_num, elapsed_ms,
+                    "KernelProtocolError", str(parse_err), f"KernelProtocolError: {parse_err}",
+                )
+
+    def _read_stream_line_with_heartbeat(
+        self, deadline: float, exec_num: int, t0: float, stream_chunks: int, last_line: str
+    ) -> Optional[str]:
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None
+            wait_slice = min(remaining, EXEC_HEARTBEAT_LOG_SEC)
+            resp_line = self._readline_with_timeout(wait_slice)
+            if resp_line is not None:
+                return resp_line
+            if self._proc is None or self._proc.poll() is not None:
+                return None
+            if deadline - time.time() <= 0:
+                return None
+            logger.info(
+                "[ColabKernel] state=exec_heartbeat session_id=%s exec_count=%s elapsed_ms=%s remaining_s=%s stream_chunks=%s last_line=%r",
+                self.session_id,
+                exec_num,
+                max(1, int((time.perf_counter() - t0) * 1000)),
+                int(max(0, deadline - time.time())),
+                stream_chunks,
+                last_line[:120],
+            )
 
     def execute_stream(self, code: str, timeout_sec: int = DEFAULT_CELL_TIMEOUT_SEC):
         """Execute code and yield live stream events followed by a final 'done' payload."""
         with self._lock:
-            self._start_locked()
-            self.execution_count += 1
-            exec_num = self.execution_count
-            self._req_counter += 1
-            req_id = self._req_counter
-            self.state = "running"
-            self.last_used = time.time()
             t0 = time.perf_counter()
-
-            payload = json.dumps({
-                "id": req_id,
-                "code": code or "",
-                "execution_count": exec_num,
-                "stream": True,
-            }) + "\n"
-
             try:
-                assert self._proc is not None and self._proc.stdin is not None
-                self._proc.stdin.write(payload.encode("utf-8"))
-                self._proc.stdin.flush()
+                exec_num, req_id, effective_timeout = self._begin_request_locked(code, timeout_sec, stream=True)
             except Exception as write_err:
+                elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                logger.exception(
+                    "[ColabKernel] state=exec_write_error mode=stream session_id=%s exec_count=%s elapsed_ms=%s error=%s",
+                    self.session_id,
+                    self.execution_count,
+                    elapsed_ms,
+                    write_err,
+                )
                 self._kill_locked()
-                yield {
-                    "type": "done",
-                    "status": "error",
-                    "execution_count": exec_num,
-                    "elapsed_ms": max(1, int((time.perf_counter() - t0) * 1000)),
-                    "outputs": [{
-                        "output_type": "error",
-                        "ename": "KernelWriteError",
-                        "evalue": str(write_err),
-                        "traceback": [f"KernelWriteError: {write_err}"],
-                    }],
-                }
+                yield _build_kernel_error_payload(
+                    "error", self.execution_count, elapsed_ms,
+                    "KernelWriteError", str(write_err), f"KernelWriteError: {write_err}", stream_done=True,
+                )
                 return
 
-            deadline = time.time() + float(timeout_sec)
+            deadline = time.time() + float(effective_timeout)
+            stream_chunks = 0
+            last_line = ""
             while True:
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    resp_line = None
-                else:
-                    resp_line = self._readline_with_timeout(remaining)
-
+                resp_line = self._read_stream_line_with_heartbeat(deadline, exec_num, t0, stream_chunks, last_line)
                 elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
                 self.last_used = time.time()
-
                 if not resp_line:
-                    self._kill_locked()
-                    yield {
-                        "type": "done",
-                        "status": "timeout",
-                        "execution_count": exec_num,
-                        "elapsed_ms": elapsed_ms,
-                        "outputs": [{
-                            "output_type": "error",
-                            "ename": "TimeoutError",
-                            "evalue": f"Cell execution timed out after {timeout_sec}s. Kernel was restarted.",
-                            "traceback": [f"TimeoutError: Cell execution exceeded {timeout_sec}s limit."],
-                        }],
-                    }
+                    logger.error(
+                        "[ColabKernel] state=exec_timeout mode=stream session_id=%s exec_count=%s timeout_sec=%s elapsed_ms=%s stream_chunks=%s last_line=%r",
+                        self.session_id,
+                        exec_num,
+                        effective_timeout,
+                        elapsed_ms,
+                        stream_chunks,
+                        last_line[:120],
+                    )
+                    preserved = self._recover_after_timeout_locked(req_id)
+                    suffix = (
+                        "Execution was interrupted cleanly; kernel variables were preserved."
+                        if preserved
+                        else "Kernel was restarted."
+                    )
+                    yield _build_kernel_error_payload(
+                        "timeout", exec_num, elapsed_ms, "TimeoutError",
+                        f"Cell execution timed out after {effective_timeout}s. {suffix}",
+                        f"TimeoutError: Cell execution exceeded {effective_timeout}s limit.", stream_done=True,
+                    )
                     return
 
                 try:
                     msg = json.loads(resp_line)
                 except Exception as parse_err:
-                    self.state = "idle"
-                    yield {
-                        "type": "done",
-                        "status": "error",
-                        "execution_count": exec_num,
-                        "elapsed_ms": elapsed_ms,
-                        "outputs": [{
-                            "output_type": "error",
-                            "ename": "KernelProtocolError",
-                            "evalue": str(parse_err),
-                            "traceback": [f"KernelProtocolError: {parse_err}"],
-                        }],
-                    }
+                    logger.warning(
+                        "[ColabKernel] state=stream_protocol_error session_id=%s exec_count=%s elapsed_ms=%s error=%s",
+                        self.session_id,
+                        exec_num,
+                        elapsed_ms,
+                        parse_err,
+                    )
+                    self._kill_locked()
+                    yield _build_kernel_error_payload(
+                        "error", exec_num, elapsed_ms,
+                        "KernelProtocolError", str(parse_err), f"KernelProtocolError: {parse_err}", stream_done=True,
+                    )
                     return
 
+                if msg.get("id") is not None and msg.get("id") != req_id:
+                    continue
                 if msg.get("event") == "stream":
+                    text = msg.get("text", "")
+                    stream_chunks += 1
+                    stripped = text.strip()
+                    if stripped:
+                        last_line = stripped.splitlines()[-1]
                     yield {
                         "type": "stream",
                         "name": msg.get("name", "stdout"),
-                        "text": msg.get("text", ""),
+                        "text": text,
                         "execution_count": exec_num,
                     }
                     continue
 
                 self.state = "idle"
+                status = msg.get("status", "ok")
+                outputs = _sanitize_kernel_outputs(msg.get("outputs", []))
+                self._log_exec_done("stream", exec_num, status, elapsed_ms, outputs, stream_chunks=stream_chunks)
                 yield {
                     "type": "done",
-                    "status": msg.get("status", "ok"),
+                    "status": status,
                     "execution_count": msg.get("execution_count", exec_num),
                     "elapsed_ms": elapsed_ms,
-                    "outputs": _sanitize_kernel_outputs(msg.get("outputs", [])),
+                    "outputs": outputs,
                 }
                 return
 
@@ -830,14 +1343,32 @@ class ColabKernelSession:
         proc = self._proc
         if proc is not None and proc.poll() is None:
             try:
+                logger.info(
+                    "[ColabKernel] state=interrupting session_id=%s pid=%s exec_count=%s",
+                    self.session_id,
+                    proc.pid,
+                    self.execution_count,
+                )
                 proc.send_signal(signal.SIGINT)
                 return True
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "[ColabKernel] state=interrupt_failed session_id=%s pid=%s error=%s",
+                    self.session_id,
+                    proc.pid,
+                    exc,
+                )
                 return False
+        logger.info("[ColabKernel] state=interrupt_noop session_id=%s reason=not_running", self.session_id)
         return False
 
     def restart(self) -> Dict[str, Any]:
         with self._lock:
+            logger.info(
+                "[ColabKernel] state=restarting session_id=%s prev_exec_count=%s",
+                self.session_id,
+                self.execution_count,
+            )
             self._kill_locked()
             self.execution_count = 0
             self._start_locked()
@@ -873,7 +1404,7 @@ class ColabKernelManager:
                 with self._guard:
                     self._cleanup_idle_locked()
             except Exception as err:
-                logger.debug(f"[ColabKernel] Idle reaper notice: {err}")
+                logger.warning("[ColabKernel] state=reaper_error error=%s", err)
 
     def _cleanup_idle_locked(self) -> None:
         now = time.time()
@@ -884,6 +1415,11 @@ class ColabKernelManager:
         for sid in expired:
             ks = self._sessions.pop(sid, None)
             if ks:
+                logger.info(
+                    "[ColabKernel] state=reaping_idle session_id=%s idle_sec=%s",
+                    sid,
+                    int(now - ks.last_used),
+                )
                 ks.shutdown()
 
     def get_or_create(self, session_id: str) -> ColabKernelSession:
@@ -897,8 +1433,18 @@ class ColabKernelManager:
                         key=lambda pair: pair[1].last_used,
                     )
                     if not idle_candidates:
+                        logger.error(
+                            "[ColabKernel] state=capacity_exceeded session_id=%s max_active=%s",
+                            session_id,
+                            MAX_ACTIVE_KERNELS,
+                        )
                         raise RuntimeError("Maximum concurrent notebook kernels reached. Please retry shortly.")
                     evict_sid, evict_ks = idle_candidates[0]
+                    logger.info(
+                        "[ColabKernel] state=evicting_lru evicted_session_id=%s requested_session_id=%s",
+                        evict_sid,
+                        session_id,
+                    )
                     self._sessions.pop(evict_sid, None)
                     evict_ks.shutdown()
                 work_dir = get_session_work_dir(session_id)
@@ -1203,3 +1749,96 @@ def get_dataset_schema_context(session_id: str) -> str:
         )
         lines.append("\n" + "\n\n".join(code_blocks))
     return "\n".join(lines)
+
+
+_PROBE_KERNEL_MODULES = (
+    ("numpy", "numpy"),
+    ("pandas", "pandas"),
+    ("scipy", "scipy"),
+    ("sklearn", "scikit-learn"),
+    ("matplotlib", "matplotlib"),
+    ("seaborn", "seaborn"),
+    ("plotly", "plotly"),
+    ("PIL", "pillow"),
+    ("statsmodels", "statsmodels"),
+    ("torch", "torch"),
+    ("torchvision", "torchvision"),
+    ("medmnist", "medmnist"),
+    ("torchsummary", "torchsummary"),
+    ("skimage", "scikit-image"),
+    ("tensorflow", "tensorflow"),
+    ("keras", "keras"),
+    ("xgboost", "xgboost"),
+    ("lightgbm", "lightgbm"),
+    ("sympy", "sympy"),
+    ("networkx", "networkx"),
+    ("cv2", "opencv-python"),
+    ("nltk", "nltk"),
+)
+
+
+def _detect_kernel_hardware() -> tuple[bool, str]:
+    """Fast zero-import check for NVIDIA GPU availability to guide DL code generation."""
+    cuda_vis = os.getenv("CUDA_VISIBLE_DEVICES", "").strip()
+    has_gpu = bool(os.path.exists("/dev/nvidia0")) and cuda_vis not in ("", "-1", "none") if cuda_vis else os.path.exists("/dev/nvidia0")
+    if has_gpu:
+        return True, (
+            "Hardware: NVIDIA GPU detected (CUDA available). "
+            "Use `device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')`."
+        )
+    return False, (
+        "Hardware: CPU-only (no NVIDIA GPU detected). Write device-adaptive deep-learning code so notebooks run fast "
+        "both here (CPU) and on GPU (e.g. Google Colab T4): use `device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')`, "
+        "scale epochs cleanly (`epochs = 10 if torch.cuda.is_available() else 5`), and for pretrained CNN backbones (e.g. ResNet18) "
+        "freeze early layers on CPU (fine-tune final block + classifier head) and avoid removing stride/maxpool downsampling on CPU."
+    )
+
+
+def get_kernel_environment_context() -> str:
+    """Describe live Python kernel sandbox constraints, hardware, and installed scientific packages."""
+    import importlib.util
+
+    installed: List[str] = []
+    missing: List[str] = []
+    for mod_name, pkg_label in _PROBE_KERNEL_MODULES:
+        try:
+            spec = importlib.util.find_spec(mod_name)
+        except Exception:
+            spec = None
+        if spec is not None:
+            installed.append(pkg_label)
+        else:
+            missing.append(pkg_label)
+
+    _, hardware_rule = _detect_kernel_hardware()
+    allow_shell = os.getenv("COLAB_ALLOW_SHELL_MAGICS", "false").strip().lower() in ("1", "true", "yes")
+    allow_pip = os.getenv("COLAB_ALLOW_PIP_INSTALL", "true").strip().lower() in ("1", "true", "yes")
+    if allow_shell:
+        shell_rule = "Shell magics (`!cmd`, `%pip`) are enabled."
+        pkg_rule = (
+            "Prefer already-installed packages when equivalent; if a task explicitly requires an uninstalled PyPI package "
+            "(e.g. `torch`, `xgboost`), install it first with `%pip install -q <package>` before importing it."
+        )
+    elif allow_pip:
+        shell_rule = (
+            "Safe `%pip install <package>` / `!pip install <package>` is ENABLED (installed into the isolated session directory). "
+            "Arbitrary shell commands (`!ls`, `!rm`, `%%bash`, etc.) are DISABLED by sandbox policy."
+        )
+        pkg_rule = (
+            "Prefer already-installed packages when equivalent; if a task explicitly requires an uninstalled PyPI package "
+            "(e.g. `torch`, `xgboost`), install it first with `%pip install -q <package>` before importing it."
+        )
+    else:
+        shell_rule = "Shell magics (`!cmd`, `%%bash`, `%pip`, `!pip`) are DISABLED by sandbox policy and raise PermissionError—NEVER emit them."
+        pkg_rule = (
+            "If a task references an uninstalled ML framework (e.g. torch/tensorflow/keras/xgboost), "
+            "implement the solution using installed packages (e.g. `scikit-learn`, `numpy`, `scipy`)."
+        )
+    return (
+        "KERNEL SANDBOX & INSTALLED PACKAGES:\n"
+        f"- {hardware_rule}\n"
+        f"- {shell_rule}\n"
+        f"- Installed scientific/ML packages: {', '.join(installed) if installed else 'Python stdlib only'}.\n"
+        f"- NOT currently preinstalled: {', '.join(missing) if missing else 'none'}.\n"
+        f"- {pkg_rule}"
+    )

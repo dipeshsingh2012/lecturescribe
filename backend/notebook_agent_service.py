@@ -28,6 +28,7 @@ from backend.colab_kernel_service import (
     DEFAULT_CELL_TIMEOUT_SEC,
     colab_kernel_manager,
     get_dataset_schema_context,
+    get_kernel_environment_context,
 )
 from backend.database import db_manager
 from backend.llm_router import TaskType
@@ -153,6 +154,7 @@ def plan_notebook_task_groups(
     model_name: str,
     req_id: str,
     used_models: List[str],
+    env_ctx: str = "",
 ) -> List[Dict[str, Any]]:
     """Ask the LLM to split a lab prompt into bounded, sequential task groups."""
     cap = max(1, min(max_steps, MAX_AGENT_STEPS))
@@ -161,14 +163,16 @@ def plan_notebook_task_groups(
         f"Split the user's request into at most {cap} sequential execution groups.\n"
         "Group closely coupled sub-parts of the same task together (e.g. Task 1: ['1a', '1b']), "
         "preserving exact part labels and noting whether any sub-part requires a written explanation or manual math.\n"
+        "Respect KERNEL SANDBOX & INSTALLED PACKAGES (only include `%pip install` steps when an explicitly required package is not preinstalled and pip installs are enabled).\n"
         'Return strict JSON: {"groups": [{"id": "step_1", "title": "Task 1 (1a, 1b)", '
         '"parts": ["1a", "1b"], "goal": "exact requirements", "needs_written_explanation": true}]}'
     )
     usr_prompt = (
-        f"WORKSPACE FILES:\n{ds_ctx or 'None'}\n\n"
-        f"EXISTING NOTEBOOK:\n{existing_digest}\n\n"
-        f"USER REQUEST / ASSIGNMENT BRIEF:\n{full_brief}\n\n"
-        "Return JSON with 'groups'."
+        (f"{env_ctx}\n\n" if env_ctx else "")
+        + f"WORKSPACE FILES:\n{ds_ctx or 'None'}\n\n"
+        + f"EXISTING NOTEBOOK:\n{existing_digest}\n\n"
+        + f"USER REQUEST / ASSIGNMENT BRIEF:\n{full_brief}\n\n"
+        + "Return JSON with 'groups'."
     )
     raw = _call_studio_llm(
         system_prompt=sys_prompt,
@@ -214,6 +218,7 @@ def generate_group_scaffolding(
     model_name: str,
     req_id: str,
     used_models: List[str],
+    env_ctx: str = "",
 ) -> List[Dict[str, str]]:
     """Generate ordered markdown headings/derivations and runnable code cells for one task group."""
     sys_prompt = (
@@ -224,10 +229,12 @@ def generate_group_scaffolding(
         "3. Import and call any provided workspace `.py` helper modules directly using their exact signatures in WORKSPACE FILES.\n"
         "4. Never leak test-set labels when choosing thresholds or degrees (use training CV / out-of-fold predictions).\n"
         "5. Do NOT write post-execution prose conclusions yet if they depend on numbers not yet computed—print clear tables/metrics in Python first.\n"
+        "6. Strictly obey KERNEL SANDBOX & INSTALLED PACKAGES: never emit arbitrary shell commands (`!ls`, `%%bash`) when disabled, and install any required missing PyPI package via `%pip install -q <pkg>` only when enabled (otherwise use preinstalled libraries).\n"
         'Return strict JSON: {"cells": [{"cell_type": "markdown" | "code", "source": "..."}]}'
     )
     usr_prompt = (
-        f"WORKSPACE FILES:\n{ds_ctx or 'None'}\n\n"
+        (f"{env_ctx}\n\n" if env_ctx else "")
+        + f"WORKSPACE FILES:\n{ds_ctx or 'None'}\n\n"
         + (f"COURSE CONTEXT:\n{course_ctx}\n\n" if course_ctx else "")
         + f"FULL ASSIGNMENT BRIEF:\n{full_brief}\n\n"
         + f"EXISTING EXECUTED NOTEBOOK CELLS:\n{notebook_digest}\n\n"
@@ -252,20 +259,24 @@ def repair_failed_code_cell(
     model_name: str,
     req_id: str,
     used_models: List[str],
+    env_ctx: str = "",
 ) -> str:
     """Repair a Python cell that raised a traceback or produced NaN loss metrics."""
     sys_prompt = (
         f"You are debugging a Python cell in a live Jupyter kernel for '{course_name}'.\n"
         "Fix the root cause of the error or NaN output while strictly satisfying the assignment specification.\n"
+        "Strictly obey KERNEL SANDBOX & INSTALLED PACKAGES: remove any disallowed shell commands (`!cmd`, `%%bash`), "
+        "and for missing libraries either install them via `%pip install -q <pkg>` (if enabled) or rewrite using installed packages (`scikit-learn`, `numpy`, `scipy`).\n"
         'Return strict JSON: {"updated_source": "complete corrected Python code (no ``` fences)"}'
     )
     usr_prompt = (
-        f"WORKSPACE FILES:\n{ds_ctx or 'None'}\n\n"
-        f"ASSIGNMENT BRIEF:\n{full_brief[:6000]}\n\n"
-        f"PRIOR NOTEBOOK STATE:\n{notebook_digest}\n\n"
-        f"FAILING CELL CODE:\n{failed_code}\n\n"
-        f"EXECUTION DIAGNOSTIC / TRACEBACK:\n{failure_diag}\n\n"
-        "Return JSON with 'updated_source'."
+        (f"{env_ctx}\n\n" if env_ctx else "")
+        + f"WORKSPACE FILES:\n{ds_ctx or 'None'}\n\n"
+        + f"ASSIGNMENT BRIEF:\n{full_brief[:6000]}\n\n"
+        + f"PRIOR NOTEBOOK STATE:\n{notebook_digest}\n\n"
+        + f"FAILING CELL CODE:\n{failed_code}\n\n"
+        + f"EXECUTION DIAGNOSTIC / TRACEBACK:\n{failure_diag}\n\n"
+        + "Return JSON with 'updated_source'."
     )
     raw = _call_studio_llm(
         system_prompt=sys_prompt,
@@ -293,6 +304,7 @@ def execute_and_verify_code_cell(
     model_name: str,
     req_id: str,
     used_models: List[str],
+    env_ctx: str = "",
 ) -> Tuple[Dict[str, Any], int, Optional[str]]:
     """Run one code cell in colab_kernel_manager with up to MAX_REPAIR_ATTEMPTS self-repairs."""
     current_code = code_src
@@ -303,8 +315,12 @@ def execute_and_verify_code_cell(
     while diag and repairs_used < MAX_REPAIR_ATTEMPTS:
         repairs_used += 1
         logger.warning(
-            f"[NotebookAgent] Self-repair attempt={repairs_used}/{MAX_REPAIR_ATTEMPTS} "
-            f"session_id={session_id} req_id={req_id} diag='{diag[:140]}'"
+            "[NotebookAgent] Self-repair attempt=%s/%s session_id=%s req_id=%s diag=%r",
+            repairs_used,
+            MAX_REPAIR_ATTEMPTS,
+            session_id,
+            req_id,
+            diag[:140],
         )
         repaired = repair_failed_code_cell(
             course_name=course_name,
@@ -316,6 +332,7 @@ def execute_and_verify_code_cell(
             model_name=model_name,
             req_id=req_id,
             used_models=used_models,
+            env_ctx=env_ctx,
         )
         if not repaired or repaired == current_code:
             break
@@ -410,6 +427,7 @@ def _run_draft_cells(
             c_obj, rep_cnt, diag = execute_and_verify_code_cell(
                 ctx["session_id"], ctx["course_name"], item["source"], ctx["full_brief"],
                 ctx["ds_ctx"], cells, ctx["pinned_model"], ctx["req_id"], ctx["used_models"],
+                env_ctx=ctx.get("env_ctx", ""),
             )
             cells.append(c_obj)
             step_added.append(c_obj)
@@ -434,6 +452,7 @@ def _execute_planned_group(
     draft_cells = generate_group_scaffolding(
         ctx["course_name"], group, ctx["full_brief"], ctx["ds_ctx"], ctx["course_ctx"],
         _format_notebook_digest(cells), ctx["pinned_model"], ctx["req_id"], ctx["used_models"],
+        env_ctx=ctx.get("env_ctx", ""),
     )
     step_added, code_ran, repairs, errs = _run_draft_cells(draft_cells, ctx, cells)
     for md_txt in synthesize_grounded_explanations(
@@ -462,6 +481,7 @@ def _build_done_event(
 ) -> str:
     """Persist final state and format the terminal SSE done frame."""
     from backend.ai_metadata import resolve_model_display_name, utc_now_iso
+    from backend.assignment_studio_service import append_studio_chat_message
 
     tot_code, tot_repairs, tot_errs = stats
     actual_model = used_models[-1] if used_models else pinned_model
@@ -469,18 +489,30 @@ def _build_done_event(
         _persist_session_pinned_model(session_id, actual_model)
     nb_obj, synced_md = _persist_live_notebook(session_id, cells)
     elapsed_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+    gen_at = utc_now_iso()
     summary = (
         f"Executed **{n_groups}** step group(s) (**{tot_code}** Python cell(s) run"
         + (f", **{tot_repairs}** auto-repaired" if tot_repairs else "")
         + (f", **{tot_errs}** needing review" if tot_errs else ", **0** errors")
         + ") with outputs grounded in the live kernel."
     )
-    logger.info(f"[NotebookAgent] Done session_id={session_id} code={tot_code} repairs={tot_repairs} errs={tot_errs} ms={elapsed_ms}")
+    append_studio_chat_message(
+        session_id,
+        {
+            "role": "assistant",
+            "content": summary,
+            "response_time_ms": elapsed_ms,
+            "request_id": req_id,
+            "model_used": actual_model,
+            "timestamp": gen_at,
+        },
+    )
+    logger.info("[NotebookAgent] state=done session_id=%s code=%s repairs=%s errs=%s ms=%s", session_id, tot_code, tot_repairs, tot_errs, elapsed_ms)
     return _sse_frame({
         "type": "done", "status": "completed_with_warnings" if tot_errs else "success",
         "reply": summary, "notebook_json": nb_obj, "draft_markdown": synced_md,
         "model": resolve_model_display_name(actual_model) or actual_model, "model_used": actual_model,
-        "pinned_model": pinned_model, "response_time_ms": elapsed_ms, "generated_at": utc_now_iso(), "request_id": req_id,
+        "pinned_model": pinned_model, "response_time_ms": elapsed_ms, "generated_at": gen_at, "request_id": req_id,
     })
 
 
@@ -495,15 +527,24 @@ def stream_notebook_agent_run(
     restart_kernel_first: bool = False,
 ) -> Generator[str, None, None]:
     """Stream SSE trace steps and live notebook updates across an observe-execute-verify run."""
+    from backend.ai_metadata import utc_now_iso
+    from backend.assignment_studio_service import append_studio_chat_message
     from backend.llm_audit import new_request_id
 
     t0 = time.perf_counter()
     req_id = new_request_id()
     clean_msg = (message or "").strip()
+    if clean_msg:
+        append_studio_chat_message(
+            session_id,
+            {"role": "user", "content": clean_msg, "timestamp": utc_now_iso()},
+            fallback_history=chat_history,
+        )
     if restart_kernel_first:
         colab_kernel_manager.restart_kernel(session_id)
 
     ds_ctx = get_dataset_schema_context(session_id)
+    env_ctx = get_kernel_environment_context()
     course_ctx = _get_cached_notebook_course_context(course_name, clean_msg)
     pinned = _extract_pinned_assignment_brief(session_id, clean_msg, chat_history) or clean_msg
     full_brief = pinned if clean_msg in pinned else f"{pinned}\n\nCURRENT REQUEST:\n{clean_msg}"
@@ -512,16 +553,21 @@ def stream_notebook_agent_run(
     used_models: List[str] = []
     cells = _normalize_existing_cells(initial_cells)
 
-    logger.info(f"[NotebookAgent] Start session_id={session_id} model={pinned_model} max_steps={max_steps} req_id={req_id}")
+    logger.info(
+        "[NotebookAgent] Start session_id=%s model=%s max_steps=%s req_id=%s",
+        session_id, pinned_model, max_steps, req_id,
+    )
     yield _step_event("plan", "Decomposing brief & reading workspace files", "running")
     groups = plan_notebook_task_groups(
-        course_name, full_brief, ds_ctx, _format_notebook_digest(cells), max_steps, pinned_model, req_id, used_models
+        course_name, full_brief, ds_ctx, _format_notebook_digest(cells), max_steps, pinned_model, req_id, used_models,
+        env_ctx=env_ctx,
     )
     yield _step_event("plan", f"Planned {len(groups)} execution group(s)", "done", ", ".join(str(g.get("title", "")) for g in groups))
 
     ctx = {
         "session_id": session_id, "course_name": course_name, "full_brief": full_brief,
-        "ds_ctx": ds_ctx, "course_ctx": course_ctx, "pinned_model": pinned_model, "req_id": req_id, "used_models": used_models,
+        "ds_ctx": ds_ctx, "env_ctx": env_ctx, "course_ctx": course_ctx,
+        "pinned_model": pinned_model, "req_id": req_id, "used_models": used_models,
     }
     tot_code = tot_repairs = tot_errs = 0
     for idx, grp in enumerate(groups, 1):

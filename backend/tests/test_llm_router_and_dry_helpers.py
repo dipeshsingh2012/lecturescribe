@@ -33,8 +33,9 @@ def test_llm_router_invoke_chat_gemini_success_resets_errors(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "fake-gem")
     monkeypatch.setenv("GROQ_API_KEY", "")
     router = LLMRouter()
-    # Simulate a prior transient failure
+    # Simulate a prior transient failure whose cooldown has now elapsed
     router.record_error("gemini-3.8-flash", 500, "old err")
+    router._models["gemini-3.8-flash"].cooldown_until = 0.0
 
     captured = {}
 
@@ -58,6 +59,43 @@ def test_llm_router_invoke_chat_gemini_success_resets_errors(monkeypatch):
     assert captured["payload"]["generationConfig"]["responseMimeType"] == "application/json"
     assert captured["payload"]["systemInstruction"]["parts"][0]["text"] == "System guidance"
     assert router._models["gemini-3.8-flash"].consecutive_errors == 0
+
+
+def test_llm_router_preferred_model_respects_active_cooldown(monkeypatch):
+    monkeypatch.setattr(LLMRouter, "_get_redis_client", lambda self: None)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gem")
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    router = LLMRouter()
+
+    # Put preferred model on active 429 cooldown
+    router.record_error("gemini-4-carbon", 429, "rate limited")
+    candidates = router.get_candidate_models(TaskType.ASSIGNMENT, preferred_model="gemini-4-carbon")
+    assert candidates
+    assert "gemini-4-carbon" not in [c.name for c in candidates]
+
+    called_urls = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        called_urls.append(url)
+        return _mock_response(200, {
+            "candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]
+        })
+
+    res = router.invoke_chat(
+        TaskType.ASSIGNMENT,
+        "sys",
+        "usr",
+        preferred_model="gemini-4-carbon",
+        post_fn=fake_post,
+    )
+    assert res == '{"ok": true}'
+    assert len(called_urls) == 1
+    assert "gemini-4-carbon:generateContent" not in called_urls[0]
+
+    # Once cooldown expires, preferred_model is hoisted back to index 0
+    router._models["gemini-4-carbon"].cooldown_until = 0.0
+    recovered = router.get_candidate_models(TaskType.ASSIGNMENT, preferred_model="gemini-4-carbon")
+    assert recovered[0].name == "gemini-4-carbon"
 
 
 def test_llm_router_invoke_chat_failover_to_groq_and_empty_system_prompt(monkeypatch):

@@ -1143,6 +1143,7 @@ class RelationalDBManager:
                         ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS assignment_type VARCHAR(32) DEFAULT 'notebook';
                         ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS problem_statement TEXT DEFAULT '';
                         ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS draft_markdown TEXT DEFAULT '';
+                        ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS report_markdown TEXT DEFAULT NULL;
                         ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS chat_history JSONB DEFAULT '[]'::jsonb;
                         ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS citations JSONB DEFAULT '[]'::jsonb;
                         ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS selected_model VARCHAR(128) DEFAULT NULL;
@@ -8903,7 +8904,8 @@ class RelationalDBManager:
         notebook_json: Optional[Dict[str, Any]] = None,
         title: Optional[str] = None,
         error_message: Optional[str] = None,
-        selected_model: Optional[str] = None
+        selected_model: Optional[str] = None,
+        report_markdown: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Update interactive studio session draft, chat history, citations, and compiled deliverable status."""
         clean_id = (assignment_id or "").strip()
@@ -8928,12 +8930,13 @@ class RelationalDBManager:
                             title = COALESCE(%s, title),
                             selected_model = COALESCE(%s, selected_model),
                             error_message = COALESCE(%s, error_message),
+                            report_markdown = COALESCE(%s, report_markdown),
                             updated_at = NOW()
                         WHERE assignment_id = %s
                         RETURNING id, assignment_id, course_name, user_email, title, source_filename,
                                   source_blob_name, notebook_blob_name, pdf_blob_name, notebook_json, status,
                                   questions_summary, required_files, dataset_files, due_date, max_marks, is_published,
-                                  assignment_type, problem_statement, draft_markdown, chat_history, citations,
+                                  assignment_type, problem_statement, draft_markdown, report_markdown, chat_history, citations,
                                   selected_model, error_message, created_at, updated_at;
                     """, (
                         json.dumps(chat_history) if chat_history is not None else None,
@@ -8949,6 +8952,7 @@ class RelationalDBManager:
                         title,
                         clean_model,
                         error_message,
+                        report_markdown,
                         clean_id
                     ))
                     row = cursor.fetchone()
@@ -9330,6 +9334,7 @@ class RelationalDBManager:
                                COALESCE(assignment_type, 'notebook') AS assignment_type,
                                COALESCE(problem_statement, '') AS problem_statement,
                                COALESCE(draft_markdown, '') AS draft_markdown,
+                               report_markdown,
                                COALESCE(chat_history, '[]'::jsonb) AS chat_history,
                                COALESCE(citations, '[]'::jsonb) AS citations,
                                COALESCE(selected_model, '') AS selected_model,

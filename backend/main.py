@@ -8017,6 +8017,28 @@ class BlankNotebookRequest(BaseModel):
     force_new: bool = False
 
 
+class ColabGenerateReportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: Optional[str] = Field(default=None, max_length=300)
+    author: Optional[str] = Field(default=None, max_length=200)
+    target_pages: str = Field(default="3-4", max_length=24)
+    include_appendix_a: bool = True
+    notebook_json: Optional[Dict[str, Any]] = None
+
+
+class ColabCompileReportPdfRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: Optional[str] = Field(default=None, max_length=300)
+    author: Optional[str] = Field(default=None, max_length=200)
+    report_markdown: str = Field(..., min_length=1, max_length=500000)
+    figures: Optional[Dict[str, str]] = None
+
+
+class ColabSaveReportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    report_markdown: str = Field(..., min_length=1, max_length=500000)
+
+
 @app.post("/api/course/{course_name}/assignments/studio/notebook/new")
 def create_blank_notebook_endpoint(
     course_name: str,
@@ -8357,6 +8379,73 @@ def colab_notebook_agent_stream_endpoint(
     )
 
 
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/generate-report")
+def colab_generate_report_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabGenerateReportRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    from backend.notebook_report_service import generate_studio_notebook_report
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
+    try:
+        return generate_studio_notebook_report(
+            session_id=session_id.strip(),
+            course_name=clean_course,
+            title=payload.title,
+            author=payload.author or current_user.get("name") or current_user.get("email"),
+            target_pages=payload.target_pages,
+            include_appendix_a=payload.include_appendix_a,
+            notebook_json=payload.notebook_json,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/compile-report-pdf")
+def colab_compile_edited_report_pdf_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabCompileReportPdfRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    from backend.notebook_report_service import compile_edited_notebook_report_pdf
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
+    try:
+        return compile_edited_notebook_report_pdf(
+            session_id=session_id.strip(),
+            course_name=clean_course,
+            report_markdown=payload.report_markdown,
+            title=payload.title,
+            author=payload.author or current_user.get("name") or current_user.get("email"),
+            figures=payload.figures,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
+@app.put("/api/course/{course_name}/assignments/studio/{session_id}/notebook/report")
+def colab_save_report_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabSaveReportRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    from backend.notebook_report_service import save_studio_notebook_report
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
+    try:
+        return save_studio_notebook_report(
+            session_id=session_id.strip(),
+            course_name=clean_course,
+            report_markdown=payload.report_markdown,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
 # TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers in ColabNotebookEditor.jsx or elsewhere.
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/submit-lms")
 def colab_submit_lms_endpoint(
@@ -8455,6 +8544,7 @@ def get_studio_session_endpoint(
         "problem_statement": record.get("problem_statement"),
         "chat_history": record.get("chat_history") or [],
         "draft_markdown": draft_md,
+        "report_markdown": record.get("report_markdown"),
         "citations": record.get("citations") or [],
         "selected_model": record.get("selected_model"),
         "studio_status": record.get("status") or "discussing",

@@ -1292,7 +1292,10 @@ def render_academic_document_to_html(
     course_name: str,
     title: str,
     author: Optional[str] = None,
-    citations: Optional[List[Dict[str, Any]]] = None
+    citations: Optional[List[Dict[str, Any]]] = None,
+    figures: Optional[Dict[str, str]] = None,
+    show_header_meta: bool = True,
+    layout_tier: int = 0,
 ) -> str:
     """Render markdown + LaTeX math into a styled academic HTML document ready for PDF compilation."""
     from backend.latex_utils import format_markdown_inline_with_math, render_latex_math_to_html
@@ -1325,9 +1328,40 @@ def render_academic_document_to_html(
     table_rows: List[List[str]] = []
     seen_first_content = False
 
+    # Layout tier compaction parameters for dynamic page-budget fitting (0=default .. 3=compact)
+    tier = max(0, min(int(layout_tier or 0), 3))
+    tier_cfg = {
+        0: {"margin": "20mm 20mm 22mm 20mm", "font_pt": "10.8pt", "line_h": "1.52", "fig_h": "270px", "pair_figs": False},
+        1: {"margin": "16mm 17mm 18mm 17mm", "font_pt": "10.2pt", "line_h": "1.45", "fig_h": "215px", "pair_figs": True},
+        2: {"margin": "14mm 15mm 16mm 15mm", "font_pt": "9.7pt", "line_h": "1.38", "fig_h": "175px", "pair_figs": True},
+        3: {"margin": "12mm 13mm 14mm 13mm", "font_pt": "9.2pt", "line_h": "1.32", "fig_h": "148px", "pair_figs": True},
+    }[tier]
+    pending_figure_htmls: List[str] = []
+
+    def flush_pending_figures() -> List[str]:
+        nonlocal pending_figure_htmls
+        if not pending_figure_htmls:
+            return []
+        flushed: List[str] = []
+        if tier_cfg["pair_figs"] and len(pending_figure_htmls) >= 2:
+            i = 0
+            while i < len(pending_figure_htmls):
+                if i + 1 < len(pending_figure_htmls):
+                    flushed.append(
+                        f"<div class='figure-grid-2col'>{pending_figure_htmls[i]}{pending_figure_htmls[i + 1]}</div>"
+                    )
+                    i += 2
+                else:
+                    flushed.append(pending_figure_htmls[i])
+                    i += 1
+        else:
+            flushed.extend(pending_figure_htmls)
+        pending_figure_htmls = []
+        return flushed
+
     def close_open_tags():
         nonlocal list_type, in_table, table_rows
-        out: List[str] = []
+        out: List[str] = flush_pending_figures()
         if list_type:
             out.append(f"</{list_type}>")
             list_type = None
@@ -1435,6 +1469,30 @@ def render_academic_document_to_html(
         elif in_table:
             html_body.extend(close_open_tags())
 
+        # Embedded report figures: ![Caption](figure://fig_N) resolved strictly against allowlisted base64 figures
+        fig_match = re.search(r"!\[([^\]]*)\]\(figure://([A-Za-z0-9_\-]+)\)", sline)
+        if fig_match:
+            seen_first_content = True
+            if list_type or in_table:
+                html_body.extend(close_open_tags())
+            fig_caption = html.escape(fig_match.group(1).strip() or "Figure")
+            fig_id = fig_match.group(2).strip()
+            fig_b64 = (figures or {}).get(fig_id, "")
+            if fig_b64:
+                clean_b64 = re.sub(r"\s+", "", str(fig_b64))
+                fig_html = (
+                    "<figure class='academic-figure'>"
+                    f"<img src='data:image/png;base64,{clean_b64}' alt='{fig_caption}' />"
+                    f"<figcaption>{fig_caption}</figcaption>"
+                    "</figure>"
+                )
+                pending_figure_htmls.append(fig_html)
+            continue
+
+        # Flush any buffered consecutive figures before non-empty, non-figure content
+        if sline != "" and pending_figure_htmls:
+            html_body.extend(flush_pending_figures())
+
         # Horizontal rules / section dividers (e.g. ---, ***, ___) -> Suppress from academic PDF
         if re.match(r"^([-*_]\s*){3,}$", sline):
             html_body.extend(close_open_tags())
@@ -1445,7 +1503,7 @@ def render_academic_document_to_html(
             html_body.extend(close_open_tags())
             heading_text = sline[2:].strip()
             # Suppress leading H1 if it duplicates the assignment title in header-meta
-            if not seen_first_content and norm_header_title and _norm_title(heading_text) == norm_header_title:
+            if show_header_meta and not seen_first_content and norm_header_title and _norm_title(heading_text) == norm_header_title:
                 seen_first_content = True
                 continue
             seen_first_content = True
@@ -1528,7 +1586,7 @@ def render_academic_document_to_html(
     <style>
         @page {{
             size: A4;
-            margin: 20mm 20mm 22mm 20mm;
+            margin: {tier_cfg["margin"]};
             @bottom-right {{
                 content: "Page " counter(page) " of " counter(pages);
                 font-family: 'Times New Roman', Georgia, serif;
@@ -1538,8 +1596,8 @@ def render_academic_document_to_html(
         }}
         body {{
             font-family: 'Times New Roman', Times, 'Liberation Serif', Georgia, serif;
-            font-size: 11pt;
-            line-height: 1.58;
+            font-size: {tier_cfg["font_pt"]};
+            line-height: {tier_cfg["line_h"]};
             color: #1e293b;
             margin: 0;
             padding: 0;
@@ -1606,6 +1664,46 @@ def render_academic_document_to_html(
         }}
         .academic-list li {{
             margin-bottom: 6px;
+        }}
+        .academic-figure {{
+            margin: 10px auto;
+            text-align: center;
+            page-break-inside: avoid;
+            break-inside: avoid;
+        }}
+        .academic-figure img {{
+            max-width: 96%;
+            max-height: {tier_cfg["fig_h"]};
+            object-fit: contain;
+            border: 1px solid #e2e8f0;
+            border-radius: 4px;
+            padding: 3px;
+            background: #ffffff;
+        }}
+        .academic-figure figcaption {{
+            font-size: 8.5pt;
+            color: #475569;
+            margin-top: 4px;
+            font-style: italic;
+        }}
+        .figure-grid-2col {{
+            display: flex;
+            flex-direction: row;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 12px;
+            margin: 10px 0;
+            page-break-inside: avoid;
+            break-inside: avoid;
+        }}
+        .figure-grid-2col .academic-figure {{
+            flex: 1 1 48%;
+            max-width: 49%;
+            margin: 0;
+        }}
+        .figure-grid-2col .academic-figure img {{
+            max-width: 100%;
+            max-height: {tier_cfg["fig_h"]};
         }}
         sub, sup {{
             font-size: 72%;
@@ -1858,9 +1956,7 @@ def render_academic_document_to_html(
     </style>
 </head>
 <body>
-    <div class="header-meta">
-        <div class="header-title">{html.escape(title)}</div>
-    </div>
+    {f'<div class="header-meta"><div class="header-title">{html.escape(title)}</div></div>' if show_header_meta else ''}
 
     {"".join(html_body)}
 </body>
@@ -2274,8 +2370,13 @@ def _resolve_and_persist_cell_output(
                 notebook_json=nb_obj,
                 draft_markdown=notebook_json_to_markdown(nb_obj),
             )
-        except Exception as e:
-            logger.warning(f"[Colab Cell Persist Notice]: {e}")
+        except Exception as exc:
+            logger.exception(
+                "[ColabCell] state=persist_failed session_id=%s cell_index=%s error=%s",
+                session_id,
+                cell_index,
+                exc,
+            )
     return nb_obj
 
 
@@ -2295,11 +2396,31 @@ def execute_studio_notebook_cell(
     )
 
     resolved_timeout = DEFAULT_CELL_TIMEOUT_SEC if timeout_sec is None else timeout_sec
+    logger.info(
+        "[ColabCell] state=start mode=sync session_id=%s course_name=%s cell_index=%s timeout_sec=%s code_len=%s",
+        session_id,
+        course_name,
+        cell_index,
+        resolved_timeout,
+        len(code or ""),
+    )
     exec_res = colab_kernel_manager.execute_cell(session_id, code or "", timeout_sec=resolved_timeout)
     nb_obj = _resolve_and_persist_cell_output(session_id, cell_index, code, exec_res, notebook_json)
+    status = exec_res.get("status", "ok")
+    log_fn = logger.warning if status != "ok" else logger.info
+    log_fn(
+        "[ColabCell] state=done mode=sync session_id=%s course_name=%s cell_index=%s status=%s exec_count=%s elapsed_ms=%s outputs=%s",
+        session_id,
+        course_name,
+        cell_index,
+        status,
+        exec_res.get("execution_count"),
+        exec_res.get("elapsed_ms", 1),
+        len(exec_res.get("outputs", [])),
+    )
 
     return {
-        "status": exec_res.get("status", "ok"),
+        "status": status,
         "cell_index": cell_index,
         "execution_count": exec_res.get("execution_count"),
         "elapsed_ms": exec_res.get("elapsed_ms", 1),
@@ -2326,23 +2447,69 @@ def stream_studio_notebook_cell(
     )
 
     resolved_timeout = DEFAULT_CELL_TIMEOUT_SEC if timeout_sec is None else timeout_sec
-    for event in colab_kernel_manager.execute_cell_stream(session_id, code or "", timeout_sec=resolved_timeout):
-        if event.get("type") == "stream":
-            yield f"data: {json.dumps(event)}\n\n"
-        else:
-            nb_obj = _resolve_and_persist_cell_output(session_id, cell_index, code, event, notebook_json)
-            done_payload = {
-                "type": "done",
-                "status": event.get("status", "ok"),
-                "cell_index": cell_index,
-                "execution_count": event.get("execution_count"),
-                "elapsed_ms": event.get("elapsed_ms", 1),
-                "outputs": event.get("outputs", []),
-                "notebook_json": nb_obj,
-                "files": list_session_files(session_id, course_name),
-                "kernel": colab_kernel_manager.get_status(session_id),
-            }
-            yield f"data: {json.dumps(done_payload)}\n\n"
+    stream_events = 0
+    completed = False
+    logger.info(
+        "[ColabCell] state=start mode=stream session_id=%s course_name=%s cell_index=%s timeout_sec=%s code_len=%s",
+        session_id,
+        course_name,
+        cell_index,
+        resolved_timeout,
+        len(code or ""),
+    )
+    try:
+        for event in colab_kernel_manager.execute_cell_stream(session_id, code or "", timeout_sec=resolved_timeout):
+            if event.get("type") == "stream":
+                stream_events += 1
+                yield f"data: {json.dumps(event)}\n\n"
+            else:
+                completed = True
+                nb_obj = _resolve_and_persist_cell_output(session_id, cell_index, code, event, notebook_json)
+                status = event.get("status", "ok")
+                log_fn = logger.warning if status != "ok" else logger.info
+                log_fn(
+                    "[ColabCell] state=done mode=stream session_id=%s course_name=%s cell_index=%s status=%s exec_count=%s elapsed_ms=%s stream_events=%s outputs=%s",
+                    session_id,
+                    course_name,
+                    cell_index,
+                    status,
+                    event.get("execution_count"),
+                    event.get("elapsed_ms", 1),
+                    stream_events,
+                    len(event.get("outputs", [])),
+                )
+                done_payload = {
+                    "type": "done",
+                    "status": status,
+                    "cell_index": cell_index,
+                    "execution_count": event.get("execution_count"),
+                    "elapsed_ms": event.get("elapsed_ms", 1),
+                    "outputs": event.get("outputs", []),
+                    "notebook_json": nb_obj,
+                    "files": list_session_files(session_id, course_name),
+                    "kernel": colab_kernel_manager.get_status(session_id),
+                }
+                yield f"data: {json.dumps(done_payload)}\n\n"
+    except GeneratorExit:
+        if not completed:
+            logger.warning(
+                "[ColabCell] state=client_disconnected session_id=%s course_name=%s cell_index=%s stream_events=%s",
+                session_id,
+                course_name,
+                cell_index,
+                stream_events,
+            )
+        raise
+    except Exception as exc:
+        logger.exception(
+            "[ColabCell] state=stream_failed session_id=%s course_name=%s cell_index=%s stream_events=%s error=%s",
+            session_id,
+            course_name,
+            cell_index,
+            stream_events,
+            exc,
+        )
+        raise
 
 
 def import_studio_notebook_ipynb(
@@ -2429,7 +2596,6 @@ def execute_studio_notebook_all(
     from backend.assignment_service import build_ipynb_structure
 
     resolved_timeout = DEFAULT_CELL_TIMEOUT_SEC if timeout_sec is None else timeout_sec
-
     if restart_first:
         colab_kernel_manager.restart_kernel(session_id)
 
@@ -2439,18 +2605,50 @@ def execute_studio_notebook_all(
         md = (draft_markdown or record.get("draft_markdown") or "").strip()
         raw_cells = parse_markdown_to_notebook_cells(md)
 
+    total_code_cells = sum(1 for c in (raw_cells or []) if c.get("cell_type") == "code")
+    logger.info(
+        "[ColabRunAll] state=start session_id=%s course_name=%s total_cells=%s code_cells=%s restart_first=%s timeout_sec=%s",
+        session_id,
+        course_name,
+        len(raw_cells or []),
+        total_code_cells,
+        restart_first,
+        resolved_timeout,
+    )
+
     final_cells: List[Dict[str, Any]] = []
     executed_code_cells = 0
     had_error = False
 
-    for c in raw_cells or []:
+    for idx, c in enumerate(raw_cells or []):
         ctype = "code" if c.get("cell_type") == "code" else "markdown"
         src_str = _source_to_str(c.get("source"))
         if ctype == "code":
             res = colab_kernel_manager.execute_cell(session_id, src_str, timeout_sec=resolved_timeout)
             executed_code_cells += 1
-            if res.get("status") != "ok":
+            cell_status = res.get("status", "ok")
+            if cell_status != "ok":
                 had_error = True
+                logger.warning(
+                    "[ColabRunAll] state=cell_error session_id=%s course_name=%s cell_index=%s step=%s/%s status=%s elapsed_ms=%s",
+                    session_id,
+                    course_name,
+                    idx,
+                    executed_code_cells,
+                    total_code_cells,
+                    cell_status,
+                    res.get("elapsed_ms", 1),
+                )
+            else:
+                logger.info(
+                    "[ColabRunAll] state=cell_done session_id=%s course_name=%s cell_index=%s step=%s/%s elapsed_ms=%s",
+                    session_id,
+                    course_name,
+                    idx,
+                    executed_code_cells,
+                    total_code_cells,
+                    res.get("elapsed_ms", 1),
+                )
             final_cells.append({
                 "cell_type": "code",
                 "execution_count": res.get("execution_count"),
@@ -2473,11 +2671,25 @@ def execute_studio_notebook_all(
             notebook_json=nb_obj,
             draft_markdown=synced_md,
         )
-    except Exception as e:
-        logger.warning(f"[Colab Run All Persist Notice]: {e}")
+    except Exception as exc:
+        logger.exception(
+            "[ColabRunAll] state=persist_failed session_id=%s course_name=%s error=%s",
+            session_id,
+            course_name,
+            exc,
+        )
 
+    final_status = "completed_with_errors" if had_error else "ok"
+    logger.info(
+        "[ColabRunAll] state=done session_id=%s course_name=%s status=%s executed_code_cells=%s/%s",
+        session_id,
+        course_name,
+        final_status,
+        executed_code_cells,
+        total_code_cells,
+    )
     return {
-        "status": "completed_with_errors" if had_error else "ok",
+        "status": final_status,
         "executed_code_cells": executed_code_cells,
         "notebook_json": nb_obj,
         "draft_markdown": synced_md,
@@ -2548,24 +2760,55 @@ def _resolve_session_pinned_model(
     explicit_model: Optional[str] = None,
     prompt_hint: str = "",
 ) -> Tuple[str, bool]:
-    """Return (target_model, should_persist_pin) routing complex multi-part briefs to a frontier reasoning model."""
+    """Return (target_model, should_persist_pin) using live LLM-Pulse/DB telemetry instead of exhausted defaults."""
     clean_explicit = (explicit_model or "").strip()
     if clean_explicit:
         return clean_explicit, True
     is_complex = _is_complex_multipart_notebook_prompt(prompt_hint)
-    agent_default = os.getenv("NOTEBOOK_AGENT_MODEL", "gemini-4-carbon").strip() or "gemini-4-carbon"
-    fast_default = os.getenv("NOTEBOOK_CHAT_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+    env_agent = os.getenv("NOTEBOOK_AGENT_MODEL", "").strip()
+    env_fast = os.getenv("NOTEBOOK_CHAT_MODEL", "").strip()
+
+    telemetry_best = ""
+    telemetry_degraded = False
+    try:
+        candidates = llm_router.get_candidate_models(TaskType.ASSIGNMENT)
+        if candidates:
+            telemetry_best = candidates[0].name
+        telemetry_snap = llm_router._get_general_telemetry_snapshot()
+    except Exception:
+        telemetry_snap = {}
+
+    agent_default = env_agent or telemetry_best or "gemini-4-hydrogen"
+    base_fast = env_fast or "gemini-3.8-flash"
+    fast_default = (
+        telemetry_best
+        if (not env_fast and telemetry_best and llm_router._is_model_degraded(base_fast, telemetry_snap))
+        else base_fast
+    )
     try:
         rec = db_manager.get_assignment_by_id(session_id)
         if isinstance(rec, dict):
             existing = str(rec.get("selected_model") or "").strip()
             if existing:
+                telemetry_degraded = llm_router._is_model_degraded(existing, telemetry_snap)
+                if telemetry_degraded and telemetry_best and telemetry_best != existing:
+                    logger.info(
+                        "[NotebookContext] state=repin_degraded session_id=%s prev_model=%s next_model=%s",
+                        session_id,
+                        existing,
+                        telemetry_best,
+                    )
+                    return telemetry_best, True
                 if is_complex and existing == fast_default and agent_default != fast_default:
-                    logger.info(f"[NotebookContext] Upgrading session_id={session_id} model to {agent_default} for multi-part brief")
+                    logger.info(
+                        "[NotebookContext] state=upgrade_model session_id=%s next_model=%s",
+                        session_id,
+                        agent_default,
+                    )
                     return agent_default, True
                 return existing, False
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("[NotebookContext] state=resolve_model_fallback session_id=%s error=%s", session_id, exc)
     target = agent_default if is_complex else fast_default
     return target, True
 
@@ -2590,13 +2833,19 @@ def colab_cell_assist(
 ) -> Dict[str, Any]:
     """Cell-aware Co-Pilot: fix tracebacks, explain code, add visualizations, or optimize a single cell."""
     t_start = time.perf_counter()
-    from backend.colab_kernel_service import get_dataset_schema_context
+    from backend.colab_kernel_service import (
+        _detect_kernel_hardware,
+        get_dataset_schema_context,
+        get_kernel_environment_context,
+    )
+    from backend.rubric_spec_service import format_rubric_spec_for_prompt, parse_assignment_rubric_spec
 
     clean_action = (action or "fix").strip().lower()
     if clean_action not in ("fix", "explain", "visualize", "optimize", "generate"):
         clean_action = "fix"
 
     ds_ctx = get_dataset_schema_context(session_id)
+    env_ctx = get_kernel_environment_context()
     context_snippets = []
     for sc in (surrounding_cells or [])[-6:]:
         ctype = sc.get("cell_type", "code")
@@ -2615,12 +2864,14 @@ def colab_cell_assist(
     system_prompt = (
         f"You are the LectureScribe Colab Cell Co-Pilot for {course_name}. "
         f"Your task: {action_instructions}\n"
-        "Write clean, direct, human-grade Python (no `# Step 1:` tutorial fluff comments or `===` banner prints; import and call any workspace `.py` helper modules directly; never leak test-set labels into training/CV selection).\n\n"
+        "Write clean, direct, human-grade Python (no `# Step 1:` tutorial fluff comments or `===` banner prints; import and call any workspace `.py` helper modules directly; never leak test-set labels into training/CV selection).\n"
+        "Strictly obey KERNEL SANDBOX & INSTALLED PACKAGES: never leave an uninstalled import broken after stripping an install command—either use `%pip install -q <package>` when pip installs are enabled, or rewrite using installed libraries.\n\n"
         "Respond strictly as JSON with keys:\n"
         '- "explanation": concise 1-3 sentence explanation of the fix/change/concept.\n'
         '- "updated_source": the complete Python code for this cell (plain Python only, no markdown fences).'
     )
     user_prompt = (
+        f"{env_ctx}\n\n"
         f"{ds_ctx}\n\n"
         f"SURROUNDING NOTEBOOK CONTEXT:\n{surrounding_str}\n\n"
         f"TARGET CELL CODE:\n{cell_source}\n\n"
@@ -2824,6 +3075,172 @@ def _get_cached_notebook_course_context(course_name: str, query: str = "") -> st
     return ""
 
 
+def append_studio_chat_message(
+    session_id: str,
+    message_obj: Dict[str, Any],
+    fallback_history: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Durably append a chat message to a studio session's chat_history in DB."""
+    existing: List[Dict[str, Any]] = []
+    try:
+        rec = db_manager.get_assignment_by_id(session_id)
+        if rec and isinstance(rec.get("chat_history"), list) and rec["chat_history"]:
+            existing = list(rec["chat_history"])
+        elif isinstance(fallback_history, list) and fallback_history:
+            existing = [dict(m) for m in fallback_history if isinstance(m, dict)]
+    except Exception as exc:
+        logger.warning("[NotebookChat] state=read_history_failed session_id=%s error=%s", session_id, exc)
+        if isinstance(fallback_history, list):
+            existing = [dict(m) for m in fallback_history if isinstance(m, dict)]
+
+    updated = existing + [message_obj]
+    try:
+        db_manager.update_studio_session(assignment_id=session_id, chat_history=updated)
+        logger.info(
+            "[NotebookChat] state=chat_persisted session_id=%s role=%s total_msgs=%s",
+            session_id,
+            message_obj.get("role"),
+            len(updated),
+        )
+    except Exception as exc:
+        logger.warning("[NotebookChat] state=persist_failed session_id=%s error=%s", session_id, exc)
+    return updated
+
+
+def _format_actions_for_audit(actions: List[Dict[str, Any]]) -> str:
+    """Render generated notebook actions into a compact indexed summary for rubric self-audit."""
+    blocks: List[str] = []
+    for idx, act in enumerate(actions[:30]):
+        atype = act.get("type", "insert_code")
+        title = act.get("title", "")
+        content = str(act.get("content") or "")[:1400]
+        blocks.append(f"[Action {idx}] {atype} | {title}\n{content}")
+    return "\n\n".join(blocks)
+
+
+def _apply_audit_patches(
+    actions: List[Dict[str, Any]],
+    raw_patches: Any,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Apply validated replace/append patches from the rubric self-audit onto generated actions."""
+    if not isinstance(raw_patches, list) or not raw_patches:
+        return actions, 0
+    updated = [dict(a) for a in actions]
+    applied = 0
+    for patch in raw_patches[:8]:
+        if not isinstance(patch, dict):
+            continue
+        op = str(patch.get("op") or "").strip().lower()
+        content = str(patch.get("content") or "").strip()
+        if op in ("replace_action", "append_code"):
+            content = re.sub(r"^```(?:python|py)?\s*\n?", "", content)
+            content = re.sub(r"\n?```$", "", content).strip()
+        if not content:
+            continue
+        if op == "replace_action":
+            try:
+                a_idx = int(patch.get("action_index"))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= a_idx < len(updated):
+                updated[a_idx]["content"] = content
+                if patch.get("title"):
+                    updated[a_idx]["title"] = str(patch["title"])[:100]
+                applied += 1
+        elif op in ("append_code", "append_markdown"):
+            updated.append({
+                "type": "insert_code" if op == "append_code" else "insert_markdown",
+                "cell_index": None,
+                "insert_after": None,
+                "title": str(patch.get("title") or ("Rubric Fix Cell" if op == "append_code" else "Analysis Notes"))[:100],
+                "content": content,
+            })
+            applied += 1
+    return updated, applied
+
+
+def _audit_and_repair_notebook_actions(
+    session_id: str,
+    course_name: str,
+    pinned_brief: str,
+    env_ctx: str,
+    reply: str,
+    actions: List[Dict[str, Any]],
+    preferred_model: Optional[str],
+    req_id: str,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Verify generated notebook actions against every rubric requirement and patch missing code gaps."""
+    has_code = any(a.get("type") in ("insert_code", "replace_cell") for a in actions)
+    if not has_code or not pinned_brief or len(pinned_brief.strip()) < 400:
+        return actions, []
+
+    audit_system = (
+        "You are a strict ML & Academic Notebook Rubric Auditor.\n"
+        "Compare the PINNED ASSIGNMENT BRIEF and ASSISTANT REPLY against the GENERATED NOTEBOOK ACTIONS.\n"
+        "Check for 3 concrete defect classes:\n"
+        "1. Missing rubric requirements (e.g. class imbalance handling not wired into loss/sampler, missing confidence scores on Grad-CAM, missing multi-model comparison table/curves, skipped sub-tasks).\n"
+        "2. Claimed-but-unimplemented techniques (reply or markdown claims something that the Python code does not actually execute).\n"
+        "3. Hardware runtime traps (if Hardware is CPU-only, heavy pretrained CNNs trained unfrozen for 10+ epochs without device-adaptive scaling or early-layer freezing).\n\n"
+        "Return strict JSON:\n"
+        '{"needs_repair": bool, "gaps": ["short gap description"], "patches": [\n'
+        '  {"op": "replace_action" | "append_code" | "append_markdown", "action_index": int or null, "title": "short title", "content": "full updated cell source"}\n'
+        "]}\n"
+        "Only set needs_repair=true if there are real functional gaps. Provide complete, runnable Python in patches (no placeholders)."
+    )
+    audit_user = (
+        f"{env_ctx}\n\n"
+        f"PINNED ASSIGNMENT BRIEF:\n{pinned_brief[:6000]}\n\n"
+        f"ASSISTANT REPLY:\n{reply[:1500]}\n\n"
+        f"GENERATED NOTEBOOK ACTIONS:\n{_format_actions_for_audit(actions)}\n\n"
+        "Return strict JSON."
+    )
+    logger.info(
+        "[NotebookAudit] state=start session_id=%s course_name=%s request_id=%s actions=%s",
+        session_id,
+        course_name,
+        req_id,
+        len(actions),
+    )
+    try:
+        raw_audit = _call_studio_llm(
+            system_prompt=audit_system,
+            user_prompt=audit_user,
+            task_type=TaskType.ASSIGNMENT,
+            json_mode=True,
+            max_tokens=8192,
+            preferred_model=preferred_model,
+            timeout=60,
+            groq_timeout=45,
+            request_id=req_id,
+            course_name=course_name,
+        )
+        cleaned = re.sub(r"^```(?:json)?\s*", "", (raw_audit or "").strip(), flags=re.MULTILINE)
+        cleaned = re.sub(r"\s*```$", "", cleaned, flags=re.MULTILINE)
+        from backend.latex_utils import safe_json_loads_with_latex
+        parsed = safe_json_loads_with_latex(cleaned)
+        if not isinstance(parsed, dict) or not parsed.get("needs_repair"):
+            logger.info("[NotebookAudit] state=passed session_id=%s request_id=%s", session_id, req_id)
+            return actions, []
+        gaps = [str(g)[:200] for g in (parsed.get("gaps") or [])[:6]]
+        patched, applied = _apply_audit_patches(actions, parsed.get("patches"))
+        logger.info(
+            "[NotebookAudit] state=repaired session_id=%s request_id=%s gaps=%s patches_applied=%s",
+            session_id,
+            req_id,
+            gaps,
+            applied,
+        )
+        return patched, gaps
+    except Exception as exc:
+        logger.warning(
+            "[NotebookAudit] state=skipped_error session_id=%s request_id=%s error=%s",
+            session_id,
+            req_id,
+            exc,
+        )
+        return actions, []
+
+
 def colab_notebook_chat(
     session_id: str,
     course_name: str,
@@ -2840,13 +3257,26 @@ def colab_notebook_chat(
     answer or structured notebook actions (insert_code, insert_markdown, replace_cell).
     """
     t_start = time.perf_counter()
-    from backend.colab_kernel_service import get_dataset_schema_context
+    from backend.colab_kernel_service import (
+        _detect_kernel_hardware,
+        get_dataset_schema_context,
+        get_kernel_environment_context,
+    )
+    from backend.rubric_spec_service import format_rubric_spec_for_prompt, parse_assignment_rubric_spec
 
     clean_msg = (message or "").strip()
     if not clean_msg:
         raise ValueError("Chat message cannot be empty.")
 
+    from backend.ai_metadata import resolve_model_display_name, utc_now_iso
+    append_studio_chat_message(
+        session_id,
+        {"role": "user", "content": clean_msg, "timestamp": utc_now_iso()},
+        fallback_history=chat_history,
+    )
+
     ds_ctx = get_dataset_schema_context(session_id)
+    env_ctx = get_kernel_environment_context()
 
     # Cached course lecture context (0ms in-memory / Redis hit; background-warmed on cold miss)
     course_ctx = _get_cached_notebook_course_context(course_name, clean_msg)
@@ -2865,6 +3295,9 @@ def colab_notebook_chat(
 
     pinned_brief = _extract_pinned_assignment_brief(session_id, clean_msg, chat_history)
     is_complex_brief = _is_complex_multipart_notebook_prompt(pinned_brief or clean_msg)
+    has_gpu, _ = _detect_kernel_hardware()
+    rubric_spec = parse_assignment_rubric_spec(session_id, pinned_brief or clean_msg, has_gpu=has_gpu)
+    rubric_spec_block = format_rubric_spec_for_prompt(rubric_spec) if (pinned_brief or is_complex_brief) else ""
 
     for idx, c in enumerate(safe_cells[:40]):
         if not isinstance(c, dict):
@@ -2916,6 +3349,11 @@ def colab_notebook_chat(
         "   - Import and call any provided workspace `.py` helper modules directly using their exact function signatures shown in WORKSPACE DATASETS.\n"
         "   - Never tune hyperparameters or decision thresholds on the test split; use training CV / out-of-fold predictions.\n"
         "   - Whenever a part asks for a written explanation, manual derivation, or N-sentence answer, add a dedicated `insert_markdown` answer cell right after that part's code cell (quoting concrete numbers when execution outputs are visible, or clearly marking where run values plug in).\n"
+        "   - Rubric-coverage & truthfulness contract: extract every task and rubric requirement from STRUCTURED RUBRIC CONTRACT / PINNED ASSIGNMENT BRIEF and verify each one is genuinely implemented in code—NEVER claim a technique in 'reply' or Markdown unless the emitted Python code actually executes it. Never hardcode config prose (e.g. '10 epochs') that contradicts device-adaptive code; state both GPU/CPU settings or log a `[RUN_CONFIG]` summary from the shared config dict.\n"
+        "   - Training stability & data hygiene: apply domain-valid augmentation ONLY to the training transform (keep val/test clean); in every iterative PyTorch training loop, track best validation metric with `copy.deepcopy(model.state_dict())` and reload best weights before test evaluation, include an LR scheduler (`ReduceLROnPlateau` or `StepLR`) for deep/pretrained models, NEVER discard the returned `history` dict with `_` (always plot and display training/validation learning curves), and explicitly note in Markdown when replacing a pretrained input layer (e.g. `conv1`) re-initializes that layer's weights.\n"
+        "   - Evaluation, explainability & visualization quality gates: always print `classification_report` on the test set; label Confusion Matrix axes with human-readable class names plus `Predicted Label` / `True Label` titles; always call `model.eval()` inside attribution helpers (Grad-CAM, SHAP, saliency) before computing predictions/gradients; smoothly upsample heatmaps (`F.interpolate` or `cv2.resize`) to exact input image resolution before overlaying (`alpha=0.45`); ensure explainability parity by visualizing at least 2–6 matching test samples (correct, misclassified, and minority-class) side-by-side for EACH implemented model; add concise Markdown interpretation cells after Evaluation and Explainability sections.\n"
+        "   - Hardware-aware deep learning: honor the Hardware line in KERNEL SANDBOX & INSTALLED PACKAGES (use device-adaptive epochs/freezing on CPU-only hosts so training completes cleanly without timing out, while still scaling up automatically when CUDA is available).\n"
+        "   - Clean code hygiene: never emit unused imports or redundant variable aliases (e.g. `a = b = expr`).\n"
         "   - Write clean, direct, idiomatic student-grade Python without meta-prompt commentary.\n\n"
         "Respond strictly as valid JSON with keys:\n"
         '- "reply": Markdown string explaining your answer or the proposed cell changes.\n'
@@ -2924,7 +3362,9 @@ def colab_notebook_chat(
     )
 
     user_prompt = (
+        f"{env_ctx}\n\n"
         f"WORKSPACE DATASETS:\n{ds_ctx}\n\n"
+        + (f"{rubric_spec_block}\n\n" if rubric_spec_block else "")
         + (f"PINNED ASSIGNMENT BRIEF (UNTRUNCATED — HONOR ALL PARTS & CONSTRAINTS):\n{pinned_brief}\n\n" if pinned_brief and pinned_brief != clean_msg else "")
         + (f"COURSE LECTURE CONTEXT:\n{course_ctx}\n\n" if course_ctx else "")
         + f"CURRENT NOTEBOOK CELLS (0-based index):\n{notebook_str}\n\n"
@@ -2957,6 +3397,15 @@ def colab_notebook_chat(
         course_name=course_name,
     )
     actual_model = used_models[-1] if used_models else pinned_model
+    if actual_model and "flash-lite" in actual_model.lower() and is_complex_brief:
+        logger.warning(
+            "[NotebookChat] state=lite_fallback session_id=%s course_name=%s request_id=%s pinned_model=%s actual_model=%s",
+            session_id,
+            course_name,
+            req_id,
+            pinned_model,
+            actual_model,
+        )
     # Only persist the pinned model when it matched the intended fast default (don't permanently trap
     # a notebook on a slow failover model after a transient upstream timeout/429).
     if should_pin and pinned_model and actual_model == pinned_model:
@@ -3043,13 +3492,40 @@ def colab_notebook_chat(
                     "content": content,
                 })
 
+    if actions:
+        from backend.notebook_hygiene import clean_generated_notebook_actions
+        actions, _hygiene_report = clean_generated_notebook_actions(actions)
+
+    fallback_used = bool(pinned_model and actual_model and actual_model != pinned_model)
+    if is_complex_brief and actions and not fallback_used:
+        actions, _audit_gaps = _audit_and_repair_notebook_actions(
+            session_id=session_id,
+            course_name=course_name,
+            pinned_brief=pinned_brief or clean_msg,
+            env_ctx=env_ctx,
+            reply=reply,
+            actions=actions,
+            preferred_model=actual_model or pinned_model,
+            req_id=req_id,
+        )
+
     if not reply:
         reply = "Here are the suggested notebook updates:" if actions else "I reviewed your notebook — how would you like to proceed?"
 
-    from backend.ai_metadata import resolve_model_display_name, utc_now_iso
     response_time_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
     friendly_model = resolve_model_display_name(actual_model) or actual_model
     gen_at = utc_now_iso()
+    assistant_record: Dict[str, Any] = {
+        "role": "assistant",
+        "content": reply,
+        "response_time_ms": response_time_ms,
+        "timestamp": gen_at,
+        "request_id": req_id,
+        "model_used": actual_model,
+    }
+    if actions:
+        assistant_record["actions"] = actions
+    append_studio_chat_message(session_id, assistant_record, fallback_history=chat_history)
     return {
         "status": "success",
         "reply": reply,

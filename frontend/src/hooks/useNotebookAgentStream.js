@@ -3,13 +3,18 @@ import { API_BASE } from '../utils/constants';
 import { getAuthHeaders } from '../utils/authHeaders';
 
 const MULTIPART_SUBPART_TOKENS = ['1a', '1b', '2a', '2b', '3a', '4a', '5a', '6a', '7a', 'task 1', 'task 2', 'task 3'];
+const DOC_SOLVE_INTENT_RE = /\b(solve|implement|code|build|complete|generate|write\s+(?:the\s+)?(?:code|solution|notebook|cells)|do\s+(?:all|the)\s+(?:tasks?|assignment|parts?)|run\s+(?:all|the)\s+(?:tests?|analysis))\b/i;
+const DOC_EXT_RE = /\.(pdf|docx|pptx)$/i;
 
-export function isMultiPartLabBrief(text) {
+export function isMultiPartLabBrief(text, workspaceFiles = []) {
   const clean = String(text || '').trim();
   if (clean.length >= 900) return true;
   const lower = clean.toLowerCase();
   const hits = MULTIPART_SUBPART_TOKENS.filter((tok) => lower.includes(tok)).length;
-  return hits >= 3;
+  if (hits >= 3) return true;
+  const hasUploadedDoc = Array.isArray(workspaceFiles)
+    && workspaceFiles.some((f) => DOC_EXT_RE.test(String(f?.filename || '')));
+  return hasUploadedDoc && DOC_SOLVE_INTENT_RE.test(clean);
 }
 
 function upsertStepList(prevSteps, nextStep) {
@@ -33,10 +38,10 @@ export function useNotebookAgentStream({ courseSlug, sessionId, onNotebookUpdate
   }, []);
 
   const shouldRunAgentForPrompt = useCallback(
-    (promptText) => {
+    (promptText, workspaceFiles = []) => {
       if (agentPreference === true) return true;
       if (agentPreference === false) return false;
-      return isMultiPartLabBrief(promptText);
+      return isMultiPartLabBrief(promptText, workspaceFiles);
     },
     [agentPreference]
   );
@@ -49,7 +54,7 @@ export function useNotebookAgentStream({ courseSlug, sessionId, onNotebookUpdate
   }, []);
 
   const runNotebookAgent = useCallback(
-    async ({ message, chatHistory, cells, modelName }) => {
+    async ({ message, chatHistory, cells, modelName, replaceHistory = false }) => {
       cancelAgentRun();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -65,7 +70,8 @@ export function useNotebookAgentStream({ courseSlug, sessionId, onNotebookUpdate
           message,
           chat_history: (chatHistory || []).slice(-12),
           cells: cells || [],
-          model_name: modelName || undefined
+          model_name: modelName || undefined,
+          replace_history: Boolean(replaceHistory)
         }),
         signal: controller.signal
       });

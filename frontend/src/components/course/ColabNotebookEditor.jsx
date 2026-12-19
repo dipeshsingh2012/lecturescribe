@@ -29,6 +29,7 @@ import {
   FolderOpen,
   Upload,
   Download,
+  Eye,
   Edit3,
   Undo2,
   Terminal,
@@ -52,6 +53,8 @@ import {
 import { applyMarkdownPaste } from '../../utils/markdownPaste';
 import { collapseCarriageReturns } from '../../utils/notebookOutputUtils';
 import { CellOutputActionsMenu, CellOutputFullscreenDialog } from './CellOutputToolbar';
+import WorkspaceFileViewerModal from './WorkspaceFileViewerModal';
+import { downloadWorkspaceFile } from '../../hooks/useWorkspaceFilePreview';
 
 function sourceToString(src) {
   if (Array.isArray(src)) return src.join('');
@@ -64,9 +67,14 @@ function stringToSourceLines(str) {
   return lines.map((ln, idx) => (idx < lines.length - 1 ? `${ln}\n` : ln));
 }
 
+function generateCellId() {
+  return `cell_${Math.random().toString(16).slice(2, 10)}`;
+}
+
 function normalizeCells(notebookJson, draftMarkdown) {
   if (notebookJson && Array.isArray(notebookJson.cells) && notebookJson.cells.length > 0) {
     return notebookJson.cells.map((c) => ({
+      id: (c.id && String(c.id).trim()) || generateCellId(),
       cell_type: c.cell_type === 'code' ? 'code' : 'markdown',
       source: sourceToString(c.source),
       execution_count: c.execution_count ?? null,
@@ -75,6 +83,7 @@ function normalizeCells(notebookJson, draftMarkdown) {
     }));
   }
   return parseDraftToNotebookCells(draftMarkdown).map((c) => ({
+    id: (c.id && String(c.id).trim()) || generateCellId(),
     cell_type: c.cell_type === 'code' ? 'code' : 'markdown',
     source: sourceToString(c.source),
     execution_count: null,
@@ -85,9 +94,11 @@ function normalizeCells(notebookJson, draftMarkdown) {
 
 function buildNbPayload(cells) {
   return {
-    cells: cells.map((c) =>
-      c.cell_type === 'code'
+    cells: cells.map((c) => {
+      const id = (c.id && String(c.id).trim()) || generateCellId();
+      return c.cell_type === 'code'
         ? {
+            id,
             cell_type: 'code',
             execution_count: c.execution_count ?? null,
             metadata: c.metadata || {},
@@ -95,11 +106,12 @@ function buildNbPayload(cells) {
             source: stringToSourceLines(c.source)
           }
         : {
+            id,
             cell_type: 'markdown',
             metadata: c.metadata || {},
             source: stringToSourceLines(c.source)
-          }
-    ),
+          };
+    }),
     metadata: {
       kernelspec: { display_name: 'Python 3', language: 'python', name: 'python3' },
       language_info: { name: 'python', version: '3.10.0' }
@@ -159,6 +171,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   const [kernelState, setKernelState] = useState('idle');
   const [editingMdIdx, setEditingMdIdx] = useState(null);
   const [copiedIdx, setCopiedIdx] = useState(null);
+  const [copiedCellId, setCopiedCellId] = useState(null);
   const [cellElapsedMs, setCellElapsedMs] = useState({});
 
   // Cell-aware Co-Pilot state
@@ -169,6 +182,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   // Workspace Files drawer
   const [filesOpen, setFilesOpen] = useState(false);
   const [workspaceFiles, setWorkspaceFiles] = useState([]);
+  const [previewFilename, setPreviewFilename] = useState(null);
   const [uploadingFile, setUploadingFile] = useState(false);
   const fileInputRef = useRef(null);
 
@@ -300,8 +314,18 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     commitCells(next, false, true);
   };
 
+  const handleCopyCellId = async (cellId) => {
+    if (!cellId) return;
+    try {
+      await navigator.clipboard.writeText(cellId);
+      setCopiedCellId(cellId);
+      setTimeout(() => setCopiedCellId((prev) => (prev === cellId ? null : prev)), 1500);
+    } catch {}
+  };
+
   const handleAddCell = (cellType, afterIdx = cells.length - 1, initialSource = null) => {
     const newCell = {
+      id: generateCellId(),
       cell_type: cellType,
       source: initialSource !== null
         ? initialSource
@@ -579,9 +603,53 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
       }
 
       if (!stoppedSummary) {
+        let syncedMdCount = 0;
+        const latestCells = cellsRef.current || [];
+        let seenCode = false;
+        const hasProseMdAfterCode = latestCells.some((c) => {
+          if (c.cell_type === 'code') {
+            seenCode = true;
+            return false;
+          }
+          if (!seenCode || c.cell_type !== 'markdown') return false;
+          const nonHeading = String(c.source || '')
+            .split('\n')
+            .map((ln) => ln.trim())
+            .filter((ln) => ln && !/^#{1,6}\s+/.test(ln));
+          return nonHeading.length > 0;
+        });
+
+        if (hasProseMdAfterCode && !runAllCancelRef.current) {
+          try {
+            const syncRes = await fetch(`${baseStudioUrl}/sync-markdown`, {
+              method: 'POST',
+              headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify({
+                cells: latestCells,
+                model_name: selectedModel || undefined,
+              }),
+            });
+            if (syncRes.ok) {
+              const syncData = await syncRes.json();
+              const mdUpdates = Array.isArray(syncData?.updates) ? syncData.updates : [];
+              if (mdUpdates.length > 0) {
+                const updatedMap = new Map(mdUpdates.map((u) => [u.cell_index, u.updated_source]));
+                const nextSynced = (cellsRef.current || []).map((c, i) =>
+                  updatedMap.has(i) ? { ...c, source: updatedMap.get(i) } : c
+                );
+                commitCells(nextSynced, true);
+                syncedMdCount = mdUpdates.length;
+              }
+            }
+          } catch {}
+        }
+
         stoppedSummary = {
           status: 'ok',
-          message: `Completed all ${codeIndices.length} cells`,
+          message:
+            syncedMdCount > 0
+              ? `Completed all ${codeIndices.length} code cells · synced ${syncedMdCount} Markdown ${syncedMdCount === 1 ? 'cell' : 'cells'}`
+              : `Completed all ${codeIndices.length} cells`,
           elapsedMs: Date.now() - startedAt,
         };
       }
@@ -763,6 +831,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     addAndRunCell: (type, initialSource = '', insertAfterIdx = undefined) => {
       const cType = type || 'code';
       const newCell = {
+        id: generateCellId(),
         cell_type: cType,
         source: initialSource ?? '',
         execution_count: null,
@@ -834,6 +903,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
 
         const cType = act.type === 'insert_markdown' ? 'markdown' : 'code';
         const newCell = {
+          id: generateCellId(),
           cell_type: cType,
           source: act.content,
           execution_count: null,
@@ -843,13 +913,13 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
         const anchor = typeof act.insert_after === 'number' ? act.insert_after : null;
 
         // Smart blank-cell replacement when notebook only has one empty starter code cell
+        // (applies to either markdown or code first-insert regardless of anchor -1 / 0 / null)
         const isSingleEmptyStarter =
           working.length === 1 &&
           working[0].origIdx === 0 &&
           working[0].cell?.cell_type === 'code' &&
           !(working[0].cell?.source || '').trim() &&
-          anchor === null &&
-          cType === 'code';
+          (anchor === null || anchor === -1 || anchor === 0);
 
         if (isSingleEmptyStarter) {
           working[0] = { origIdx: 0, cell: newCell };
@@ -899,6 +969,20 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     getNotebookJson: () => buildNbPayload(cells),
     getMarkdown: () => notebookCellsToMarkdown(cells),
     getCells: () => cells,
+    getWorkspaceFiles: () => workspaceFiles,
+    replaceAllCells: (nextCells) => {
+      if (!Array.isArray(nextCells)) return;
+      commitCells(normalizeCells({ cells: nextCells }, ''), true);
+    },
+    scrollToCell: (cellId) => {
+      if (!cellId) return;
+      const idx = cells.findIndex((c) => c.id === cellId);
+      if (idx !== -1) setActiveCellIdx(idx);
+      const el = document.querySelector(`[data-cell-id="${CSS?.escape ? CSS.escape(cellId) : cellId}"]`);
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    },
     getActiveCellIndex: () => activeCellIdx
   }));
 
@@ -1226,13 +1310,13 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                 onClick={() => fileInputRef.current?.click()}
                 sx={{ textTransform: 'none', fontWeight: 700, fontSize: '0.72rem', py: 0.25 }}
               >
-                {uploadingFile ? 'Uploading...' : 'Upload Dataset'}
+                {uploadingFile ? 'Uploading...' : 'Upload File'}
               </Button>
             </Box>
           </Box>
           {workspaceFiles.length === 0 ? (
             <Typography variant="caption" sx={{ color: palette.textSecondary }}>
-              No files uploaded yet. Upload CSV/JSON/Excel datasets or run code that saves files to see them here.
+              No files uploaded yet. Upload PDFs, docs, notes, or CSV/Excel datasets—or run code that saves files—to view and reference them here.
             </Typography>
           ) : (
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
@@ -1250,8 +1334,11 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                     border: '1px solid #e2e8f0'
                   }}
                 >
-                  <Box>
-                    <Typography variant="caption" sx={{ fontWeight: 700, color: '#0f172a', display: 'block' }}>
+                  <Box
+                    onClick={() => baseStudioUrl && setPreviewFilename(f.filename)}
+                    sx={{ cursor: baseStudioUrl ? 'pointer' : 'default', minWidth: 0, flex: 1 }}
+                  >
+                    <Typography variant="caption" sx={{ fontWeight: 700, color: '#0f172a', display: 'block', '&:hover': baseStudioUrl ? { color: '#2563eb', textDecoration: 'underline' } : {} }}>
                       {f.filename} <span style={{ color: '#64748b', fontWeight: 500 }}>({(f.size_bytes / 1024).toFixed(1)} KB)</span>
                     </Typography>
                     {Array.isArray(f.columns) && f.columns.length > 0 && (
@@ -1262,19 +1349,30 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                   </Box>
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
                     {baseStudioUrl && (
+                      <Tooltip title="View file">
+                        <IconButton
+                          size="small"
+                          aria-label={`View ${f.filename}`}
+                          onClick={() => setPreviewFilename(f.filename)}
+                          sx={{ color: '#2563eb' }}
+                        >
+                          <Eye size={13} />
+                        </IconButton>
+                      </Tooltip>
+                    )}
+                    {baseStudioUrl && (
                       <Tooltip title="Download file">
                         <IconButton
                           size="small"
-                          component="a"
-                          href={`${baseStudioUrl}/files/${encodeURIComponent(f.filename)}`}
-                          download={f.filename}
+                          aria-label={`Download ${f.filename}`}
+                          onClick={() => downloadWorkspaceFile(baseStudioUrl, f.filename).catch((err) => setColabError(err.message))}
                         >
                           <Download size={13} />
                         </IconButton>
                       </Tooltip>
                     )}
                     <Tooltip title="Delete file">
-                      <IconButton size="small" onClick={() => handleDeleteFile(f.filename)} sx={{ color: '#dc2626' }}>
+                      <IconButton size="small" aria-label={`Delete ${f.filename}`} onClick={() => handleDeleteFile(f.filename)} sx={{ color: '#dc2626' }}>
                         <Trash2 size={13} />
                       </IconButton>
                     </Tooltip>
@@ -1298,8 +1396,9 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
 
           return (
             <Box
-              key={`code-${idx}`}
+              key={cell.id || `code-${idx}`}
               data-testid="notebook-code-cell"
+              data-cell-id={cell.id}
               onClick={() => setActiveCellIdx(idx)}
               onFocus={() => setActiveCellIdx(idx)}
               sx={{
@@ -1365,6 +1464,29 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                       boxShadow: '0 2px 8px rgba(0,0,0,0.4)'
                     }}
                   >
+                    <Tooltip title={copiedCellId === cell.id ? 'Copied cell ID' : `Copy cell ID (Cell #${idx})`}>
+                      <Button
+                        size="small"
+                        data-testid="notebook-cell-id"
+                        aria-label={`Copy cell ID ${cell.id}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleCopyCellId(cell.id);
+                        }}
+                        sx={{
+                          textTransform: 'none',
+                          fontFamily: 'Consolas, Monaco, "Courier New", monospace',
+                          fontSize: '0.66rem',
+                          py: 0,
+                          px: 0.6,
+                          minWidth: 0,
+                          color: copiedCellId === cell.id ? '#81c995' : '#9aa0a6',
+                          '&:hover': { bgcolor: 'rgba(148,163,184,0.14)', color: '#e8eaed' }
+                        }}
+                      >
+                        {copiedCellId === cell.id ? 'Copied' : `#${idx} · ${cell.id}`}
+                      </Button>
+                    </Tooltip>
                     <Tooltip title="Move cell up">
                       <IconButton size="small" onClick={() => handleMoveCell(idx, -1)} disabled={idx === 0} sx={{ color: '#e8eaed', p: 0.35 }}>
                         <ArrowUp size={13} />
@@ -1450,6 +1572,31 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                       >
                         In [{isThisRunning ? '*' : displayNum}]: &nbsp;Python
                       </Typography>
+                      <Tooltip title={copiedCellId === cell.id ? 'Copied cell ID' : `Copy cell ID (Cell #${idx})`}>
+                        <Button
+                          size="small"
+                          data-testid="notebook-cell-id"
+                          aria-label={`Copy cell ID ${cell.id}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCopyCellId(cell.id);
+                          }}
+                          sx={{
+                            textTransform: 'none',
+                            fontFamily: 'Consolas, Monaco, "Courier New", monospace',
+                            fontSize: '0.68rem',
+                            py: 0,
+                            px: 0.6,
+                            minWidth: 0,
+                            color: copiedCellId === cell.id ? '#34d399' : '#94a3b8',
+                            bgcolor: 'rgba(148,163,184,0.12)',
+                            borderRadius: '4px',
+                            '&:hover': { bgcolor: 'rgba(148,163,184,0.22)', color: '#e2e8f0' }
+                          }}
+                        >
+                          {copiedCellId === cell.id ? 'Copied' : `#${idx} · ${cell.id}`}
+                        </Button>
+                      </Tooltip>
                       {isThisRunning && (
                         <Chip
                           size="small"
@@ -1649,9 +1796,10 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
         const isEditingMd = editingMdIdx === idx;
         return (
           <Paper
-            key={`md-${idx}`}
+            key={cell.id || `md-${idx}`}
             elevation={0}
             data-testid="notebook-markdown-cell"
+            data-cell-id={cell.id}
             onDoubleClick={() => setEditingMdIdx(idx)}
             sx={{
               p: compact ? 2 : 2.5,
@@ -1666,21 +1814,48 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
               lineHeight: 1.7
             }}
           >
-            <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 0.3, mb: 0.5 }}>
-              <Tooltip title={isEditingMd ? 'Render Markdown' : 'Edit Markdown'}>
-                <IconButton size="small" onClick={() => setEditingMdIdx(isEditingMd ? null : idx)} sx={{ p: 0.3, color: palette.textSecondary }}>
-                  <Edit3 size={12} />
-                </IconButton>
+            <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 0.5, mb: 0.5 }}>
+              <Tooltip title={copiedCellId === cell.id ? 'Copied cell ID' : `Copy cell ID (Cell #${idx})`}>
+                <Button
+                  size="small"
+                  data-testid="notebook-cell-id"
+                  aria-label={`Copy cell ID ${cell.id}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCopyCellId(cell.id);
+                  }}
+                  sx={{
+                    textTransform: 'none',
+                    fontFamily: 'Consolas, Monaco, "Courier New", monospace',
+                    fontSize: '0.66rem',
+                    py: 0,
+                    px: 0.6,
+                    minWidth: 0,
+                    color: copiedCellId === cell.id ? '#34d399' : (colabDark ? '#9aa0a6' : '#64748b'),
+                    bgcolor: colabDark ? 'rgba(148,163,184,0.1)' : 'rgba(148,163,184,0.14)',
+                    borderRadius: '4px',
+                    '&:hover': { bgcolor: 'rgba(148,163,184,0.2)' }
+                  }}
+                >
+                  {copiedCellId === cell.id ? 'Copied' : `#${idx} · ${cell.id}`}
+                </Button>
               </Tooltip>
-              <IconButton size="small" onClick={() => handleMoveCell(idx, -1)} disabled={idx === 0} sx={{ p: 0.3, color: palette.textSecondary }}>
-                <ArrowUp size={12} />
-              </IconButton>
-              <IconButton size="small" onClick={() => handleMoveCell(idx, 1)} disabled={idx === cells.length - 1} sx={{ p: 0.3, color: palette.textSecondary }}>
-                <ArrowDown size={12} />
-              </IconButton>
-              <IconButton size="small" onClick={() => handleDeleteCell(idx)} sx={{ p: 0.3, color: '#dc2626' }}>
-                <Trash2 size={12} />
-              </IconButton>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.3 }}>
+                <Tooltip title={isEditingMd ? 'Render Markdown' : 'Edit Markdown'}>
+                  <IconButton size="small" onClick={() => setEditingMdIdx(isEditingMd ? null : idx)} sx={{ p: 0.3, color: palette.textSecondary }}>
+                    <Edit3 size={12} />
+                  </IconButton>
+                </Tooltip>
+                <IconButton size="small" onClick={() => handleMoveCell(idx, -1)} disabled={idx === 0} sx={{ p: 0.3, color: palette.textSecondary }}>
+                  <ArrowUp size={12} />
+                </IconButton>
+                <IconButton size="small" onClick={() => handleMoveCell(idx, 1)} disabled={idx === cells.length - 1} sx={{ p: 0.3, color: palette.textSecondary }}>
+                  <ArrowDown size={12} />
+                </IconButton>
+                <IconButton size="small" onClick={() => handleDeleteCell(idx)} sx={{ p: 0.3, color: '#dc2626' }}>
+                  <Trash2 size={12} />
+                </IconButton>
+              </Box>
             </Box>
 
             {isEditingMd ? (
@@ -1856,6 +2031,14 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
           ? renderCellOutputs(cells[fullscreenOutputIdx], fullscreenOutputIdx, { hideMenu: true })
           : null}
       </CellOutputFullscreenDialog>
+
+      <WorkspaceFileViewerModal
+        open={Boolean(previewFilename)}
+        filename={previewFilename || ''}
+        baseStudioUrl={baseStudioUrl}
+        colabDark={colabDark}
+        onClose={() => setPreviewFilename(null)}
+      />
     </Box>
   );
 });

@@ -736,20 +736,25 @@ describe('ColabNotebookEditor Component', () => {
     await waitFor(() => {
       const chatSave = savedStateCalls.find((p) => Array.isArray(p.chat_history) && p.chat_history.length === 4);
       expect(chatSave).toBeTruthy();
-      expect(chatSave.chat_history[2]).toEqual({ role: 'user', content: 'Compute mean of 1, 2, 3' });
-      expect(chatSave.chat_history[3]).toEqual({
-        role: 'assistant',
-        content: 'Generated mean calculation.',
-        response_time_ms: expect.any(Number),
-        actions: [
-          {
-            type: 'insert_code',
-            cell_index: null,
-            title: 'Compute mean',
-            content: 'print(sum([1, 2, 3]) / 3)'
-          }
-        ]
-      });
+      expect(chatSave.chat_history[2]).toEqual(
+        expect.objectContaining({ role: 'user', content: 'Compute mean of 1, 2, 3', message_id: expect.stringMatching(/^msg_/) })
+      );
+      expect(chatSave.chat_history[3]).toEqual(
+        expect.objectContaining({
+          role: 'assistant',
+          content: 'Generated mean calculation.',
+          message_id: expect.stringMatching(/^msg_/),
+          response_time_ms: expect.any(Number),
+          actions: [
+            {
+              type: 'insert_code',
+              cell_index: null,
+              title: 'Compute mean',
+              content: 'print(sum([1, 2, 3]) / 3)'
+            }
+          ]
+        })
+      );
     });
 
     // 3. Editing code in a cell triggers debounced autosave to PUT /notebook/state
@@ -1270,5 +1275,82 @@ describe('ColabNotebookEditor Component', () => {
       expect(screen.getByText(/Executed 1 step group/i)).toBeInTheDocument();
       expect(screen.getByDisplayValue(/theft rate 0.0778/i)).toBeInTheDocument();
     });
+  });
+
+  it('shows copyable ID, Copy, and Retry on earlier user messages and rewinds history on retry', async () => {
+    const chatPayloads = [];
+    const writeTextMock = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true
+    });
+
+    global.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      if (u.includes('/files')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ files: [] }) });
+      }
+      if (u.includes('/notebook/chat')) {
+        const body = JSON.parse(opts.body || '{}');
+        chatPayloads.push(body);
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({
+            reply: 'Yes, I can read the uploaded PDF now.',
+            actions: [],
+            request_id: 'req_retry_123',
+            user_message_id: 'msg_retried1',
+            assistant_message_id: 'msg_reply1'
+          })
+        });
+      }
+      if (u.includes('/assignments/studio/asgn_retry_1') && (!opts.method || opts.method === 'GET')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({
+            session_id: 'asgn_retry_1',
+            assignment_id: 'asgn_retry_1',
+            title: 'Stats_Lab.ipynb',
+            notebook_json: { cells: [{ cell_type: 'code', source: ['print(1)'], outputs: [] }] },
+            chat_history: [
+              { role: 'user', content: 'are you able to access the assignment' },
+              { role: 'assistant', content: 'I cannot read PDFs.', request_id: 'req_old_1' }
+            ]
+          })
+        });
+      }
+      if (u.includes('/files')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ files: [] }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ status: 'success', cells: [] }) });
+    });
+
+    render(
+      <LectureScribeNotebook
+        courseName="Stats 101"
+        initialSessionId="asgn_retry_1"
+        onClose={vi.fn()}
+      />
+    );
+
+    const idBtn = await screen.findByRole('button', { name: 'Copy message ID #1' });
+    expect(idBtn).toBeInTheDocument();
+    fireEvent.click(idBtn);
+    expect(writeTextMock).toHaveBeenCalledWith('#1');
+
+    const copyBtn = screen.getByRole('button', { name: 'Copy user message' });
+    fireEvent.click(copyBtn);
+    expect(writeTextMock).toHaveBeenCalledWith('are you able to access the assignment');
+
+    const retryBtns = screen.getAllByRole('button', { name: 'Retry AI prompt' });
+    fireEvent.click(retryBtns[0]);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Yes, I can read the uploaded PDF now\./i)).toBeInTheDocument();
+    });
+    expect(chatPayloads).toHaveLength(1);
+    expect(chatPayloads[0].replace_history).toBe(true);
+    expect(chatPayloads[0].chat_history).toEqual([]);
+    expect(screen.queryByText(/I cannot read PDFs\./i)).not.toBeInTheDocument();
   });
 });

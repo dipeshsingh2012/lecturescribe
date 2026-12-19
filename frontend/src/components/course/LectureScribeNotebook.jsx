@@ -26,10 +26,13 @@ import {
   Eraser,
   Trash2,
   CheckCircle2,
+  Check,
+  Copy,
   Code2,
   FilePlus2,
   Upload,
   Sparkles,
+  ShieldCheck,
   Send,
   X,
   ChevronDown,
@@ -44,10 +47,12 @@ import { normalizeCourseSlug } from '../../utils/routing';
 import { downloadDraftAsIpynb, downloadIpynbObject } from '../../utils/notebookUtils';
 import ColabNotebookEditor from './ColabNotebookEditor';
 import NotebookReportModal from './NotebookReportModal';
+import NotebookStyleCheckModal from './NotebookStyleCheckModal';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
 import { getAuthHeaders } from '../../utils/authHeaders';
 import { sanitizeMarkdownMath } from '../common/MarkdownWithTimestamps';
 import { useNotebookAgentStream } from '../../hooks/useNotebookAgentStream';
+import { useNotebookStyleCheck } from '../../hooks/useNotebookStyleCheck';
 import { useNotebookChromeStore } from '../../store/notebookChromeStore';
 
 const inFlightBlankNotebookRequests = new Map();
@@ -91,6 +96,9 @@ export default function LectureScribeNotebook({
   const [importingIpynb, setImportingIpynb] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [reportModalOpen, setReportModalOpen] = useState(false);
+  const [styleModalOpen, setStyleModalOpen] = useState(false);
+  const styleSnapshotRef = useRef(null);
+  const [canRevertStyleFix, setCanRevertStyleFix] = useState(false);
   const [generatingReport, setGeneratingReport] = useState(false);
   const [reportError, setReportError] = useState(null);
   const [reportData, setReportData] = useState(null);
@@ -101,11 +109,12 @@ export default function LectureScribeNotebook({
   const [aiPanelWidth, setAiPanelWidth] = useState(() => {
     try {
       const saved = Number(localStorage.getItem('lecturescribe_nb_ai_width'));
-      if (Number.isFinite(saved) && saved >= 360 && saved <= 780) return saved;
+      if (Number.isFinite(saved) && saved >= 400 && saved <= 920) return saved;
     } catch {}
-    return 480;
+    return 560;
   });
   const [aiMessages, setAiMessages] = useState([]);
+  const [copiedChatKey, setCopiedChatKey] = useState(null);
   const aiMessagesRef = useRef(aiMessages);
   aiMessagesRef.current = aiMessages;
   const [aiInput, setAiInput] = useState('');
@@ -124,6 +133,78 @@ export default function LectureScribeNotebook({
   const [errorMsg, setErrorMsg] = useState(null);
   const [statusNotice, setStatusNotice] = useState(null);
   const [isAgentStreaming, setIsAgentStreaming] = useState(false);
+
+  const {
+    result: styleCheckResult,
+    loading: styleCheckLoading,
+    fixingKey: styleFixingKey,
+    error: styleCheckError,
+    runStyleCheck,
+    runQuickClean,
+    runNaturalizeCell
+  } = useNotebookStyleCheck({ courseSlug, sessionId });
+
+  const handleOpenStyleCheck = () => {
+    setStyleModalOpen(true);
+    runStyleCheck({
+      cells: editorRef.current?.getCells() || [],
+      includeCourseCritic: true,
+      modelName: selectedModel || undefined
+    });
+  };
+
+  const handleStyleQuickClean = async () => {
+    const currentCells = editorRef.current?.getCells() || [];
+    const res = await runQuickClean({ cells: currentCells });
+    if (res?.updated_cells && res.changes_count > 0) {
+      styleSnapshotRef.current = currentCells.map((c) => ({ ...c }));
+      setCanRevertStyleFix(true);
+      editorRef.current?.replaceAllCells?.(res.updated_cells);
+      await runStyleCheck({
+        cells: res.updated_cells,
+        includeCourseCritic: true,
+        modelName: selectedModel || undefined
+      });
+    }
+  };
+
+  const handleStyleNaturalizeCell = async (finding) => {
+    const currentCells = editorRef.current?.getCells() || [];
+    const cellFindings = (styleCheckResult?.findings || []).filter((f) => f.cell_index === finding.cell_index);
+    const res = await runNaturalizeCell({
+      cells: currentCells,
+      cellIndex: finding.cell_index,
+      cellId: finding.cell_id,
+      findings: cellFindings,
+      modelName: selectedModel || undefined
+    });
+    if (res?.updated_source && !res.reverted) {
+      styleSnapshotRef.current = currentCells.map((c) => ({ ...c }));
+      setCanRevertStyleFix(true);
+      editorRef.current?.replaceCell?.(finding.cell_index, res.updated_source);
+      const nextCells = currentCells.map((c, idx) =>
+        idx === finding.cell_index ? { ...c, source: res.updated_source } : c
+      );
+      await runStyleCheck({
+        cells: nextCells,
+        includeCourseCritic: true,
+        modelName: selectedModel || undefined
+      });
+    }
+  };
+
+  const handleRevertStyleFix = async () => {
+    const prev = styleSnapshotRef.current;
+    if (!Array.isArray(prev)) return;
+    editorRef.current?.replaceAllCells?.(prev);
+    styleSnapshotRef.current = null;
+    setCanRevertStyleFix(false);
+    await runStyleCheck({
+      cells: prev,
+      includeCourseCritic: true,
+      modelName: selectedModel || undefined
+    });
+  };
 
   const {
     agentPreference,
@@ -623,20 +704,35 @@ export default function LectureScribeNotebook({
     return blocks;
   };
 
+  const handleCopyChatText = async (text, copyKey) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(String(text));
+      setCopiedChatKey(copyKey);
+      setTimeout(() => setCopiedChatKey((prev) => (prev === copyKey ? null : prev)), 1600);
+    } catch {}
+  };
+
+  const makeLocalMessageId = () => `msg_${Math.random().toString(16).slice(2, 10)}`;
+
   const handleSendAiPrompt = async (overridePrompt = null, options = {}) => {
     const promptText = (overridePrompt !== null ? overridePrompt : aiInput).trim();
     if (!promptText || !sessionId || aiSending) return;
 
     const priorHistory = Array.isArray(options.baseHistory) ? options.baseHistory : aiMessagesRef.current;
+    const replaceHistory = Boolean(options.replaceHistory);
     if (overridePrompt === null) setAiInput('');
     setAiSending(true);
     setErrorMsg(null);
-    const nextWithUser = [...priorHistory, { role: 'user', content: promptText }];
+    const localUserMsgId = makeLocalMessageId();
+    const userMsgEntry = { message_id: localUserMsgId, role: 'user', content: promptText };
+    const nextWithUser = [...priorHistory, userMsgEntry];
     aiMessagesRef.current = nextWithUser;
     setAiMessages(nextWithUser);
 
     const t0 = performance.now();
-    const useAgentNow = shouldRunAgentForPrompt(promptText);
+    const wsFiles = editorRef.current?.getWorkspaceFiles?.() || [];
+    const useAgentNow = shouldRunAgentForPrompt(promptText, wsFiles);
     setIsAgentStreaming(useAgentNow);
     try {
       const allCells = editorRef.current?.getCells() || [];
@@ -645,14 +741,19 @@ export default function LectureScribeNotebook({
           message: promptText,
           chatHistory: priorHistory,
           cells: allCells,
-          modelName: selectedModel || undefined
+          modelName: selectedModel || undefined,
+          replaceHistory
         });
         const data = donePayload || {};
         const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
         if (data.pinned_model || data.model_used) {
           setSelectedModel((prev) => prev || data.pinned_model || data.model_used);
         }
+        const resolvedUserEntry = data.user_message_id
+          ? { ...userMsgEntry, message_id: data.user_message_id }
+          : userMsgEntry;
         const assistantMsg = {
+          message_id: data.assistant_message_id || makeLocalMessageId(),
           role: 'assistant',
           content: data.reply || 'Executed and verified notebook steps in live kernel.',
           response_time_ms: elapsedMs,
@@ -660,7 +761,7 @@ export default function LectureScribeNotebook({
           ...(data.request_id ? { request_id: data.request_id } : {}),
           ...(data.model_used ? { model_used: data.model_used } : {})
         };
-        const nextWithReply = [...nextWithUser, assistantMsg];
+        const nextWithReply = [...priorHistory, resolvedUserEntry, assistantMsg];
         aiMessagesRef.current = nextWithReply;
         setAiMessages(nextWithReply);
         await persistNotebookState({
@@ -681,7 +782,8 @@ export default function LectureScribeNotebook({
             chat_history: priorHistory.slice(-12),
             cells: allCells,
             model_name: selectedModel || undefined,
-            active_cell_index: editorRef.current?.getActiveCellIndex?.() ?? null
+            active_cell_index: editorRef.current?.getActiveCellIndex?.() ?? null,
+            replace_history: replaceHistory
           })
         }
       );
@@ -695,7 +797,11 @@ export default function LectureScribeNotebook({
       setLastFallbackUsed(Boolean(data.fallback_used));
       const replyText = data.reply || data.explanation || 'Here are my suggestions for your notebook:';
       const actions = Array.isArray(data.actions) ? data.actions : [];
+      const resolvedUserEntry = data.user_message_id
+        ? { ...userMsgEntry, message_id: data.user_message_id }
+        : userMsgEntry;
       const assistantMsg = {
+        message_id: data.assistant_message_id || makeLocalMessageId(),
         role: 'assistant',
         content: replyText,
         response_time_ms: elapsedMs,
@@ -703,12 +809,13 @@ export default function LectureScribeNotebook({
         ...(data.model_used ? { model_used: data.model_used } : {}),
         ...(actions.length > 0 ? { actions } : {})
       };
-      const nextWithReply = [...nextWithUser, assistantMsg];
+      const nextWithReply = [...priorHistory, resolvedUserEntry, assistantMsg];
       aiMessagesRef.current = nextWithReply;
       setAiMessages(nextWithReply);
       await persistNotebookState({ chat_history: nextWithReply });
     } catch (err) {
       const errMsg = {
+        message_id: makeLocalMessageId(),
         role: 'assistant',
         content: `Could not reach AI Assistant (${err.message || 'error'}). Please try again.`
       };
@@ -732,7 +839,19 @@ export default function LectureScribeNotebook({
     if (userIdx < 0) return;
     const targetPrompt = String(list[userIdx]?.content || '').trim();
     if (!targetPrompt) return;
-    handleSendAiPrompt(targetPrompt, { baseHistory: list.slice(0, userIdx) });
+    handleSendAiPrompt(targetPrompt, { baseHistory: list.slice(0, userIdx), replaceHistory: true });
+  };
+
+  const markChatActionsApplied = (msgIdx, indicesList) => {
+    const nextList = (aiMessagesRef.current || []).map((m, i) => {
+      if (i !== msgIdx) return m;
+      const existing = Array.isArray(m.applied_action_indices) ? m.applied_action_indices : [];
+      const merged = Array.from(new Set([...existing, ...indicesList]));
+      return { ...m, applied_action_indices: merged };
+    });
+    aiMessagesRef.current = nextList;
+    setAiMessages(nextList);
+    persistNotebookState({ chat_history: nextList });
   };
 
   const handleApplyChatAction = (action, actionKey, runAfter = false) => {
@@ -755,6 +874,12 @@ export default function LectureScribeNotebook({
       }
     }
     setAppliedActions((prev) => ({ ...prev, [actionKey]: true }));
+    const [mStr, aStr] = String(actionKey).split('-');
+    const mIdx = Number(mStr);
+    const aIdx = Number(aStr);
+    if (Number.isInteger(mIdx) && Number.isInteger(aIdx)) {
+      markChatActionsApplied(mIdx, [aIdx]);
+    }
   };
 
   const handleApplyAllChatActions = async (actionsList, msgIdx, runAfter = false) => {
@@ -771,6 +896,7 @@ export default function LectureScribeNotebook({
       });
       return updated;
     });
+    markChatActionsApplied(msgIdx, actionsList.map((_, aIdx) => aIdx));
   };
 
   const handleStartResizeAiPanel = (e) => {
@@ -779,12 +905,12 @@ export default function LectureScribeNotebook({
     const startW = aiPanelWidth;
     const onMove = (moveEvt) => {
       const delta = startX - moveEvt.clientX;
-      const clamped = Math.max(360, Math.min(780, startW + delta));
+      const clamped = Math.max(400, Math.min(920, startW + delta));
       setAiPanelWidth(clamped);
     };
     const onUp = (upEvt) => {
       const delta = startX - upEvt.clientX;
-      const clamped = Math.max(360, Math.min(780, startW + delta));
+      const clamped = Math.max(400, Math.min(920, startW + delta));
       try {
         localStorage.setItem('lecturescribe_nb_ai_width', String(Math.round(clamped)));
       } catch {}
@@ -1197,6 +1323,16 @@ export default function LectureScribeNotebook({
           >
             {generatingReport ? 'Generating Report…' : 'Generate Report'}
           </Button>
+          <Button
+            size="small"
+            disabled={styleCheckLoading || !sessionId}
+            startIcon={styleCheckLoading ? <CircularProgress size={13} sx={{ color: '#81c995' }} /> : <ShieldCheck size={13} color="#81c995" />}
+            onClick={handleOpenStyleCheck}
+            aria-label="Check AI Style Score"
+            sx={{ textTransform: 'none', fontSize: '0.78rem', fontWeight: 600, color: '#81c995', px: 1.2, '&:hover': { bgcolor: 'rgba(129, 201, 149, 0.12)' } }}
+          >
+            {styleCheckLoading ? 'Checking…' : 'AI Style Check'}
+          </Button>
         </Box>
 
         <Chip
@@ -1451,7 +1587,7 @@ export default function LectureScribeNotebook({
               data-testid="colab-ai-assistant-panel"
               sx={{
                 width: { xs: '100%', md: `${aiPanelWidth}px` },
-                maxWidth: { xs: '100%', md: '55vw' },
+                maxWidth: { xs: '100%', md: '62vw' },
                 bgcolor: '#202124',
                 border: '1px solid #2d2f31',
                 borderRadius: '12px',
@@ -1583,37 +1719,144 @@ export default function LectureScribeNotebook({
                     <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
                       {sanitizeMarkdownMath(msg.content)}
                     </ReactMarkdown>
-                    {!aiSending && (
-                      (msg.role === 'user' && idx === aiMessages.length - 1) ||
-                      (msg.role !== 'user' && (idx === aiMessages.length - 1 || String(msg.content || '').startsWith('Could not reach AI Assistant')))
-                    ) && (
-                      <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 0.75 }}>
+                    {msg.role === 'user' ? (() => {
+                      const msgId = msg.message_id || `#${idx + 1}`;
+                      const idKey = `id-${idx}`;
+                      const bodyKey = `body-${idx}`;
+                      return (
+                        <Box
+                          sx={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 1,
+                            mt: 0.75,
+                            pt: 0.5,
+                            borderTop: '1px solid rgba(148, 163, 184, 0.16)'
+                          }}
+                        >
+                          <Tooltip title={copiedChatKey === idKey ? 'Copied ID' : 'Copy message ID'}>
+                            <Button
+                              size="small"
+                              onClick={() => handleCopyChatText(msgId, idKey)}
+                              aria-label={`Copy message ID ${msgId}`}
+                              sx={{
+                                textTransform: 'none',
+                                fontFamily: 'monospace',
+                                fontSize: '0.68rem',
+                                py: 0.1,
+                                px: 0.65,
+                                minWidth: 0,
+                                color: copiedChatKey === idKey ? '#81c995' : '#9aa0a6',
+                                bgcolor: 'rgba(148, 163, 184, 0.1)',
+                                borderRadius: '6px',
+                                '&:hover': { bgcolor: 'rgba(148, 163, 184, 0.2)', color: '#e8eaed' }
+                              }}
+                            >
+                              {copiedChatKey === idKey ? 'Copied' : msgId}
+                            </Button>
+                          </Tooltip>
+                          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.25 }}>
+                            <Tooltip title={copiedChatKey === bodyKey ? 'Copied' : 'Copy message'}>
+                              <Button
+                                size="small"
+                                startIcon={copiedChatKey === bodyKey ? <Check size={12} /> : <Copy size={12} />}
+                                onClick={() => handleCopyChatText(msg.content, bodyKey)}
+                                aria-label="Copy user message"
+                                sx={{
+                                  textTransform: 'none',
+                                  fontSize: '0.72rem',
+                                  fontWeight: 600,
+                                  py: 0.15,
+                                  px: 0.75,
+                                  minWidth: 0,
+                                  color: copiedChatKey === bodyKey ? '#81c995' : '#9aa0a6',
+                                  '&:hover': { bgcolor: 'rgba(148, 163, 184, 0.12)', color: '#e8eaed' }
+                                }}
+                              >
+                                {copiedChatKey === bodyKey ? 'Copied' : 'Copy'}
+                              </Button>
+                            </Tooltip>
+                            <Tooltip title="Rewind & retry this prompt">
+                              <span>
+                                <Button
+                                  size="small"
+                                  disabled={aiSending}
+                                  startIcon={<RotateCcw size={12} />}
+                                  onClick={() => handleRetryAiMessage(idx)}
+                                  aria-label="Retry AI prompt"
+                                  sx={{
+                                    textTransform: 'none',
+                                    fontSize: '0.72rem',
+                                    fontWeight: 600,
+                                    py: 0.15,
+                                    px: 0.75,
+                                    minWidth: 0,
+                                    color: idx === aiMessages.length - 1 ? '#fbbf24' : '#9aa0a6',
+                                    '&:hover': { bgcolor: 'rgba(148, 163, 184, 0.12)', color: '#e8eaed' }
+                                  }}
+                                >
+                                  Retry
+                                </Button>
+                              </span>
+                            </Tooltip>
+                          </Box>
+                        </Box>
+                      );
+                    })() : (
+                      <Box sx={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 0.25, mt: 0.75 }}>
                         <Button
                           size="small"
-                          startIcon={<RotateCcw size={12} />}
-                          onClick={() => handleRetryAiMessage(idx)}
-                          aria-label="Retry AI prompt"
+                          startIcon={copiedChatKey === `body-${idx}` ? <Check size={12} /> : <Copy size={12} />}
+                          onClick={() => handleCopyChatText(msg.content, `body-${idx}`)}
+                          aria-label="Copy assistant response"
                           sx={{
                             textTransform: 'none',
                             fontSize: '0.72rem',
                             fontWeight: 600,
                             py: 0.15,
-                            px: 0.9,
+                            px: 0.75,
                             minWidth: 0,
-                            color: String(msg.content || '').startsWith('Could not reach AI Assistant') || msg.role === 'user' ? '#fbbf24' : '#9aa0a6',
+                            color: copiedChatKey === `body-${idx}` ? '#81c995' : '#9aa0a6',
                             '&:hover': { bgcolor: 'rgba(148, 163, 184, 0.12)', color: '#e8eaed' }
                           }}
                         >
-                          Retry
+                          {copiedChatKey === `body-${idx}` ? 'Copied' : 'Copy'}
                         </Button>
+                        {!aiSending && (idx === aiMessages.length - 1 || String(msg.content || '').startsWith('Could not reach AI Assistant')) && (
+                          <Button
+                            size="small"
+                            startIcon={<RotateCcw size={12} />}
+                            onClick={() => handleRetryAiMessage(idx)}
+                            aria-label="Retry AI prompt"
+                            sx={{
+                              textTransform: 'none',
+                              fontSize: '0.72rem',
+                              fontWeight: 600,
+                              py: 0.15,
+                              px: 0.9,
+                              minWidth: 0,
+                              color: String(msg.content || '').startsWith('Could not reach AI Assistant') ? '#fbbf24' : '#9aa0a6',
+                              '&:hover': { bgcolor: 'rgba(148, 163, 184, 0.12)', color: '#e8eaed' }
+                            }}
+                          >
+                            Retry
+                          </Button>
+                        )}
                       </Box>
                     )}
-                    {structuredActions.length > 1 && (
+                    {structuredActions.length > 1 && (() => {
+                      const persistedApplied = Array.isArray(msg.applied_action_indices) ? msg.applied_action_indices : [];
+                      const isAllApplied =
+                        Boolean(appliedActions[`${idx}-all`]) ||
+                        structuredActions.every((_, aIdx) => Boolean(appliedActions[`${idx}-${aIdx}`]) || persistedApplied.includes(aIdx));
+                      return (
                       <Box sx={{ display: 'flex', gap: 0.75, flexWrap: 'wrap', mt: 1, mb: 0.5, pb: 0.75, borderBottom: '1px solid #3c4043' }}>
                         <Button
                           size="small"
                           variant="contained"
-                          startIcon={appliedActions[`${idx}-all`] ? <CheckCircle2 size={12} /> : <Plus size={12} />}
+                          disabled={isAllApplied}
+                          startIcon={isAllApplied ? <CheckCircle2 size={12} /> : <Plus size={12} />}
                           onClick={() => handleApplyAllChatActions(structuredActions, idx, false)}
                           aria-label="Insert All AI Cells"
                           sx={{
@@ -1621,16 +1864,18 @@ export default function LectureScribeNotebook({
                             fontSize: '0.73rem',
                             fontWeight: 700,
                             py: 0.3,
-                            bgcolor: appliedActions[`${idx}-all`] ? '#059669' : '#1a73e8',
-                            '&:hover': { bgcolor: appliedActions[`${idx}-all`] ? '#047857' : '#1b66c9' }
+                            bgcolor: isAllApplied ? '#059669' : '#1a73e8',
+                            '&:hover': { bgcolor: isAllApplied ? '#047857' : '#1b66c9' },
+                            '&.Mui-disabled': { bgcolor: 'rgba(5, 150, 105, 0.35)', color: '#a7f3d0' }
                           }}
                         >
-                          {appliedActions[`${idx}-all`] ? `Inserted All (${structuredActions.length})` : `Insert All (${structuredActions.length} cells)`}
+                          {isAllApplied ? `Inserted All (${structuredActions.length})` : `Insert All (${structuredActions.length} cells)`}
                         </Button>
                         {structuredActions.some((a) => a.type !== 'insert_markdown') && (
                           <Button
                             size="small"
                             variant="outlined"
+                            disabled={isAllApplied}
                             startIcon={<Play size={11} />}
                             onClick={() => handleApplyAllChatActions(structuredActions, idx, true)}
                             aria-label="Insert All and Run"
@@ -1648,10 +1893,12 @@ export default function LectureScribeNotebook({
                           </Button>
                         )}
                       </Box>
-                    )}
+                      );
+                    })()}
                     {structuredActions.map((act, aIdx) => {
                       const actionKey = `${idx}-${aIdx}`;
-                      const isApplied = !!appliedActions[actionKey];
+                      const persistedApplied = Array.isArray(msg.applied_action_indices) ? msg.applied_action_indices : [];
+                      const isApplied = Boolean(appliedActions[actionKey]) || Boolean(appliedActions[`${idx}-all`]) || persistedApplied.includes(aIdx);
                       const isReplace = act.type === 'replace_cell' && typeof act.cell_index === 'number';
                       const isMd = act.type === 'insert_markdown';
                       const insertAfter = typeof act.insert_after === 'number' ? act.insert_after : null;
@@ -1710,6 +1957,7 @@ export default function LectureScribeNotebook({
                             <Button
                               size="small"
                               variant="contained"
+                              disabled={isApplied}
                               startIcon={isApplied ? <CheckCircle2 size={12} /> : <Plus size={12} />}
                               onClick={() => handleApplyChatAction(act, actionKey, false)}
                               aria-label="Insert AI Code Cell"
@@ -1719,7 +1967,8 @@ export default function LectureScribeNotebook({
                                 fontWeight: 700,
                                 py: 0.25,
                                 bgcolor: isApplied ? '#059669' : '#1a73e8',
-                                '&:hover': { bgcolor: isApplied ? '#047857' : '#1b66c9' }
+                                '&:hover': { bgcolor: isApplied ? '#047857' : '#1b66c9' },
+                                '&.Mui-disabled': { bgcolor: 'rgba(5, 150, 105, 0.35)', color: '#a7f3d0' }
                               }}
                             >
                               {primaryLabel}
@@ -1728,6 +1977,7 @@ export default function LectureScribeNotebook({
                               <Button
                                 size="small"
                                 variant="outlined"
+                                disabled={isApplied}
                                 startIcon={<Play size={11} />}
                                 onClick={() => handleApplyChatAction(act, actionKey, true)}
                                 aria-label={isReplace ? 'Apply and Run Cell' : 'Insert and Run Cell'}
@@ -1852,7 +2102,7 @@ export default function LectureScribeNotebook({
                         ? 'Agent Run: ON'
                         : agentPreference === false
                           ? 'Agent Run: OFF'
-                          : shouldRunAgentForPrompt(aiInput)
+                          : shouldRunAgentForPrompt(aiInput, editorRef.current?.getWorkspaceFiles?.() || [])
                             ? 'Agent Run: AUTO (Active)'
                             : 'Agent Run: AUTO'
                     }
@@ -1860,9 +2110,9 @@ export default function LectureScribeNotebook({
                       height: 20,
                       fontSize: '0.66rem',
                       fontWeight: 700,
-                      bgcolor: isAgentMode || shouldRunAgentForPrompt(aiInput) ? 'rgba(16, 185, 129, 0.18)' : 'rgba(148, 163, 184, 0.12)',
-                      color: isAgentMode || shouldRunAgentForPrompt(aiInput) ? '#34d399' : '#9aa0a6',
-                      border: `1px solid ${isAgentMode || shouldRunAgentForPrompt(aiInput) ? '#059669' : '#3c4043'}`
+                      bgcolor: isAgentMode || shouldRunAgentForPrompt(aiInput, editorRef.current?.getWorkspaceFiles?.() || []) ? 'rgba(16, 185, 129, 0.18)' : 'rgba(148, 163, 184, 0.12)',
+                      color: isAgentMode || shouldRunAgentForPrompt(aiInput, editorRef.current?.getWorkspaceFiles?.() || []) ? '#34d399' : '#9aa0a6',
+                      border: `1px solid ${isAgentMode || shouldRunAgentForPrompt(aiInput, editorRef.current?.getWorkspaceFiles?.() || []) ? '#059669' : '#3c4043'}`
                     }}
                   />
                   {selectedModel && (
@@ -1903,6 +2153,34 @@ export default function LectureScribeNotebook({
         onRegenerate={() => handleGenerateReport(true)}
         onSaveReport={handleSaveReport}
         onCompileEditedPdf={handleCompileEditedReportPdf}
+      />
+
+      <NotebookStyleCheckModal
+        open={styleModalOpen}
+        loading={styleCheckLoading}
+        fixingKey={styleFixingKey}
+        error={styleCheckError}
+        result={styleCheckResult}
+        onClose={() => setStyleModalOpen(false)}
+        onRecheck={() =>
+          runStyleCheck({
+            cells: editorRef.current?.getCells() || [],
+            includeCourseCritic: true,
+            modelName: selectedModel || undefined
+          })
+        }
+        onJumpToCell={(cellId) => {
+          setStyleModalOpen(false);
+          editorRef.current?.scrollToCell?.(cellId);
+        }}
+        onQuickClean={handleStyleQuickClean}
+        onNaturalizeCell={handleStyleNaturalizeCell}
+        canRevert={canRevertStyleFix}
+        onRevert={handleRevertStyleFix}
+        onRunAndVerify={() => {
+          setStyleModalOpen(false);
+          editorRef.current?.runAll?.();
+        }}
       />
     </Box>
   );

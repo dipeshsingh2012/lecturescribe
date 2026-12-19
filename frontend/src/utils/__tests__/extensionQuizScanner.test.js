@@ -1469,4 +1469,60 @@ describe('Extension LectureScribe Solution Q&A Pairs', () => {
       'Q2: What prevents overfitting?': '(B) Regularization',
     });
   });
+
+  it('extracts MathJax/KaTeX LaTeX cleanly, matches signed math options without confusion, and consolidates dock UI', () => {
+    const html = `
+      <!doctype html>
+      <html><body>
+        <div id="question-100-1" class="que multichoice deferredfeedback">
+          <div class="info"><h3 class="no">Question <span class="qno">1</span></h3></div>
+          <div class="content">
+            <div class="qtext">
+              Find the value of
+              <span class="MathJax_Preview">x</span>
+              <span class="MathJax">x</span>
+              <script type="math/tex">\\lambda_1</script>
+              for
+              <mjx-container><svg><text>A</text></svg><mjx-assistive-mml><math><semantics><annotation encoding="application/x-tex">A = \\begin{bmatrix}-1 & 2\\\\2 & -4\\end{bmatrix}</annotation></semantics></math></mjx-assistive-mml></mjx-container>
+            </div>
+            <div class="answer">
+              <div class="r0"><input type="radio" name="q1" disabled /><span class="answernumber">a. </span><div class="flex-fill">1</div></div>
+              <div class="r1"><input type="radio" name="q1" disabled /><span class="answernumber">b. </span><div class="flex-fill">-1</div></div>
+            </div>
+          </div>
+        </div>
+      </body></html>
+    `;
+    const doc = new window.DOMParser().parseFromString(html, 'text/html');
+    const scanner = loadQuizScannerHelpers();
+
+    // 1. LaTeX extraction preserves TeX without doubling
+    const extracted = scanner.extractQuestionsFromDoc(doc);
+    expect(extracted).toHaveLength(1);
+    const qObj = extracted[0].question;
+    expect(qObj.question).toContain('$\\lambda_1$');
+    expect(qObj.question).toContain('$A = \\begin{bmatrix}-1 & 2\\\\2 & -4\\end{bmatrix}$');
+    expect(qObj.options).toEqual(['1', '-1']);
+
+    // 2. Mount sticky dock, then apply signed math answer "-1" (must highlight r1, NOT r0!)
+    scanner.renderStickyQuizDock(doc, { runtime: { sendMessage: vi.fn() } }, { pageMode: 'review', isReadOnly: true }, null);
+    const applyRes = scanner.applyLectureScribeAnswersToDoc(
+      doc,
+      [{ id: 1, question: qObj.question, answer: '-1', answerIndex: 1, optionLetter: 'B', source: 'AI', reasoning: 'Eigenvalue is -1' }],
+      { markAnswers: false }
+    );
+    expect(applyRes.success).toBe(true);
+    expect(doc.querySelector('.r0').classList.contains('ls-quiz-overlay-highlight')).toBe(false);
+    expect(doc.querySelector('.r1').classList.contains('ls-quiz-overlay-highlight')).toBe(true);
+    expect(doc.querySelector('.ls-quiz-overlay-badge').title).toContain('Eigenvalue is -1');
+
+    // 3. Single consolidated dock (no stacked #ls-quiz-overlay-banner, no bottom-left #ls-quiz-flow-banner)
+    expect(doc.getElementById('ls-quiz-overlay-banner')).toBeNull();
+    scanner.updateStickyDockButtons(doc, { status: 'done', overlayActive: true, requestId: 'ce36ec996327' });
+    const dock = doc.getElementById('ls-quiz-sticky-dock');
+    expect(dock.querySelector('.ls-quiz-dock-brand').textContent).toBe('🎓 1/1');
+    expect(dock.querySelector('[data-ls-dock-mode="reqid"]').textContent).toBe('id:ce36ec996327');
+    scanner.renderFlowBanner(doc, { status: 'running', text: 'Solving 1 question(s)...', advance: false });
+    expect(doc.getElementById('ls-quiz-flow-banner')).toBeNull();
+  });
 });

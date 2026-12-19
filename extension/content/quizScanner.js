@@ -203,12 +203,50 @@
     return null;
   }
 
-  function extractOptionText(optEl) {
-    const clone = optEl.cloneNode(true);
-    clone
-      .querySelectorAll(".answernumber, input, script, style, .sr-only, .visually-hidden, .accesshide, .icon, svg")
-      .forEach((n) => n.remove());
+  function extractRichMathText(rootEl, { stripOptionChrome = false } = {}) {
+    if (!rootEl) return "";
+    const clone = rootEl.cloneNode(true);
+    const docRef = rootEl.ownerDocument || (typeof document !== "undefined" ? document : null);
+
+    // 1. Preserve MathJax v2 raw LaTeX stored inside <script type="math/tex"> before removing scripts
+    clone.querySelectorAll('script[type^="math/tex"]').forEach((sc) => {
+      const tex = cleanText(sc.textContent);
+      const replacement = docRef ? docRef.createTextNode(tex ? ` $${tex}$ ` : "") : null;
+      if (replacement && sc.parentNode) {
+        const prev = sc.previousElementSibling;
+        if (prev && (prev.classList?.contains("MathJax") || prev.classList?.contains("MathJax_Preview") || prev.classList?.contains("MathJax_SVG"))) {
+          prev.remove();
+        }
+        sc.parentNode.replaceChild(replacement, sc);
+      } else {
+        sc.remove();
+      }
+    });
+
+    // 2. Preserve MathJax v3 (<mjx-container>) and KaTeX (.katex) LaTeX annotations cleanly without doubling
+    clone.querySelectorAll("mjx-container, .katex").forEach((mathEl) => {
+      const ann = mathEl.querySelector('annotation[encoding="application/x-tex"], annotation');
+      const tex = cleanText(ann?.textContent);
+      if (tex && docRef && mathEl.parentNode) {
+        mathEl.parentNode.replaceChild(docRef.createTextNode(` $${tex}$ `), mathEl);
+        return;
+      }
+      // Fallback when no TeX annotation exists: keep only assistive MathML or rendered text, not both
+      const assistive = mathEl.querySelector("mjx-assistive-mml, .katex-mathml");
+      if (assistive && docRef && mathEl.parentNode) {
+        mathEl.parentNode.replaceChild(docRef.createTextNode(` ${cleanText(assistive.textContent)} `), mathEl);
+      }
+    });
+
+    const removeSelector = stripOptionChrome
+      ? ".answernumber, input, script, style, .sr-only, .visually-hidden, .accesshide, .icon, svg, .MathJax_Preview"
+      : "script, style, .sr-only, .visually-hidden, .accesshide, .MathJax_Preview";
+    clone.querySelectorAll(removeSelector).forEach((n) => n.remove());
     return cleanText(clone.textContent);
+  }
+
+  function extractOptionText(optEl) {
+    return extractRichMathText(optEl, { stripOptionChrome: true });
   }
 
   function findOptionNodes(qEl) {
@@ -222,7 +260,7 @@
   }
 
   function extractSingleQuestion(qEl, fallbackIdx) {
-    const qtext = cleanText(qEl.querySelector(".qtext")?.textContent);
+    const qtext = extractRichMathText(qEl.querySelector(".qtext"));
     if (!qtext) return null;
     const optNodes = findOptionNodes(qEl);
     const parsedOpts = [];
@@ -541,7 +579,7 @@
       e.stopPropagation();
       triggerRemoveOverlay(doc);
     });
-    badge.title = pair.answer || "";
+    badge.title = pair.reasoning ? String(pair.reasoning) : (pair.answer || "");
     badge.appendChild(textSpan);
     badge.appendChild(removeBtn);
     targetOpt.appendChild(badge);
@@ -549,6 +587,20 @@
 
   function renderFloatingOverlayBanner(doc, stats) {
     if (!doc?.body) return;
+    // When the sticky dock is already mounted, fold count + Next + Remove into it
+    // instead of stacking a second duplicate overlay bar above the dock.
+    const existingDock = doc.getElementById("ls-quiz-sticky-dock");
+    if (existingDock) {
+      doc.getElementById("ls-quiz-overlay-banner")?.remove();
+      const count = stats.mode === "overlay" ? stats.overlayCount : stats.appliedCount;
+      updateStickyDockButtons(doc, {
+        ...(dockFlowState || {}),
+        status: "done",
+        overlayActive: true,
+        overlayLabel: `🎓 ${count}/${stats.visibleQuestions}`,
+      });
+      return;
+    }
     const banner = doc.createElement("div");
     banner.id = "ls-quiz-overlay-banner";
     banner.className = "ls-quiz-overlay-banner";
@@ -588,13 +640,25 @@
   }
 
   function findMatchingOptionForPair(optNodes, pair) {
-    const targetNorm = normCompare(pair.answer);
-    const byText = targetNorm ? optNodes.find((el) => normCompare(extractOptionText(el)) === targetNorm) : null;
-    if (byText) return byText;
+    const targetClean = cleanText(pair.answer).toLowerCase();
+    // 1. Exact sign-preserving match first (prevents "-1" matching "1" or "x - y" matching "x + y")
+    if (targetClean) {
+      const byExact = optNodes.find((el) => cleanText(extractOptionText(el)).toLowerCase() === targetClean);
+      if (byExact) return byExact;
+    }
+    // 2. When exact text didn't match, only use sign-stripping normCompare if no math sign/operator ambiguity
+    const hasMathOperator = /[+\-=<>±≠≤≥]/.test(targetClean);
+    if (!hasMathOperator) {
+      const targetNorm = normCompare(pair.answer);
+      const byText = targetNorm ? optNodes.find((el) => normCompare(extractOptionText(el)) === targetNorm) : null;
+      if (byText) return byText;
+    }
+    // 3. Index fallback (authoritative for live single-page quick-solve)
     if (Number.isInteger(pair.answerIndex) && optNodes[pair.answerIndex]) {
       return optNodes[pair.answerIndex];
     }
-    return null;
+    const targetNorm = normCompare(pair.answer);
+    return targetNorm ? (optNodes.find((el) => normCompare(extractOptionText(el)) === targetNorm) || null) : null;
   }
 
   function indexQaPairs(qaPairs) {
@@ -678,6 +742,14 @@
   function renderFlowBanner(doc, state) {
     doc?.getElementById?.("ls-quiz-flow-banner")?.remove();
     if (!doc?.body || !state) return;
+    const hasDock = Boolean(doc.getElementById("ls-quiz-sticky-dock"));
+    // Suppress redundant bottom-left toast when the sticky dock already shows status (keep only errors or multi-page Stop).
+    if (hasDock && state.status !== "error" && !(state.status === "running" && state.advance)) {
+      return;
+    }
+    if (state.status === "done" && doc.getElementById("ls-quiz-overlay-banner")) {
+      return;
+    }
     const dismissKey = "ls_flow_dismissed";
     let dismissed = "";
     try { dismissed = String(window.sessionStorage.getItem(dismissKey) || ""); } catch (_) {}
@@ -720,15 +792,40 @@
   function updateStickyDockButtons(doc, state) {
     const dock = doc?.getElementById?.("ls-quiz-sticky-dock");
     if (!dock) return;
-    dockFlowState = state || null;
-    const isRunning = state?.status === "running";
-    const activeMode = isRunning ? (state.flowMode || null) : null;
-    const isOverlay = Boolean(state?.overlayActive);
+    const prevState = dockFlowState;
+    const mergedState = state
+      ? {
+          ...state,
+          overlayLabel: state.overlayLabel || (state.overlayActive ? prevState?.overlayLabel : ""),
+          requestId: state.requestId || (state.overlayActive ? prevState?.requestId : ""),
+        }
+      : null;
+    dockFlowState = mergedState;
+    const isRunning = mergedState?.status === "running";
+    const activeMode = isRunning ? (mergedState.flowMode || null) : null;
+    const isOverlay = Boolean(mergedState?.overlayActive);
+    const brand = dock.querySelector(".ls-quiz-dock-brand");
+    const idBtn = dock.querySelector('[data-ls-dock-mode="reqid"]');
     const markBtn = dock.querySelector('[data-ls-dock-mode="mark"]');
+    const nextBtn = dock.querySelector('[data-ls-dock-mode="next"]');
     const hintBtn = dock.querySelector('[data-ls-dock-mode="hint"]');
+    const reqId = String(mergedState?.requestId || "").trim();
+    if (brand) {
+      brand.textContent = isOverlay && mergedState?.overlayLabel ? mergedState.overlayLabel : "🎓 LectureScribe";
+    }
+    if (idBtn) {
+      idBtn.dataset.lsReqId = reqId;
+      idBtn.style.display = reqId ? "" : "none";
+      idBtn.textContent = reqId ? `id:${reqId}` : "";
+      idBtn.title = reqId ? `Copy solve session ID (${reqId})` : "";
+    }
     if (markBtn) {
       markBtn.disabled = isRunning;
+      markBtn.style.display = isOverlay ? "none" : "";
       markBtn.textContent = isRunning && (!activeMode || activeMode === "mark") ? "⏳ Working..." : "⚡ Solve & Mark";
+    }
+    if (nextBtn) {
+      nextBtn.style.display = isOverlay ? "" : "none";
     }
     if (hintBtn) {
       hintBtn.disabled = isRunning;
@@ -760,6 +857,24 @@
       brand.textContent = "🎓 LectureScribe";
       dock.appendChild(brand);
 
+      const idBtn = doc.createElement("button");
+      idBtn.type = "button";
+      idBtn.className = "ls-quiz-overlay-btn";
+      idBtn.dataset.lsDockMode = "reqid";
+      idBtn.style.display = "none";
+      idBtn.style.fontFamily = "monospace";
+      idBtn.style.fontSize = "11px";
+      idBtn.addEventListener("click", () => {
+        const val = idBtn.dataset.lsReqId || "";
+        if (!val) return;
+        try { navigator?.clipboard?.writeText?.(val); } catch (_) {}
+        idBtn.textContent = "Copied ID";
+        setTimeout(() => {
+          if (idBtn.dataset.lsReqId === val) idBtn.textContent = `id:${val}`;
+        }, 1400);
+      });
+      dock.appendChild(idBtn);
+
       const triggerMode = (mode) => {
         if (mode === "hint" && dockFlowState?.overlayActive) {
           triggerRemoveOverlay(doc);
@@ -784,6 +899,22 @@
         markBtn.addEventListener("click", () => triggerMode("mark"));
         dock.appendChild(markBtn);
       }
+
+      let dockNavIndex = 0;
+      const nextBtn = doc.createElement("button");
+      nextBtn.type = "button";
+      nextBtn.className = "ls-quiz-overlay-btn";
+      nextBtn.dataset.lsDockMode = "next";
+      nextBtn.textContent = "Next";
+      nextBtn.style.display = "none";
+      nextBtn.addEventListener("click", () => {
+        const highlights = Array.from(doc.querySelectorAll(".ls-quiz-overlay-highlight"));
+        if (!highlights.length) return;
+        const target = highlights[dockNavIndex % highlights.length];
+        dockNavIndex = (dockNavIndex + 1) % highlights.length;
+        try { target?.scrollIntoView?.({ behavior: "smooth", block: "center" }); } catch (_) {}
+      });
+      dock.appendChild(nextBtn);
 
       const hintBtn = doc.createElement("button");
       hintBtn.type = "button";
@@ -964,6 +1095,9 @@
     detectPageEditability,
     clearLectureScribeOverlay,
     applyLectureScribeAnswersToDoc,
+    renderStickyQuizDock,
+    updateStickyDockButtons,
+    renderFlowBanner,
   };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = globalThis.__LectureScribeQuizHelpers;

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, wait as futures
 from datetime import UTC, datetime
 import json
 import logging
+import re
 import time
 from typing import Any, Iterator
 import uuid
@@ -194,7 +195,7 @@ def _build_solver_prompts(
             "- id (integer matching question id)\n"
             "- predicted_index (0-based integer index into options)\n"
             "- confidence ('high' | 'medium' | 'low')\n"
-            "- reasoning (1 short phrase, <= 15 words)\n"
+            "- reasoning (1 short phrase, <= 15 words, plain text with NO raw LaTeX backslashes so JSON stays valid)\n"
             "- citations (empty list [])"
         )
     else:
@@ -310,6 +311,40 @@ def _parse_and_validate_batch_response(
     return validated
 
 
+_MATH_QUESTION_RE = re.compile(
+    r"(\$|\\begin|\\frac|\\mathbb|\\lambda|\\sum|\\int|\\sqrt|\\cdot|\\times|"
+    r"\b(?:eigenvalue|eigenvector|null\s*space|rank|span|subspace|matrix|matrices|determinant|"
+    r"linearly\s+(?:in)?dependent|integral|derivative|probability|variance|p-value|hypothesis|z-test|t-test)\b|"
+    r"[∀∃∈∉⊂⊆∪∩∑∫√≤≥≠≈±×÷λσμπαβθ])",
+    re.IGNORECASE,
+)
+QUICK_SOLVE_BATCH_SIZE = 5
+QUICK_SOLVE_MAX_WORKERS = 4
+THINKING_HEDGE_DELAY_SEC = 4.5
+
+
+def _batch_has_math_content(batch_questions: list[dict[str, Any]]) -> bool:
+    """Return True when any question or option in the batch contains math/LaTeX/quantitative notation."""
+    for q in batch_questions:
+        if _MATH_QUESTION_RE.search(str(q.get("question") or "")):
+            return True
+        for opt in (q.get("options") or []):
+            if _MATH_QUESTION_RE.search(str(opt or "")):
+                return True
+    return False
+
+
+def _resolve_quick_solve_budgets(batch_questions: list[dict[str, Any]], is_chunked: bool = False) -> tuple[int, int]:
+    """Return (thinking_budget, max_tokens) tuned for 1-2q happy path vs multi-question batches."""
+    is_math = _batch_has_math_content(batch_questions)
+    count = len(batch_questions)
+    if count <= 2 and not is_chunked:
+        return (1024 if is_math else 512), 1536
+    thinking = 1536 if is_math else 768
+    max_tok = 3072 if is_chunked else 2560
+    return thinking, max_tok
+
+
 def _solve_question_batch(
     course_name: str,
     quiz_title: str,
@@ -320,6 +355,8 @@ def _solve_question_batch(
     user_email: str,
     request_id: str,
     concise: bool = False,
+    thinking_budget_override: int | None = None,
+    max_tokens_override: int | None = None,
 ) -> tuple[dict[int, dict[str, Any]], str]:
     """Invoke llm_router.invoke_chat for a batch and validate predictions."""
     sys_prompt, usr_prompt = _build_solver_prompts(course_name, quiz_title, batch_questions, context_str, concise=concise)
@@ -335,14 +372,21 @@ def _solve_question_batch(
             raise ValueError("LLM returned zero valid question solutions.")
         return parsed
 
+    eff_max_tokens = (
+        max_tokens_override
+        if max_tokens_override is not None
+        else (512 if (concise and len(batch_questions) == 1) else (2048 if concise else 4096))
+    )
+    eff_thinking = thinking_budget_override if thinking_budget_override is not None else (0 if concise else None)
+
     result = llm_router.invoke_chat(
         TaskType.QUIZ,
         sys_prompt,
         usr_prompt,
         json_mode=True,
         temperature=0.15,
-        max_tokens=512 if (concise and len(batch_questions) == 1) else (2048 if concise else 4096),
-        thinking_budget=0 if concise else None,
+        max_tokens=eff_max_tokens,
+        thinking_budget=eff_thinking,
         preferred_model=preferred_model,
         validate_and_parse=_validate,
         log_prefix="[QuizSolver]",
@@ -445,17 +489,40 @@ def _solve_batch_hedged(
     batch_idx: int = 0,
     concise: bool = False,
     hedge_delay_sec: float | None = None,
+    thinking_budget_override: int | None = None,
+    max_tokens_override: int | None = None,
 ) -> tuple[dict[int, dict[str, Any]], str]:
-    """Shard across top healthy providers and race (0s) or hedge (1.5s) across providers."""
+    """Shard across top healthy providers and race (0s) or hedge (1.5s / 4.5s when thinking) across providers."""
     est_tokens = max(250, (len(ctx_str) + sum(len(str(q.get("question") or "")) for q in batch)) // 4 + 300)
-    race_pair = [] if req.preferred_model else llm_router.get_quiz_race_pair(est_tokens=est_tokens)
+    is_math = _batch_has_math_content(batch)
+    if req.preferred_model:
+        race_pair = []
+    else:
+        try:
+            race_pair = llm_router.get_quiz_race_pair(est_tokens=est_tokens, exclude_lite=is_math)
+        except TypeError:
+            race_pair = llm_router.get_quiz_race_pair(est_tokens=est_tokens)
     if len(race_pair) < 2:
         return _solve_question_batch(
-            course_name, quiz_title, batch, ctx_str, fallback_cits, req.preferred_model, actor_email, request_id, concise=concise
+            course_name, quiz_title, batch, ctx_str, fallback_cits, req.preferred_model, actor_email, request_id,
+            concise=concise, thinking_budget_override=thinking_budget_override, max_tokens_override=max_tokens_override,
         )
-    primary, backup = race_pair[batch_idx % 2], race_pair[(batch_idx + 1) % 2]
-    delay = HEDGE_DELAY_SEC if hedge_delay_sec is None else max(0.0, float(hedge_delay_sec))
-    call = lambda m: _solve_question_batch(course_name, quiz_title, batch, ctx_str, fallback_cits, m, actor_email, request_id, concise=concise)
+    non_lite = [m for m in race_pair if "flash-lite" not in str(m).lower()]
+    if is_math and non_lite and len(non_lite) < len(race_pair):
+        # Never shard flash-lite as primary on math/LaTeX batches; keep it strictly as fallback.
+        primary = non_lite[0]
+        backup = next(m for m in race_pair if m != primary)
+    else:
+        primary, backup = race_pair[batch_idx % 2], race_pair[(batch_idx + 1) % 2]
+    thinking_active = thinking_budget_override is not None and thinking_budget_override > 0
+    default_delay = THINKING_HEDGE_DELAY_SEC if thinking_active else HEDGE_DELAY_SEC
+    delay = default_delay if hedge_delay_sec is None else max(0.0, float(hedge_delay_sec))
+    if is_math and "flash-lite" in str(backup).lower() and thinking_active:
+        delay = max(delay, THINKING_HEDGE_DELAY_SEC)
+    call = lambda m: _solve_question_batch(
+        course_name, quiz_title, batch, ctx_str, fallback_cits, m, actor_email, request_id,
+        concise=concise, thinking_budget_override=thinking_budget_override, max_tokens_override=max_tokens_override,
+    )
     pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="quiz-hedge")
     try:
         f_primary = pool.submit(call, primary)
@@ -713,13 +780,39 @@ def quick_solve_ephemeral_questions(
     logger.info("[QuizSolver] state=quick_solve_start request_id=%s course=%s user=%s q_count=%s", req_id, course_name, actor_email, len(batch))
     solved_map: dict[int, dict[str, Any]] = {}
     model_used = ""
-    try:
-        solved_map, model_used = _solve_batch_hedged(
-            course_name, quiz_title, batch, "", [], solve_opts, actor_email, req_id,
-            batch_idx=0, concise=True, hedge_delay_sec=0.0 if len(batch) <= 2 else None,
-        )
-    except Exception as exc:
-        logger.warning("[QuizSolver] state=quick_solve_pass1_failed request_id=%s error=%s", req_id, exc)
+    if len(batch) <= 6:
+        tb, mt = _resolve_quick_solve_budgets(batch, is_chunked=False)
+        is_math_batch = _batch_has_math_content(batch)
+        try:
+            solved_map, model_used = _solve_batch_hedged(
+                course_name, quiz_title, batch, "", [], solve_opts, actor_email, req_id,
+                batch_idx=0, concise=True,
+                hedge_delay_sec=(0.0 if (len(batch) <= 2 and not is_math_batch) else None),
+                thinking_budget_override=tb, max_tokens_override=mt,
+            )
+        except Exception as exc:
+            logger.warning("[QuizSolver] state=quick_solve_pass1_failed request_id=%s error=%s", req_id, exc)
+    else:
+        chunks = [batch[i : i + QUICK_SOLVE_BATCH_SIZE] for i in range(0, len(batch), QUICK_SOLVE_BATCH_SIZE)]
+        logger.info("[QuizSolver] state=quick_solve_chunked request_id=%s chunks=%s total_q=%s", req_id, len(chunks), len(batch))
+
+        def _run_chunk(c_idx: int, chunk: list[dict[str, Any]]) -> tuple[dict[int, dict[str, Any]], str]:
+            tb, mt = _resolve_quick_solve_budgets(chunk, is_chunked=True)
+            return _solve_batch_hedged(
+                course_name, quiz_title, chunk, "", [], solve_opts, actor_email, req_id,
+                batch_idx=c_idx, concise=True, thinking_budget_override=tb, max_tokens_override=mt,
+            )
+
+        with ThreadPoolExecutor(max_workers=min(QUICK_SOLVE_MAX_WORKERS, len(chunks)), thread_name_prefix="quiz-qs") as pool:
+            futs = [pool.submit(_run_chunk, idx, ch) for idx, ch in enumerate(chunks)]
+            for fut in as_completed(futs):
+                try:
+                    c_solved, c_model = fut.result()
+                    solved_map.update(c_solved)
+                    if c_model:
+                        model_used = c_model
+                except Exception as exc:
+                    logger.warning("[QuizSolver] state=quick_solve_chunk_failed request_id=%s error=%s", req_id, exc)
 
     used_rag = False
     remaining = [q for q in batch if q["id"] not in solved_map]
@@ -745,6 +838,7 @@ def quick_solve_ephemeral_questions(
     return {
         "status": "success",
         "success": True,
+        "request_id": req_id,
         "model": model_used or "LectureScribe AI",
         "used_rag_fallback": used_rag,
         "elapsed_ms": elapsed_ms,

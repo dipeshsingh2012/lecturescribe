@@ -939,7 +939,7 @@ class LLMRouter:
         composite = (0.55 * smoothed_rate) + (0.30 * speed_score) + (0.15 * conv_fit)
         return (tier, -round(composite, 4), spec.priority)
 
-    def get_quiz_race_pair(self, est_tokens: int = 0) -> List[str]:
+    def get_quiz_race_pair(self, est_tokens: int = 0, exclude_lite: bool = False) -> List[str]:
         """Return up to 2 top healthy QUIZ models, preferring distinct providers for sharding/hedging."""
         candidates = self.get_candidate_models(TaskType.QUIZ, est_tokens=est_tokens)
         if not candidates:
@@ -947,6 +947,10 @@ class LLMRouter:
         telemetry = self._get_quiz_telemetry_snapshot()
         healthy = [c for c in candidates if self._score_quiz_candidate(c, est_tokens, telemetry)[0] == 0]
         pool = healthy or candidates
+        if exclude_lite:
+            non_lite = [c for c in pool if "flash-lite" not in c.name.lower()]
+            if non_lite:
+                pool = non_lite
         primary = pool[0]
         backup = next((c for c in pool[1:] if c.provider != primary.provider), pool[1] if len(pool) > 1 else None)
         return [primary.name, backup.name] if backup else [primary.name]

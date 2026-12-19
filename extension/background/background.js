@@ -370,9 +370,16 @@ async function quickSolveVisibleTabQuestions(tabId, settings, { flowMode = null 
       answer: idx !== null && opts[idx] ? String(opts[idx]).trim() : "",
       source: "AI",
       confidence: String(sol.confidence || ""),
+      reasoning: String(sol.reasoning || "").trim(),
     };
   });
-  return { success: true, qa_pairs: qaPairs, model: data.model || "AI" };
+  const fallbackId = `qs_${Date.now().toString(36)}`;
+  return {
+    success: true,
+    qa_pairs: qaPairs,
+    model: data.model || "AI",
+    request_id: String(data.request_id || fallbackId),
+  };
 }
 
 async function applyEphemeralQaPairsToTab(tabId, qaPairs, { autoSubmit = false, markAnswers = true, advance = false } = {}) {
@@ -489,8 +496,16 @@ async function importSolveAndUpdateLms(explicitTabId, { autoSubmit = false, mark
     ? `Highlighted ${result.overlayCount}/${result.visibleQuestions} solutions (${solved.model})`
     : `Filled ${result.appliedCount}/${result.visibleQuestions} answers (${solved.model})${result.submitted ? " and submitted" : " - review and click Submit"}`;
   const overlayActive = result.mode === "overlay" && !markAnswers;
-  await reportFlowState(explicitTabId, { status: "done", stage: "update", text: doneText, pageUrl: quiz?.pageUrl || "", overlayActive, result });
-  return { ...updateRes, stage: "update", overlayActive };
+  await reportFlowState(explicitTabId, {
+    status: "done",
+    stage: "update",
+    text: doneText,
+    pageUrl: quiz?.pageUrl || "",
+    overlayActive,
+    requestId: solved.request_id || "",
+    result,
+  });
+  return { ...updateRes, stage: "update", overlayActive, request_id: solved.request_id || "" };
 }
 
 async function fetchQuizQaPairsById(quizId, settings) {

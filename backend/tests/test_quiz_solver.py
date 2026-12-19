@@ -637,8 +637,8 @@ def test_extension_quick_solve_is_stateless_and_skips_db_persistence(monkeypatch
         raise AssertionError("quick-solve must never persist to DB")
 
     def _fake_invoke_chat(task_type, sys_p, usr_p, validate_and_parse=None, **kwargs):
-        assert kwargs.get("thinking_budget") == 0
-        assert kwargs.get("max_tokens") == 512
+        assert kwargs.get("thinking_budget") == 1024
+        assert kwargs.get("max_tokens") == 1536
         raw = json.dumps({
             "solutions": [
                 {"id": 1, "predicted_index": 0, "confidence": "high", "reasoning": "Bagging cuts variance", "citations": []}
@@ -715,3 +715,221 @@ def test_extension_quick_solve_falls_back_to_rag_on_pass1_failure(monkeypatch):
     assert body["used_rag_fallback"] is True
     assert len(rag_calls) == 1
     assert body["solutions"][0]["predicted_index"] == 1
+
+
+def test_quick_solve_adaptive_thinking_budget_and_parallel_chunking(monkeypatch):
+    import re as _re
+
+    class _Spec:
+        name = "gemini-3.8-flash"
+
+    calls = []
+
+    def _fake_invoke_chat(task_type, sys_p, usr_p, validate_and_parse=None, **kwargs):
+        calls.append({"thinking_budget": kwargs.get("thinking_budget"), "max_tokens": kwargs.get("max_tokens"), "usr_p": usr_p})
+        qids = [int(m) for m in _re.findall(r"Question ID (\d+):", usr_p)]
+        raw = json.dumps({
+            "solutions": [
+                {"id": qid, "predicted_index": 0, "confidence": "high", "reasoning": f"Solved {qid}", "citations": []}
+                for qid in qids
+            ]
+        })
+        return validate_and_parse(raw, _Spec())
+
+    monkeypatch.setattr(quiz_solver_service.llm_router, "get_quiz_race_pair", lambda est_tokens=0: [])
+    monkeypatch.setattr(quiz_solver_service.llm_router, "invoke_chat", _fake_invoke_chat)
+
+    # 1. Single math question gets thinking_budget=1024 and returns request_id
+    r_math = client.post(
+        "/api/extension/quick-solve",
+        json={
+            "course_name": "Linear Algebra",
+            "questions": [{"id": 1, "question": "What are the eigenvalues of $A$?", "options": ["0, -5", "1, 2"]}],
+        },
+        headers=_auth_headers(),
+    )
+    assert r_math.status_code == 200
+    assert r_math.json()["request_id"]
+    assert calls[-1]["thinking_budget"] == 1024
+
+    # 2. Single conceptual question gets thinking_budget=512
+    r_concept = client.post(
+        "/api/extension/quick-solve",
+        json={
+            "course_name": "ML",
+            "questions": [{"id": 1, "question": "Which protocol encrypts HTTP?", "options": ["TLS", "FTP"]}],
+        },
+        headers=_auth_headers(),
+    )
+    assert r_concept.status_code == 200
+    assert calls[-1]["thinking_budget"] == 512
+
+    # 3. 12-question page splits into 3 parallel chunks of (5, 5, 2)
+    calls.clear()
+    bulk_qs = [
+        {"id": i, "question": f"Compute rank of matrix {i} with $\\lambda$", "options": ["1", "2"]}
+        for i in range(1, 13)
+    ]
+    r_bulk = client.post(
+        "/api/extension/quick-solve",
+        json={"course_name": "Linear Algebra", "questions": bulk_qs},
+        headers=_auth_headers(),
+    )
+    assert r_bulk.status_code == 200
+    assert len(r_bulk.json()["solutions"]) == 12
+    assert len(calls) == 3
+    assert all(c["thinking_budget"] == 1536 for c in calls)
+
+
+def test_math_batch_prefers_reasoning_model_over_flash_lite_and_uses_thinking_hedge_delay(monkeypatch):
+    seen_models = []
+    seen_timeouts = []
+
+    def _fake_solve_batch(course_name, quiz_title, batch, ctx_str, fallback_cits, preferred_model, actor_email, req_id, **kw):
+        seen_models.append(preferred_model)
+        return ({int(q["id"]): {"predicted_index": 0, "confidence": "high", "reasoning": "ok", "citations": []} for q in batch}, preferred_model or "mock")
+
+    orig_wait = quiz_solver_service.futures_wait
+
+    def _spy_wait(fs, timeout=None):
+        seen_timeouts.append(timeout)
+        return orig_wait(fs, timeout=timeout)
+
+    monkeypatch.setattr(quiz_solver_service, "_solve_question_batch", _fake_solve_batch)
+    monkeypatch.setattr(quiz_solver_service, "futures_wait", _spy_wait)
+    monkeypatch.setattr(
+        quiz_solver_service.llm_router,
+        "get_quiz_race_pair",
+        lambda est_tokens=0: ["gemini-flash-lite-latest", "openai/gpt-oss-120b"],
+    )
+
+    math_batch = [{"id": 6, "question": "Find the eigenvalues of matrix $A$.", "options": ["0, -5", "1, 2"]}]
+    solved, model_used = quiz_solver_service._solve_batch_hedged(
+        "Linear Algebra",
+        "Quiz 1",
+        math_batch,
+        "",
+        [],
+        quiz_solver_service.SolveQuizRequest(),
+        "student1@iiitdwd.ac.in",
+        "req_math_hedge",
+        batch_idx=0,
+        concise=True,
+        hedge_delay_sec=None,
+        thinking_budget_override=1024,
+        max_tokens_override=1536,
+    )
+    assert solved[6]["predicted_index"] == 0
+    assert model_used == "openai/gpt-oss-120b"
+    assert seen_models == ["openai/gpt-oss-120b"]
+    assert seen_timeouts == [quiz_solver_service.THINKING_HEDGE_DELAY_SEC]
+
+
+def test_quick_solve_single_page_and_20q_bulk_sharding_with_non_lite_pair(monkeypatch):
+    import re as _re
+    from backend.llm_router import LLMRouter, ModelSpec
+
+    # 1. Verify LLMRouter.get_quiz_race_pair(exclude_lite=True) skips flash-lite and pairs distinct providers
+    router = LLMRouter()
+    monkeypatch.setattr(router, "_get_quiz_telemetry_snapshot", lambda: {})
+    monkeypatch.setattr(
+        router,
+        "get_candidate_models",
+        lambda task_type, est_tokens=0: [
+            ModelSpec(name="gemini-flash-lite-latest", provider="gemini", context_window=1048576, tpm_limit=1000000),
+            ModelSpec(name="openai/gpt-oss-120b", provider="groq", context_window=131072, tpm_limit=8000),
+            ModelSpec(name="gemini-3-flash-preview", provider="gemini", context_window=1048576, tpm_limit=1000000),
+        ],
+    )
+    pair_normal = router.get_quiz_race_pair(est_tokens=600, exclude_lite=False)
+    pair_math = router.get_quiz_race_pair(est_tokens=600, exclude_lite=True)
+    assert pair_normal == ["gemini-flash-lite-latest", "openai/gpt-oss-120b"]
+    assert pair_math == ["openai/gpt-oss-120b", "gemini-3-flash-preview"]
+
+    # 2. 1-page math happy path (1 question) + 20-question bulk sharding (4 chunks of 5 across 2 non-lite providers)
+    invoked = []
+
+    class _Spec:
+        def __init__(self, name):
+            self.name = name
+
+    def _fake_invoke_chat(task_type, sys_p, usr_p, validate_and_parse=None, **kwargs):
+        m_name = kwargs.get("preferred_model") or "openai/gpt-oss-120b"
+        qids = [int(m) for m in _re.findall(r"Question ID (\d+):", usr_p)]
+        invoked.append({
+            "model": m_name,
+            "qids": qids,
+            "thinking_budget": kwargs.get("thinking_budget"),
+            "max_tokens": kwargs.get("max_tokens"),
+        })
+        raw = json.dumps({
+            "solutions": [
+                {"id": qid, "predicted_index": 1, "confidence": "high", "reasoning": f"Derived Q{qid}", "citations": []}
+                for qid in qids
+            ]
+        })
+        return validate_and_parse(raw, _Spec(m_name))
+
+    monkeypatch.setattr(
+        quiz_solver_service.llm_router,
+        "get_quiz_race_pair",
+        lambda est_tokens=0, exclude_lite=False: (
+            ["openai/gpt-oss-120b", "gemini-3-flash-preview"]
+            if exclude_lite
+            else ["gemini-flash-lite-latest", "openai/gpt-oss-120b"]
+        ),
+    )
+    monkeypatch.setattr(quiz_solver_service.llm_router, "invoke_chat", _fake_invoke_chat)
+
+    # Scenario A: 1-page happy path (single math question) -> 1 LLM call, thinking_budget=1024, no flash-lite
+    r_one = client.post(
+        "/api/extension/quick-solve",
+        json={
+            "course_name": "Applied Mathematics for Data Science",
+            "quiz_title": "Quiz 1",
+            "questions": [{
+                "id": 7,
+                "question": "What are the eigenvalues of $A = \\begin{bmatrix}-1 & 2\\\\2 & -4\\end{bmatrix}$?",
+                "options": ["$\\lambda = 1, -6$", "$\\lambda = 0, -5$", "$\\lambda = 5, 0$"],
+            }],
+        },
+        headers=_auth_headers(),
+    )
+    assert r_one.status_code == 200
+    assert r_one.json()["request_id"]
+    assert len(invoked) == 1
+    assert invoked[0]["model"] == "openai/gpt-oss-120b"
+    assert invoked[0]["thinking_budget"] == 1024
+    assert invoked[0]["max_tokens"] == 1536
+
+    # Scenario B: Bulk 20-question math page -> 4 parallel chunks of 5, sharded 2 Groq + 2 Gemini Flash, 0 flash-lite
+    invoked.clear()
+    bulk_20 = [
+        {
+            "id": i,
+            "question": f"Linear algebra Q{i}: find $\\dim N(A^T)$ for rank(A) = {i % 5}.",
+            "options": ["$n=8$", "$n=4$", "$n=0$"],
+        }
+        for i in range(1, 21)
+    ]
+    r_bulk = client.post(
+        "/api/extension/quick-solve",
+        json={"course_name": "Applied Mathematics for Data Science", "quiz_title": "Quiz 1", "questions": bulk_20},
+        headers=_auth_headers(),
+    )
+    assert r_bulk.status_code == 200
+    body = r_bulk.json()
+    assert len(body["solutions"]) == 20
+    assert len(invoked) == 4
+    assert sorted(len(c["qids"]) for c in invoked) == [5, 5, 5, 5]
+    assert all(c["thinking_budget"] == 1536 and c["max_tokens"] == 3072 for c in invoked)
+    assert all("flash-lite" not in c["model"] for c in invoked)
+    assert sorted(c["model"] for c in invoked) == [
+        "gemini-3-flash-preview",
+        "gemini-3-flash-preview",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-120b",
+    ]
+
+
+

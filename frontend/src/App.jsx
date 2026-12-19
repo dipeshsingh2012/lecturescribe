@@ -6,6 +6,7 @@ import Snackbar from '@mui/material/Snackbar';
 import Alert from '@mui/material/Alert';
 
 import { useThemeStore, LMS_THEMES, applyThemeCssVariables, createAppMuiTheme } from './store/themeStore';
+import { useNotebookChromeStore, isNotebookUrlActive } from './store/notebookChromeStore';
 import { parsePathRoute, getLectureTabFromPath, getCourseTabFromPath, normalizeCourseSlug, isCalendarPath, isProfilePath } from './utils/routing';
 
 import { useGoogleAuth } from './hooks/useGoogleAuth';
@@ -295,19 +296,14 @@ export default function App() {
     applyThemeCssVariables(currentTheme);
   }, [currentThemeId, currentTheme]);
 
-  const [isNotebookChromeCollapsed, setIsNotebookChromeCollapsed] = useState(false);
+  const isNotebookChromeCollapsed = useNotebookChromeStore((s) => s.isOuterChromeCollapsed);
+  const exitNotebookMode = useNotebookChromeStore((s) => s.exitNotebookMode);
 
   useEffect(() => {
-    const onCollapseEvent = (ev) => {
-      setIsNotebookChromeCollapsed(Boolean(ev?.detail?.collapsed));
-    };
-    window.addEventListener('lecturescribe:notebook-scroll-collapse', onCollapseEvent);
-    return () => window.removeEventListener('lecturescribe:notebook-scroll-collapse', onCollapseEvent);
-  }, []);
-
-  useEffect(() => {
-    setIsNotebookChromeCollapsed(false);
-  }, [currentPath]);
+    if (!isNotebookUrlActive()) {
+      exitNotebookMode();
+    }
+  }, [currentPath, exitNotebookMode]);
 
   const muiTheme = useMemo(() => createAppMuiTheme(currentTheme), [currentTheme]);
 

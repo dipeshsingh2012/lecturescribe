@@ -67,6 +67,7 @@ import useCourseQuiz from '../../hooks/useCourseQuiz';
 import { useCourseTutor } from '../../hooks/useCourseTutor';
 import { useCourseAssignments } from '../../hooks/useCourseAssignments';
 import useCourseSummary from '../../hooks/useCourseSummary';
+import { useNotebookChromeStore } from '../../store/notebookChromeStore';
 import { getCourseQuizIdFromPath, toCanonicalCourseName } from '../../utils/routing';
 
 export const isVideoUrlOrId = (val) => {
@@ -148,30 +149,8 @@ export default function HomeView({
 }) {
   const [isHeaderRenameOpen, setIsHeaderRenameOpen] = React.useState(false);
   const [assignmentsResetSignal, setAssignmentsResetSignal] = React.useState(0);
-  const [isNotebookChromeCollapsed, setIsNotebookChromeCollapsed] = React.useState(false);
-  const [isNotebookActive, setIsNotebookActive] = React.useState(false);
-
-  React.useEffect(() => {
-    const onCollapseEvent = (ev) => {
-      setIsNotebookChromeCollapsed(Boolean(ev?.detail?.collapsed));
-    };
-    const onNotebookActiveEvent = (ev) => {
-      setIsNotebookActive(Boolean(ev?.detail?.active));
-    };
-    window.addEventListener('lecturescribe:notebook-scroll-collapse', onCollapseEvent);
-    window.addEventListener('lecturescribe:notebook-active', onNotebookActiveEvent);
-    return () => {
-      window.removeEventListener('lecturescribe:notebook-scroll-collapse', onCollapseEvent);
-      window.removeEventListener('lecturescribe:notebook-active', onNotebookActiveEvent);
-    };
-  }, []);
-
-  React.useEffect(() => {
-    if (!selectedCourse || courseViewTab !== 'assignments') {
-      setIsNotebookChromeCollapsed(false);
-      setIsNotebookActive(false);
-    }
-  }, [selectedCourse, courseViewTab]);
+  const isNotebookChromeCollapsed = useNotebookChromeStore((s) => s.isOuterChromeCollapsed);
+  const isNotebookActive = useNotebookChromeStore((s) => s.isNotebookActive);
 
   const handleHeaderRename = async (courseId, newName) => {
     if (typeof handleRenameCourse === 'function') {

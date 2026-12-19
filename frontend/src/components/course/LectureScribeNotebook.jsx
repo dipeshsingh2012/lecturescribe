@@ -43,10 +43,12 @@ import { API_BASE } from '../../utils/constants';
 import { normalizeCourseSlug } from '../../utils/routing';
 import { downloadDraftAsIpynb, downloadIpynbObject } from '../../utils/notebookUtils';
 import ColabNotebookEditor from './ColabNotebookEditor';
+import NotebookReportModal from './NotebookReportModal';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
 import { getAuthHeaders } from '../../utils/authHeaders';
 import { sanitizeMarkdownMath } from '../common/MarkdownWithTimestamps';
 import { useNotebookAgentStream } from '../../hooks/useNotebookAgentStream';
+import { useNotebookChromeStore } from '../../store/notebookChromeStore';
 
 const inFlightBlankNotebookRequests = new Map();
 
@@ -67,7 +69,13 @@ export default function LectureScribeNotebook({
   const canvasRef = useRef(null);
   const aiChatListRef = useRef(null);
   const aiChatBottomRef = useRef(null);
-  const [isChromeCollapsed, setIsChromeCollapsed] = useState(true);
+  const aiInputRef = useRef(null);
+  const isChromeCollapsed = useNotebookChromeStore((s) => s.isOuterChromeCollapsed);
+  const isNotebookHeaderCollapsed = useNotebookChromeStore((s) => s.isNotebookHeaderCollapsed);
+  const enterNotebookMode = useNotebookChromeStore((s) => s.enterNotebookMode);
+  const exitNotebookMode = useNotebookChromeStore((s) => s.exitNotebookMode);
+  const toggleOuterHeader = useNotebookChromeStore((s) => s.toggleOuterChrome);
+  const toggleNotebookHeader = useNotebookChromeStore((s) => s.toggleNotebookHeader);
   const [expandedHeight, setExpandedHeight] = useState('calc(100vh - 210px)');
 
   const [sessionId, setSessionId] = useState(initialSessionId);
@@ -82,6 +90,10 @@ export default function LectureScribeNotebook({
   const [downloadingIpynb, setDownloadingIpynb] = useState(false);
   const [importingIpynb, setImportingIpynb] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [reportModalOpen, setReportModalOpen] = useState(false);
+  const [generatingReport, setGeneratingReport] = useState(false);
+  const [reportError, setReportError] = useState(null);
+  const [reportData, setReportData] = useState(null);
   const [runAllState, setRunAllState] = useState({ active: false, currentStep: 0, totalSteps: 0, completedCount: 0 });
   const isCompactViewport = useMediaQuery('(max-width:899px)');
   const [tocOpen, setTocOpen] = useState(false);
@@ -97,6 +109,14 @@ export default function LectureScribeNotebook({
   const aiMessagesRef = useRef(aiMessages);
   aiMessagesRef.current = aiMessages;
   const [aiInput, setAiInput] = useState('');
+  useEffect(() => {
+    const el = aiInputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const nextHeight = Math.min(Math.max(el.scrollHeight, 84), 280);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = el.scrollHeight > 280 ? 'auto' : 'hidden';
+  }, [aiInput]);
   const [aiSending, setAiSending] = useState(false);
   const [selectedModel, setSelectedModel] = useState('');
   const [lastFallbackUsed, setLastFallbackUsed] = useState(false);
@@ -272,6 +292,31 @@ export default function LectureScribeNotebook({
             setDraftMarkdown(data.draft_markdown || '```python\n\n```');
             setNotebookJson(data.notebook_json || null);
             setAiMessages(Array.isArray(data.chat_history) ? data.chat_history : []);
+            if (data.report_markdown) {
+              const figs = {};
+              let execCount = 0;
+              for (const c of data.notebook_json?.cells || []) {
+                if (c?.cell_type !== 'code') continue;
+                const outs = Array.isArray(c.outputs) ? c.outputs : [];
+                if (c.execution_count != null || outs.length > 0) execCount += 1;
+                for (const o of outs) {
+                  const png = o?.data?.['image/png'];
+                  if (typeof png === 'string' && png.trim() && Object.keys(figs).length < 8) {
+                    figs[`fig_${Object.keys(figs).length + 1}`] = png.trim();
+                  }
+                }
+              }
+              setReportData({
+                title: (data.title || 'Assignment_Report').replace(/\.ipynb$/i, ''),
+                report_markdown: data.report_markdown,
+                figures: figs,
+                figures_embedded: Object.keys(figs).length,
+                executed_cells_count: execCount,
+                has_execution_outputs: execCount > 0,
+                pdf_base64: null,
+                pdf_filename: `${(data.title || 'Assignment_Report').replace(/\.ipynb$/i, '')}_Report.pdf`,
+              });
+            }
             if (data.selected_model) setSelectedModel(data.selected_model);
             if (onSessionChange && data.session_id) onSessionChange(data.session_id);
             setLoading(false);
@@ -485,6 +530,88 @@ export default function LectureScribeNotebook({
     }
   };
 
+  const handleGenerateReport = async (forceRegenerate = false) => {
+    setFileMenuAnchor(null);
+    if (!sessionId) return;
+    setReportModalOpen(true);
+    if (!forceRegenerate && reportData?.report_markdown) {
+      setReportError(null);
+      return;
+    }
+    setGeneratingReport(true);
+    setReportError(null);
+    try {
+      const nbObj = editorRef.current?.getNotebookJson?.() || notebookJson;
+      const res = await fetch(
+        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook/generate-report`,
+        {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            title: title.trim() || 'Assignment_Report',
+            author: userName || userEmail || undefined,
+            target_pages: '3-4',
+            include_appendix_a: true,
+            notebook_json: nbObj || undefined,
+          }),
+        }
+      );
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => ({}));
+        throw new Error(errPayload.detail || `Report generation failed (${res.status})`);
+      }
+      const data = await res.json();
+      setReportData(data);
+      setStatusNotice('Academic report generated and ready to download.');
+    } catch (err) {
+      setReportError(err.message || 'Report generation failed.');
+    } finally {
+      setGeneratingReport(false);
+    }
+  };
+
+  const handleSaveReport = async (editedMarkdown) => {
+    if (!sessionId) throw new Error('No active notebook session.');
+    const res = await fetch(
+      `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook/report`,
+      {
+        method: 'PUT',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ report_markdown: editedMarkdown }),
+      }
+    );
+    if (!res.ok) {
+      const errPayload = await res.json().catch(() => ({}));
+      throw new Error(errPayload.detail || `Failed to save report (${res.status})`);
+    }
+    setReportData((prev) => (prev ? { ...prev, report_markdown: editedMarkdown, pdf_base64: null } : prev));
+    setStatusNotice('Saved report changes to database.');
+  };
+
+  const handleCompileEditedReportPdf = async (editedMarkdown, figuresMap) => {
+    if (!sessionId) throw new Error('No active notebook session.');
+    const res = await fetch(
+      `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook/compile-report-pdf`,
+      {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          title: title.trim() || 'Assignment_Report',
+          author: userName || userEmail || undefined,
+          report_markdown: editedMarkdown,
+          figures: figuresMap || undefined,
+        }),
+      }
+    );
+    if (!res.ok) {
+      const errPayload = await res.json().catch(() => ({}));
+      throw new Error(errPayload.detail || `PDF compilation failed (${res.status})`);
+    }
+    const data = await res.json();
+    setReportData((prev) => (prev ? { ...prev, report_markdown: editedMarkdown, pdf_base64: data.pdf_base64, pdf_filename: data.pdf_filename } : prev));
+    return data;
+  };
+
   const extractPythonBlocks = (text = '') => {
     const blocks = [];
     const regex = /```(?:python|py)\s*\n([\s\S]*?)```/gi;
@@ -496,12 +623,12 @@ export default function LectureScribeNotebook({
     return blocks;
   };
 
-  const handleSendAiPrompt = async (overridePrompt = null) => {
+  const handleSendAiPrompt = async (overridePrompt = null, options = {}) => {
     const promptText = (overridePrompt !== null ? overridePrompt : aiInput).trim();
     if (!promptText || !sessionId || aiSending) return;
 
-    const priorHistory = aiMessagesRef.current;
-    setAiInput('');
+    const priorHistory = Array.isArray(options.baseHistory) ? options.baseHistory : aiMessagesRef.current;
+    if (overridePrompt === null) setAiInput('');
     setAiSending(true);
     setErrorMsg(null);
     const nextWithUser = [...priorHistory, { role: 'user', content: promptText }];
@@ -595,6 +722,19 @@ export default function LectureScribeNotebook({
     }
   };
 
+  const handleRetryAiMessage = (msgIdx) => {
+    if (aiSending) return;
+    const list = aiMessagesRef.current || [];
+    let userIdx = msgIdx;
+    while (userIdx >= 0 && list[userIdx]?.role !== 'user') {
+      userIdx -= 1;
+    }
+    if (userIdx < 0) return;
+    const targetPrompt = String(list[userIdx]?.content || '').trim();
+    if (!targetPrompt) return;
+    handleSendAiPrompt(targetPrompt, { baseHistory: list.slice(0, userIdx) });
+  };
+
   const handleApplyChatAction = (action, actionKey, runAfter = false) => {
     if (!action || !editorRef.current) return;
     if (action.type === 'replace_cell' && typeof action.cell_index === 'number') {
@@ -662,22 +802,17 @@ export default function LectureScribeNotebook({
     await persistNotebookState({ chat_history: [] });
   };
 
-  const toggleOuterHeader = () => {
-    setIsChromeCollapsed((prev) => {
-      const next = !prev;
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent('lecturescribe:notebook-scroll-collapse', { detail: { collapsed: next } })
-        );
-      }
-      return next;
-    });
-  };
-
-  // Start in calm full-screen notebook mode (outer headers hidden, no scroll-triggered jumping)
-  // and restore outer headers on unmount. Re-measure expandedHeight whenever toggled open.
+  // Start in calm full-screen headerless notebook mode (outer + notebook headers collapsed)
+  // via shared Zustand store (no event-order races on mount/refresh) and restore on unmount.
   useEffect(() => {
-    let settleTimer = null;
+    enterNotebookMode();
+    return () => {
+      exitNotebookMode();
+    };
+  }, [enterNotebookMode, exitNotebookMode]);
+
+  // Re-measure available height when outer chrome is toggled open or viewport resizes.
+  useEffect(() => {
     const measureExpandedHeight = () => {
       if (!workspaceRef.current || typeof window === 'undefined') return;
       const top = workspaceRef.current.getBoundingClientRect().top;
@@ -686,31 +821,16 @@ export default function LectureScribeNotebook({
         setExpandedHeight(`${available}px`);
       }
     };
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('lecturescribe:notebook-active', { detail: { active: true } }));
-      window.dispatchEvent(new CustomEvent('lecturescribe:notebook-scroll-collapse', { detail: { collapsed: true } }));
+    let settleTimer = null;
+    if (!isChromeCollapsed) {
+      settleTimer = setTimeout(measureExpandedHeight, 260);
     }
-    const handleChromeToggle = (ev) => {
-      const collapsed = Boolean(ev?.detail?.collapsed);
-      if (!collapsed) {
-        if (settleTimer) clearTimeout(settleTimer);
-        settleTimer = setTimeout(measureExpandedHeight, 260);
-      }
-    };
     window.addEventListener('resize', measureExpandedHeight);
-    window.addEventListener('lecturescribe:notebook-scroll-collapse', handleChromeToggle);
     return () => {
       if (settleTimer) clearTimeout(settleTimer);
       window.removeEventListener('resize', measureExpandedHeight);
-      window.removeEventListener('lecturescribe:notebook-scroll-collapse', handleChromeToggle);
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('lecturescribe:notebook-active', { detail: { active: false } }));
-        window.dispatchEvent(
-          new CustomEvent('lecturescribe:notebook-scroll-collapse', { detail: { collapsed: false } })
-        );
-      }
     };
-  }, []);
+  }, [isChromeCollapsed]);
 
   const firstName = (userName || userEmail?.split('@')[0] || 'there').split(/\s+/)[0];
 
@@ -755,6 +875,18 @@ export default function LectureScribeNotebook({
         transition: 'height 0.22s ease'
       }}
     >
+      {/* COLLAPSIBLE NOTEBOOK HEADERS (ROW 1 + ROW 2) */}
+      <Box
+        data-testid="notebook-header-collapse"
+        sx={{
+          maxHeight: isNotebookHeaderCollapsed ? 0 : 180,
+          opacity: isNotebookHeaderCollapsed ? 0 : 1,
+          overflow: 'hidden',
+          pointerEvents: isNotebookHeaderCollapsed ? 'none' : 'auto',
+          flexShrink: 0,
+          transition: 'max-height 0.22s ease, opacity 0.18s ease'
+        }}
+      >
       {/* GOOGLE COLAB DARK TOP BAR (ROW 1: Logo + Filename + Menu Bar + Downloads) */}
       <Box
         sx={{
@@ -843,6 +975,9 @@ export default function LectureScribeNotebook({
                 </MenuItem>
                 <MenuItem onClick={handleExportPdf} disabled={exportingPdf}>
                   <FileText size={14} style={{ marginRight: 8 }} /> Export PDF
+                </MenuItem>
+                <MenuItem onClick={() => handleGenerateReport(false)} disabled={generatingReport || !sessionId}>
+                  <Sparkles size={14} style={{ marginRight: 8, color: '#8ab4f8' }} /> Generate Report (PDF)
                 </MenuItem>
               </Menu>
               <input
@@ -1051,6 +1186,17 @@ export default function LectureScribeNotebook({
           >
             Clear cells
           </Button>
+          <Divider orientation="vertical" flexItem sx={{ borderColor: '#3c4043', height: 18, my: 'auto', mx: 0.5 }} />
+          <Button
+            size="small"
+            disabled={generatingReport || !sessionId}
+            startIcon={generatingReport ? <CircularProgress size={13} sx={{ color: '#8ab4f8' }} /> : <Sparkles size={13} color="#8ab4f8" />}
+            onClick={() => handleGenerateReport(false)}
+            aria-label="Generate Report PDF"
+            sx={{ textTransform: 'none', fontSize: '0.78rem', fontWeight: 600, color: '#8ab4f8', px: 1.2, '&:hover': { bgcolor: 'rgba(138, 180, 248, 0.12)' } }}
+          >
+            {generatingReport ? 'Generating Report…' : 'Generate Report'}
+          </Button>
         </Box>
 
         <Chip
@@ -1066,6 +1212,7 @@ export default function LectureScribeNotebook({
             border: '1px solid #3c4043'
           }}
         />
+      </Box>
       </Box>
 
       {/* MAIN WORKSPACE: LEFT DARK ICON RAIL + ROUNDED NOTEBOOK CARD + ROUNDED GEMINI/AI CARD */}
@@ -1085,6 +1232,34 @@ export default function LectureScribeNotebook({
             flexShrink: 0
           }}
         >
+          <Tooltip title="Back to Assignments" placement="right">
+            <IconButton
+              size="small"
+              onClick={() => {
+                editorRef.current?.flushSave?.();
+                if (onClose) onClose();
+              }}
+              aria-label="Rail Back to Assignments"
+              sx={{ color: '#9aa0a6', '&:hover': { color: '#e8eaed' } }}
+            >
+              <ArrowLeft size={17} />
+            </IconButton>
+          </Tooltip>
+          <Tooltip title={isNotebookHeaderCollapsed ? 'Show notebook headers' : 'Hide notebook headers'} placement="right">
+            <IconButton
+              size="small"
+              onClick={toggleNotebookHeader}
+              aria-label={isNotebookHeaderCollapsed ? 'Show notebook headers' : 'Hide notebook headers'}
+              sx={{
+                color: isNotebookHeaderCollapsed ? '#9aa0a6' : '#8ab4f8',
+                bgcolor: isNotebookHeaderCollapsed ? 'transparent' : 'rgba(138,180,248,0.14)',
+                '&:hover': { color: '#e8eaed', bgcolor: '#2d2f31' }
+              }}
+            >
+              {isNotebookHeaderCollapsed ? <ChevronDown size={17} /> : <ChevronUp size={17} />}
+            </IconButton>
+          </Tooltip>
+          <Divider flexItem sx={{ borderColor: '#2d2f31', mx: 0.75 }} />
           <Tooltip title="Table of contents" placement="right">
             <IconButton
               size="small"
@@ -1123,6 +1298,21 @@ export default function LectureScribeNotebook({
               sx={{ color: '#9aa0a6' }}
             >
               <RotateCcw size={17} />
+            </IconButton>
+          </Tooltip>
+          <Tooltip title={aiOpen ? 'Hide AI Assistant' : 'Show AI Assistant'} placement="right">
+            <IconButton
+              size="small"
+              onClick={() => setAiOpen((v) => !v)}
+              aria-label="Rail AI Assistant"
+              sx={{
+                mt: 'auto',
+                color: aiOpen ? '#8ab4f8' : '#9aa0a6',
+                bgcolor: aiOpen ? 'rgba(138,180,248,0.14)' : 'transparent',
+                '&:hover': { color: '#8ab4f8', bgcolor: 'rgba(138,180,248,0.2)' }
+              }}
+            >
+              <Sparkles size={17} />
             </IconButton>
           </Tooltip>
         </Box>
@@ -1393,6 +1583,31 @@ export default function LectureScribeNotebook({
                     <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
                       {sanitizeMarkdownMath(msg.content)}
                     </ReactMarkdown>
+                    {!aiSending && (
+                      (msg.role === 'user' && idx === aiMessages.length - 1) ||
+                      (msg.role !== 'user' && (idx === aiMessages.length - 1 || String(msg.content || '').startsWith('Could not reach AI Assistant')))
+                    ) && (
+                      <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 0.75 }}>
+                        <Button
+                          size="small"
+                          startIcon={<RotateCcw size={12} />}
+                          onClick={() => handleRetryAiMessage(idx)}
+                          aria-label="Retry AI prompt"
+                          sx={{
+                            textTransform: 'none',
+                            fontSize: '0.72rem',
+                            fontWeight: 600,
+                            py: 0.15,
+                            px: 0.9,
+                            minWidth: 0,
+                            color: String(msg.content || '').startsWith('Could not reach AI Assistant') || msg.role === 'user' ? '#fbbf24' : '#9aa0a6',
+                            '&:hover': { bgcolor: 'rgba(148, 163, 184, 0.12)', color: '#e8eaed' }
+                          }}
+                        >
+                          Retry
+                        </Button>
+                      </Box>
+                    )}
                     {structuredActions.length > 1 && (
                       <Box sx={{ display: 'flex', gap: 0.75, flexWrap: 'wrap', mt: 1, mb: 0.5, pb: 0.75, borderBottom: '1px solid #3c4043' }}>
                         <Button
@@ -1594,9 +1809,10 @@ export default function LectureScribeNotebook({
               }}
             >
               <textarea
+                ref={aiInputRef}
                 aria-label="Ask Colab AI Assistant"
                 placeholder="Paste an assignment or ask what to build, explain, or debug… (Enter to send, Shift+Enter for newline)"
-                rows={3}
+                rows={4}
                 value={aiInput}
                 onChange={(e) => setAiInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -1608,9 +1824,10 @@ export default function LectureScribeNotebook({
                 disabled={aiSending}
                 style={{
                   width: '100%',
-                  minHeight: '64px',
-                  maxHeight: '220px',
+                  minHeight: '84px',
+                  maxHeight: '280px',
                   resize: 'vertical',
+                  overflowY: 'hidden',
                   background: 'transparent',
                   color: '#e8eaed',
                   border: 'none',
@@ -1677,6 +1894,16 @@ export default function LectureScribeNotebook({
           </>
         )}
       </Box>
+      <NotebookReportModal
+        open={reportModalOpen}
+        loading={generatingReport}
+        error={reportError}
+        reportData={reportData}
+        onClose={() => setReportModalOpen(false)}
+        onRegenerate={() => handleGenerateReport(true)}
+        onSaveReport={handleSaveReport}
+        onCompileEditedPdf={handleCompileEditedReportPdf}
+      />
     </Box>
   );
 }

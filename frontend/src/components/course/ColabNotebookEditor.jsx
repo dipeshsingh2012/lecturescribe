@@ -50,6 +50,8 @@ import {
   notebookCellsToMarkdown
 } from '../../utils/notebookUtils';
 import { applyMarkdownPaste } from '../../utils/markdownPaste';
+import { collapseCarriageReturns } from '../../utils/notebookOutputUtils';
+import { CellOutputActionsMenu, CellOutputFullscreenDialog } from './CellOutputToolbar';
 
 function sourceToString(src) {
   if (Array.isArray(src)) return src.join('');
@@ -132,6 +134,16 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
 }, ref) {
   const [cells, setCells] = useState(() => normalizeCells(notebookJson, draftMarkdown));
   const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
+  const [fullscreenOutputIdx, setFullscreenOutputIdx] = useState(() => {
+    try {
+      const raw = new URLSearchParams(window.location.search).get('outputCell');
+      if (raw !== null && raw !== '') {
+        const parsed = Number(raw);
+        if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+      }
+    } catch {}
+    return null;
+  });
   const [activeCellIdx, setActiveCellIdx] = useState(null);
   const [runningCellIdx, setRunningCellIdx] = useState(null);
   const [runningAll, setRunningAll] = useState(false);
@@ -327,6 +339,14 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     commitCells(next, true);
   };
 
+  const handleClearSingleCellOutput = (idx) => {
+    const next = cells.map((c, i) =>
+      i === idx && c.cell_type === 'code' ? { ...c, execution_count: null, outputs: [] } : c
+    );
+    if (fullscreenOutputIdx === idx) setFullscreenOutputIdx(null);
+    commitCells(next, true);
+  };
+
   const handleRequestClearAllCells = () => {
     if (cells.length === 0) return;
     setConfirmClearAllOpen(true);
@@ -433,10 +453,10 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                 }
                 const liveOutputs = [];
                 if (liveStdout) {
-                  liveOutputs.push({ output_type: 'stream', name: 'stdout', text: [liveStdout] });
+                  liveOutputs.push({ output_type: 'stream', name: 'stdout', text: [collapseCarriageReturns(liveStdout)] });
                 }
                 if (liveStderr) {
-                  liveOutputs.push({ output_type: 'stream', name: 'stderr', text: [liveStderr] });
+                  liveOutputs.push({ output_type: 'stream', name: 'stderr', text: [collapseCarriageReturns(liveStderr)] });
                 }
                 setCells((prev) => {
                   const updated = prev.map((c, i) =>
@@ -461,8 +481,8 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
         }
         // Stream ended cleanly without a 'done' frame: do NOT call res.json() on consumed body
         const fallbackOutputs = [];
-        if (liveStdout) fallbackOutputs.push({ output_type: 'stream', name: 'stdout', text: [liveStdout] });
-        if (liveStderr) fallbackOutputs.push({ output_type: 'stream', name: 'stderr', text: [liveStderr] });
+        if (liveStdout) fallbackOutputs.push({ output_type: 'stream', name: 'stdout', text: [collapseCarriageReturns(liveStdout)] });
+        if (liveStderr) fallbackOutputs.push({ output_type: 'stream', name: 'stderr', text: [collapseCarriageReturns(liveStderr)] });
         return applyFinalResult({ outputs: fallbackOutputs, kernel: { state: 'idle' } });
       }
 
@@ -882,7 +902,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     getActiveCellIndex: () => activeCellIdx
   }));
 
-  const renderCellOutputs = (cell, idx) => {
+  const renderCellOutputs = (cell, idx, { hideMenu = false } = {}) => {
     const outputs = cell.outputs || [];
     if (!outputs.length) return null;
 
@@ -891,16 +911,25 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
         data-testid="notebook-cell-outputs"
         sx={{
           bgcolor: '#f8fafc',
-          borderTop: '1px solid #cbd5e1',
+          borderTop: hideMenu ? 'none' : '1px solid #cbd5e1',
           p: 1.5,
           display: 'flex',
           flexDirection: 'column',
           gap: 1
         }}
       >
+        {!hideMenu && (
+          <CellOutputActionsMenu
+            cellIdx={idx}
+            outputs={outputs}
+            onClearOutput={handleClearSingleCellOutput}
+            onOpenFullscreen={(targetIdx) => setFullscreenOutputIdx(targetIdx)}
+          />
+        )}
         {outputs.map((out, oIdx) => {
           if (out.output_type === 'stream') {
-            const text = Array.isArray(out.text) ? out.text.join('') : String(out.text || '');
+            const rawText = Array.isArray(out.text) ? out.text.join('') : String(out.text || '');
+            const text = collapseCarriageReturns(rawText);
             const isStderr = out.name === 'stderr';
             return (
               <Box
@@ -1817,6 +1846,16 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
           </Button>
         </DialogActions>
       </Dialog>
+
+      <CellOutputFullscreenDialog
+        open={fullscreenOutputIdx !== null && Boolean(cells[fullscreenOutputIdx]?.outputs?.length)}
+        cellIdx={fullscreenOutputIdx}
+        onClose={() => setFullscreenOutputIdx(null)}
+      >
+        {fullscreenOutputIdx !== null && cells[fullscreenOutputIdx]
+          ? renderCellOutputs(cells[fullscreenOutputIdx], fullscreenOutputIdx, { hideMenu: true })
+          : null}
+      </CellOutputFullscreenDialog>
     </Box>
   );
 });

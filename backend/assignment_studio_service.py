@@ -827,12 +827,13 @@ def generate_first_draft(
     ws_files_block = ""
     if is_notebook and session_id:
         try:
-            from backend.colab_kernel_service import get_dataset_schema_context
+            from backend.colab_kernel_service import get_dataset_schema_context, rehydrate_session_files_from_gcs
+            rehydrate_session_files_from_gcs(session_id, course_name)
             ds_ctx = get_dataset_schema_context(session_id)
             if ds_ctx:
-                ws_files_block = f"Uploaded Workspace Datasets & Helper Modules:\n{ds_ctx}\n\n"
-        except Exception:
-            pass
+                ws_files_block = f"Uploaded Workspace Files, Datasets & Documents:\n{ds_ctx}\n\n"
+        except Exception as ws_err:
+            logger.warning("[StudioDraft] state=workspace_ctx_failed session_id=%s error=%s", session_id, ws_err)
 
     discussion_summary = _format_working_memory_dialogue(chat_history, recent_window=6)
     format_instruction = (
@@ -1080,12 +1081,13 @@ def studio_chat_turn(
         if knowledge["citations"]:
             citations = knowledge["citations"]
     try:
-        from backend.colab_kernel_service import get_dataset_schema_context
+        from backend.colab_kernel_service import get_dataset_schema_context, rehydrate_session_files_from_gcs
+        rehydrate_session_files_from_gcs(session_id, cname)
         ds_ctx = get_dataset_schema_context(session_id)
         if ds_ctx:
             course_context = f"{ds_ctx}\n\n{course_context}"
-    except Exception:
-        pass
+    except Exception as ws_err:
+        logger.warning("[StudioChat] state=workspace_ctx_failed session_id=%s error=%s", session_id, ws_err)
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     user_msg_obj = {
@@ -2837,6 +2839,7 @@ def colab_cell_assist(
         _detect_kernel_hardware,
         get_dataset_schema_context,
         get_kernel_environment_context,
+        rehydrate_session_files_from_gcs,
     )
     from backend.rubric_spec_service import format_rubric_spec_for_prompt, parse_assignment_rubric_spec
 
@@ -2844,6 +2847,10 @@ def colab_cell_assist(
     if clean_action not in ("fix", "explain", "visualize", "optimize", "generate"):
         clean_action = "fix"
 
+    try:
+        rehydrate_session_files_from_gcs(session_id, course_name)
+    except Exception as rehyd_err:
+        logger.warning("[CellAssist] state=rehydrate_failed session_id=%s error=%s", session_id, rehyd_err)
     ds_ctx = get_dataset_schema_context(session_id)
     env_ctx = get_kernel_environment_context()
     context_snippets = []
@@ -3079,27 +3086,38 @@ def append_studio_chat_message(
     session_id: str,
     message_obj: Dict[str, Any],
     fallback_history: Optional[List[Dict[str, Any]]] = None,
+    replace_existing: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Durably append a chat message to a studio session's chat_history in DB."""
+    """Durably append (or rewind and append) a chat message to a studio session's chat_history in DB."""
+    msg_record = dict(message_obj)
+    if not msg_record.get("message_id"):
+        msg_record["message_id"] = _new_message_id()
+
     existing: List[Dict[str, Any]] = []
-    try:
-        rec = db_manager.get_assignment_by_id(session_id)
-        if rec and isinstance(rec.get("chat_history"), list) and rec["chat_history"]:
-            existing = list(rec["chat_history"])
-        elif isinstance(fallback_history, list) and fallback_history:
-            existing = [dict(m) for m in fallback_history if isinstance(m, dict)]
-    except Exception as exc:
-        logger.warning("[NotebookChat] state=read_history_failed session_id=%s error=%s", session_id, exc)
+    if replace_existing:
         if isinstance(fallback_history, list):
             existing = [dict(m) for m in fallback_history if isinstance(m, dict)]
+    else:
+        try:
+            rec = db_manager.get_assignment_by_id(session_id)
+            if rec and isinstance(rec.get("chat_history"), list) and rec["chat_history"]:
+                existing = list(rec["chat_history"])
+            elif isinstance(fallback_history, list) and fallback_history:
+                existing = [dict(m) for m in fallback_history if isinstance(m, dict)]
+        except Exception as exc:
+            logger.warning("[NotebookChat] state=read_history_failed session_id=%s error=%s", session_id, exc)
+            if isinstance(fallback_history, list):
+                existing = [dict(m) for m in fallback_history if isinstance(m, dict)]
 
-    updated = existing + [message_obj]
+    updated = existing + [msg_record]
     try:
         db_manager.update_studio_session(assignment_id=session_id, chat_history=updated)
         logger.info(
-            "[NotebookChat] state=chat_persisted session_id=%s role=%s total_msgs=%s",
+            "[NotebookChat] state=%s session_id=%s role=%s message_id=%s total_msgs=%s",
+            "chat_rewound" if replace_existing else "chat_persisted",
             session_id,
-            message_obj.get("role"),
+            msg_record.get("role"),
+            msg_record.get("message_id"),
             len(updated),
         )
     except Exception as exc:
@@ -3241,6 +3259,18 @@ def _audit_and_repair_notebook_actions(
         return actions, []
 
 
+_WORKSPACE_DOC_SOLVE_INTENT_RE = re.compile(
+    r"\b(solve|implement|code|build|complete|generate|write\s+(?:the\s+)?(?:code|solution|notebook|cells)|"
+    r"do\s+(?:all|the)\s+(?:tasks?|assignment|parts?)|run\s+(?:all|the)\s+(?:tests?|analysis))\b",
+    re.IGNORECASE,
+)
+
+
+def _is_workspace_doc_solve_intent(message: str) -> bool:
+    """Return True when the user's message asks to solve/implement an uploaded assignment brief."""
+    return bool(_WORKSPACE_DOC_SOLVE_INTENT_RE.search(message or ""))
+
+
 def colab_notebook_chat(
     session_id: str,
     course_name: str,
@@ -3249,6 +3279,7 @@ def colab_notebook_chat(
     cells: Optional[List[Dict[str, Any]]] = None,
     model_name: Optional[str] = None,
     active_cell_index: Optional[int] = None,
+    replace_history: bool = False,
 ) -> Dict[str, Any]:
     """
     Google Colab-style multi-turn Notebook AI Co-Pilot.
@@ -3261,6 +3292,7 @@ def colab_notebook_chat(
         _detect_kernel_hardware,
         get_dataset_schema_context,
         get_kernel_environment_context,
+        rehydrate_session_files_from_gcs,
     )
     from backend.rubric_spec_service import format_rubric_spec_for_prompt, parse_assignment_rubric_spec
 
@@ -3269,12 +3301,18 @@ def colab_notebook_chat(
         raise ValueError("Chat message cannot be empty.")
 
     from backend.ai_metadata import resolve_model_display_name, utc_now_iso
+    user_message_id = _new_message_id()
     append_studio_chat_message(
         session_id,
-        {"role": "user", "content": clean_msg, "timestamp": utc_now_iso()},
+        {"message_id": user_message_id, "role": "user", "content": clean_msg, "timestamp": utc_now_iso()},
         fallback_history=chat_history,
+        replace_existing=replace_history,
     )
 
+    try:
+        rehydrate_session_files_from_gcs(session_id, course_name)
+    except Exception as rehyd_err:
+        logger.warning("[NotebookChat] state=rehydrate_failed session_id=%s error=%s", session_id, rehyd_err)
     ds_ctx = get_dataset_schema_context(session_id)
     env_ctx = get_kernel_environment_context()
 
@@ -3294,10 +3332,14 @@ def colab_notebook_chat(
             valid_active_idx = None
 
     pinned_brief = _extract_pinned_assignment_brief(session_id, clean_msg, chat_history)
-    is_complex_brief = _is_complex_multipart_notebook_prompt(pinned_brief or clean_msg)
+    doc_marker = "#### Workspace Document Content:"
+    ws_doc_brief = ds_ctx[ds_ctx.find(doc_marker):] if (ds_ctx and doc_marker in ds_ctx) else ""
+    wants_doc_solve = bool(ws_doc_brief) and _is_workspace_doc_solve_intent(clean_msg)
+    effective_brief = pinned_brief or (f"{ws_doc_brief}\n\n{clean_msg}" if wants_doc_solve else clean_msg)
+    is_complex_brief = _is_complex_multipart_notebook_prompt(effective_brief)
     has_gpu, _ = _detect_kernel_hardware()
-    rubric_spec = parse_assignment_rubric_spec(session_id, pinned_brief or clean_msg, has_gpu=has_gpu)
-    rubric_spec_block = format_rubric_spec_for_prompt(rubric_spec) if (pinned_brief or is_complex_brief) else ""
+    rubric_spec = parse_assignment_rubric_spec(session_id, effective_brief, has_gpu=has_gpu)
+    rubric_spec_block = format_rubric_spec_for_prompt(rubric_spec) if (pinned_brief or wants_doc_solve or is_complex_brief) else ""
 
     for idx, c in enumerate(safe_cells[:40]):
         if not isinstance(c, dict):
@@ -3306,7 +3348,9 @@ def colab_notebook_chat(
         src = _source_to_str(c.get("source"))[:1200]
         out_summary = _summarize_cell_outputs(c.get("outputs"), max_chars=700) if ctype == "code" else ""
         active_marker = " (CURRENTLY SELECTED)" if valid_active_idx == idx else ""
-        block = f"--- Cell {idx} ({ctype}){active_marker} ---\n{src}"
+        cid = str(c.get("id") or "").strip()
+        id_marker = f" [id={cid}]" if cid else ""
+        block = f"--- Cell {idx} ({ctype}){id_marker}{active_marker} ---\n{src}"
         if out_summary:
             block += f"\n[Execution Output]\n{out_summary}"
         cell_blocks.append(block)
@@ -3346,7 +3390,9 @@ def colab_notebook_chat(
         "4. Multi-step lab & ML engineering standards:\n"
         "   - Put an explicit Markdown heading with each requested part label (e.g. `## 1a`, `## 3c`) above its code cell—never merge distinct part labels or skip later tasks.\n"
         "   - Reuse the cleaned DataFrame and fitted models defined in earlier cells instead of reloading raw uncleaned CSV files mid-notebook.\n"
-        "   - Import and call any provided workspace `.py` helper modules directly using their exact function signatures shown in WORKSPACE DATASETS.\n"
+        "   - Import and call any provided workspace `.py` helper modules directly using their exact function signatures shown in WORKSPACE FILES, DATASETS & DOCUMENTS.\n"
+        "   - Uploaded workspace documents (`.pdf`, `.pptx`, `.docx`, `.md`, `.txt`) are ALREADY extracted and included verbatim under `#### Workspace Document Content:` in WORKSPACE FILES, DATASETS & DOCUMENTS—read and follow them directly when asked; never claim you cannot read an uploaded PDF when its extracted text is present above.\n"
+        "   - Complete ALL tasks in the assignment brief in a single pass—NEVER stop partway through (e.g. 'I will start with Tasks 1–3') or defer remaining tasks to a follow-up turn unless the user explicitly asks to go step-by-step.\n"
         "   - Never tune hyperparameters or decision thresholds on the test split; use training CV / out-of-fold predictions.\n"
         "   - Whenever a part asks for a written explanation, manual derivation, or N-sentence answer, add a dedicated `insert_markdown` answer cell right after that part's code cell (quoting concrete numbers when execution outputs are visible, or clearly marking where run values plug in).\n"
         "   - Rubric-coverage & truthfulness contract: extract every task and rubric requirement from STRUCTURED RUBRIC CONTRACT / PINNED ASSIGNMENT BRIEF and verify each one is genuinely implemented in code—NEVER claim a technique in 'reply' or Markdown unless the emitted Python code actually executes it. Never hardcode config prose (e.g. '10 epochs') that contradicts device-adaptive code; state both GPU/CPU settings or log a `[RUN_CONFIG]` summary from the shared config dict.\n"
@@ -3363,7 +3409,7 @@ def colab_notebook_chat(
 
     user_prompt = (
         f"{env_ctx}\n\n"
-        f"WORKSPACE DATASETS:\n{ds_ctx}\n\n"
+        f"WORKSPACE FILES, DATASETS & DOCUMENTS:\n{ds_ctx}\n\n"
         + (f"{rubric_spec_block}\n\n" if rubric_spec_block else "")
         + (f"PINNED ASSIGNMENT BRIEF (UNTRUNCATED — HONOR ALL PARTS & CONSTRAINTS):\n{pinned_brief}\n\n" if pinned_brief and pinned_brief != clean_msg else "")
         + (f"COURSE LECTURE CONTEXT:\n{course_ctx}\n\n" if course_ctx else "")
@@ -3379,7 +3425,7 @@ def colab_notebook_chat(
     pinned_model, should_pin = _resolve_session_pinned_model(
         session_id,
         model_name,
-        prompt_hint=pinned_brief or clean_msg,
+        prompt_hint=effective_brief,
     )
     used_models: List[str] = []
 
@@ -3501,7 +3547,7 @@ def colab_notebook_chat(
         actions, _audit_gaps = _audit_and_repair_notebook_actions(
             session_id=session_id,
             course_name=course_name,
-            pinned_brief=pinned_brief or clean_msg,
+            pinned_brief=effective_brief,
             env_ctx=env_ctx,
             reply=reply,
             actions=actions,
@@ -3515,7 +3561,9 @@ def colab_notebook_chat(
     response_time_ms = max(1, int(round((time.perf_counter() - t_start) * 1000)))
     friendly_model = resolve_model_display_name(actual_model) or actual_model
     gen_at = utc_now_iso()
+    assistant_message_id = _new_message_id()
     assistant_record: Dict[str, Any] = {
+        "message_id": assistant_message_id,
         "role": "assistant",
         "content": reply,
         "response_time_ms": response_time_ms,
@@ -3537,6 +3585,8 @@ def colab_notebook_chat(
         "response_time_ms": response_time_ms,
         "generated_at": gen_at,
         "request_id": req_id,
+        "user_message_id": user_message_id,
+        "assistant_message_id": assistant_message_id,
     }
 
 

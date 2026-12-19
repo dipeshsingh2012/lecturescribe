@@ -316,6 +316,40 @@ def test_compile_studio_pdf_prefers_explicit_draft_and_handles_gcs_failure(monke
     assert res["pdf_blob_name"] is None
 
 
+def test_workspace_file_preview_and_inline_enforce_owner_rbac(monkeypatch):
+    """Another student cannot preview or inline-read a peer's workspace PDF (403)."""
+    course = "SEC-PREVIEW-101"
+    sid = "asgn_studio_nb_sec_prev_01"
+    monkeypatch.setattr(db_manager, "resolve_course_canonical_name", lambda c: c)
+    monkeypatch.setattr(
+        db_manager,
+        "get_assignment_by_id",
+        lambda s: {
+            "assignment_id": sid,
+            "course_name": course,
+            "owner_email": "alice@example.com",
+            "title": "Alice Lab",
+        } if s == sid else None,
+    )
+    upload_session_file(sid, course, "secret.pdf", b"%PDF-1.4 confidential")
+    try:
+        bob_hdrs = _auth_header_for("bob@example.com", "student", monkeypatch)
+        prev_resp = client.get(
+            f"/api/course/{course}/assignments/studio/{sid}/notebook/files/secret.pdf/preview",
+            headers=bob_hdrs,
+        )
+        assert prev_resp.status_code == 403
+
+        inline_resp = client.get(
+            f"/api/course/{course}/assignments/studio/{sid}/notebook/files/secret.pdf?inline=true",
+            headers=bob_hdrs,
+        )
+        assert inline_resp.status_code == 403
+    finally:
+        from backend.colab_kernel_service import delete_session_file
+        delete_session_file(sid, course, "secret.pdf")
+
+
 def test_run_constraint_verifier_flags_negative_constraint_violations():
     """run_constraint_verifier catches fenced code and display math violating cumulative user instructions."""
     from backend.studio_verification_service import run_constraint_verifier

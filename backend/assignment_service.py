@@ -1042,9 +1042,17 @@ def execute_code_cells(cells: List[Dict[str, Any]], work_dir: Optional[str] = No
 
 
 def build_ipynb_structure(cells: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Assemble standard Jupyter Notebook v4 format."""
+    """Assemble standard Jupyter Notebook v4.5 format, ensuring every cell has a stable id."""
+    normalized_cells: List[Dict[str, Any]] = []
+    for cell in cells or []:
+        if not isinstance(cell, dict):
+            continue
+        item = dict(cell)
+        if not str(item.get("id") or "").strip():
+            item["id"] = f"cell_{uuid.uuid4().hex[:8]}"
+        normalized_cells.append(item)
     return {
-        "cells": cells,
+        "cells": normalized_cells,
         "metadata": {
             "kernelspec": {
                 "display_name": "Python 3 (ipykernel)",

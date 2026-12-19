@@ -29,6 +29,7 @@ from backend.colab_kernel_service import (
     colab_kernel_manager,
     get_dataset_schema_context,
     get_kernel_environment_context,
+    rehydrate_session_files_from_gcs,
 )
 from backend.database import db_manager
 from backend.llm_router import TaskType
@@ -478,10 +479,11 @@ def _build_done_event(
     used_models: List[str],
     t0: float,
     req_id: str,
+    user_message_id: str = "",
 ) -> str:
     """Persist final state and format the terminal SSE done frame."""
     from backend.ai_metadata import resolve_model_display_name, utc_now_iso
-    from backend.assignment_studio_service import append_studio_chat_message
+    from backend.assignment_studio_service import _new_message_id, append_studio_chat_message
 
     tot_code, tot_repairs, tot_errs = stats
     actual_model = used_models[-1] if used_models else pinned_model
@@ -490,6 +492,7 @@ def _build_done_event(
     nb_obj, synced_md = _persist_live_notebook(session_id, cells)
     elapsed_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
     gen_at = utc_now_iso()
+    assistant_message_id = _new_message_id()
     summary = (
         f"Executed **{n_groups}** step group(s) (**{tot_code}** Python cell(s) run"
         + (f", **{tot_repairs}** auto-repaired" if tot_repairs else "")
@@ -499,6 +502,7 @@ def _build_done_event(
     append_studio_chat_message(
         session_id,
         {
+            "message_id": assistant_message_id,
             "role": "assistant",
             "content": summary,
             "response_time_ms": elapsed_ms,
@@ -513,6 +517,7 @@ def _build_done_event(
         "reply": summary, "notebook_json": nb_obj, "draft_markdown": synced_md,
         "model": resolve_model_display_name(actual_model) or actual_model, "model_used": actual_model,
         "pinned_model": pinned_model, "response_time_ms": elapsed_ms, "generated_at": gen_at, "request_id": req_id,
+        "user_message_id": user_message_id, "assistant_message_id": assistant_message_id,
     })
 
 
@@ -525,29 +530,41 @@ def stream_notebook_agent_run(
     model_name: Optional[str] = None,
     max_steps: int = 8,
     restart_kernel_first: bool = False,
+    replace_history: bool = False,
 ) -> Generator[str, None, None]:
     """Stream SSE trace steps and live notebook updates across an observe-execute-verify run."""
     from backend.ai_metadata import utc_now_iso
-    from backend.assignment_studio_service import append_studio_chat_message
+    from backend.assignment_studio_service import _new_message_id, append_studio_chat_message
     from backend.llm_audit import new_request_id
 
     t0 = time.perf_counter()
     req_id = new_request_id()
     clean_msg = (message or "").strip()
+    user_message_id = _new_message_id() if clean_msg else ""
     if clean_msg:
         append_studio_chat_message(
             session_id,
-            {"role": "user", "content": clean_msg, "timestamp": utc_now_iso()},
+            {"message_id": user_message_id, "role": "user", "content": clean_msg, "timestamp": utc_now_iso()},
             fallback_history=chat_history,
+            replace_existing=replace_history,
         )
     if restart_kernel_first:
         colab_kernel_manager.restart_kernel(session_id)
 
+    try:
+        rehydrate_session_files_from_gcs(session_id, course_name)
+    except Exception as rehyd_err:
+        logger.warning("[NotebookAgent] state=rehydrate_failed session_id=%s error=%s", session_id, rehyd_err)
     ds_ctx = get_dataset_schema_context(session_id)
     env_ctx = get_kernel_environment_context()
     course_ctx = _get_cached_notebook_course_context(course_name, clean_msg)
     pinned = _extract_pinned_assignment_brief(session_id, clean_msg, chat_history) or clean_msg
-    full_brief = pinned if clean_msg in pinned else f"{pinned}\n\nCURRENT REQUEST:\n{clean_msg}"
+    doc_marker = "#### Workspace Document Content:"
+    ws_doc_brief = ds_ctx[ds_ctx.find(doc_marker):] if (ds_ctx and doc_marker in ds_ctx) else ""
+    if ws_doc_brief and len(pinned) < 400:
+        full_brief = f"{ws_doc_brief}\n\nCURRENT REQUEST:\n{clean_msg}"
+    else:
+        full_brief = pinned if clean_msg in pinned else f"{pinned}\n\nCURRENT REQUEST:\n{clean_msg}"
 
     pinned_model, should_pin = _resolve_session_pinned_model(session_id, model_name, prompt_hint=full_brief)
     used_models: List[str] = []
@@ -576,4 +593,7 @@ def stream_notebook_agent_run(
         tot_repairs += r_cnt
         tot_errs += e_cnt
 
-    yield _build_done_event(session_id, cells, len(groups), (tot_code, tot_repairs, tot_errs), pinned_model, should_pin, used_models, t0, req_id)
+    yield _build_done_event(
+        session_id, cells, len(groups), (tot_code, tot_repairs, tot_errs),
+        pinned_model, should_pin, used_models, t0, req_id, user_message_id=user_message_id,
+    )

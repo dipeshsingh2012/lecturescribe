@@ -8246,11 +8246,59 @@ async def colab_upload_file_endpoint(
     return {"status": "success", "file": uploaded, "files": list_session_files(session_id.strip(), clean_course)}
 
 
+_SAFE_INLINE_MEDIA_TYPES = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".csv": "text/csv; charset=utf-8",
+    ".tsv": "text/tab-separated-values; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".py": "text/plain; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".yaml": "text/plain; charset=utf-8",
+    ".yml": "text/plain; charset=utf-8",
+}
+
+
+def _resolve_safe_inline_media_type(filename: str) -> str:
+    """Return an XSS-safe inline MIME type for workspace file previews."""
+    ext = os.path.splitext(filename)[1].lower()
+    if ext in (".html", ".htm", ".svg", ".js", ".mjs", ".xhtml", ".xml"):
+        return "text/plain; charset=utf-8"
+    return _SAFE_INLINE_MEDIA_TYPES.get(ext, "application/octet-stream")
+
+
+@app.get("/api/course/{course_name}/assignments/studio/{session_id}/notebook/files/{filename}/preview")
+def colab_preview_file_endpoint(
+    course_name: str,
+    session_id: str,
+    filename: str,
+    max_rows: int = Query(default=100, ge=1, le=200),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    from backend.colab_kernel_service import get_workspace_file_preview
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
+    try:
+        preview = get_workspace_file_preview(session_id.strip(), clean_course, filename, max_rows=max_rows)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    if preview is None:
+        raise HTTPException(status_code=404, detail=f"File '{filename}' not found.")
+    return preview
+
+
 @app.get("/api/course/{course_name}/assignments/studio/{session_id}/notebook/files/{filename}")
 def colab_download_file_endpoint(
     course_name: str,
     session_id: str,
     filename: str,
+    inline: bool = Query(default=False),
     current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
     from backend.colab_kernel_service import get_session_file_bytes
@@ -8263,11 +8311,13 @@ def colab_download_file_endpoint(
     if data is None:
         raise HTTPException(status_code=404, detail=f"File '{filename}' not found.")
     safe_name = re.sub(r"[^a-zA-Z0-9._\-]", "_", os.path.basename(filename))
-    return StreamingResponse(
-        io.BytesIO(data),
-        media_type="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'}
-    )
+    media_type = _resolve_safe_inline_media_type(safe_name) if inline else "application/octet-stream"
+    disposition = "inline" if inline else "attachment"
+    headers = {
+        "Content-Disposition": f'{disposition}; filename="{safe_name}"',
+        "X-Content-Type-Options": "nosniff",
+    }
+    return StreamingResponse(io.BytesIO(data), media_type=media_type, headers=headers)
 
 
 @app.delete("/api/course/{course_name}/assignments/studio/{session_id}/notebook/files/{filename}")
@@ -8315,6 +8365,7 @@ class ColabNotebookChatRequest(BaseModel):
     cells: Optional[List[Dict[str, Any]]] = None
     model_name: Optional[str] = Field(default=None, max_length=120)
     active_cell_index: Optional[int] = Field(default=None, ge=0, le=500)
+    replace_history: bool = Field(default=False)
 
 
 class ColabNotebookAgentRequest(BaseModel):
@@ -8325,6 +8376,7 @@ class ColabNotebookAgentRequest(BaseModel):
     model_name: Optional[str] = Field(default=None, max_length=120)
     max_steps: int = Field(default=8, ge=1, le=10)
     restart_kernel_first: bool = Field(default=False)
+    replace_history: bool = Field(default=False)
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/chat")
@@ -8347,6 +8399,7 @@ def colab_notebook_chat_endpoint(
             cells=payload.cells,
             model_name=payload.model_name,
             active_cell_index=payload.active_cell_index,
+            replace_history=payload.replace_history,
         )
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
@@ -8373,9 +8426,97 @@ def colab_notebook_agent_stream_endpoint(
             model_name=payload.model_name,
             max_steps=payload.max_steps,
             restart_kernel_first=payload.restart_kernel_first,
+            replace_history=payload.replace_history,
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+class ColabStyleCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cells: List[Dict[str, Any]] = Field(default_factory=list, max_length=200)
+    include_course_critic: bool = Field(default=True)
+    model_name: Optional[str] = Field(default=None, max_length=120)
+
+
+class ColabStyleFixRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: str = Field(..., pattern="^(quick_clean|naturalize_cell)$")
+    cells: List[Dict[str, Any]] = Field(default_factory=list, max_length=200)
+    cell_index: Optional[int] = Field(default=None, ge=0, le=500)
+    cell_id: Optional[str] = Field(default=None, max_length=80)
+    findings: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=50)
+    model_name: Optional[str] = Field(default=None, max_length=120)
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/style-check")
+def colab_style_check_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabStyleCheckRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    from backend.notebook_style_checker_service import analyze_notebook_ai_style
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
+    return analyze_notebook_ai_style(
+        session_id=session_id.strip(),
+        course_name=clean_course,
+        cells=payload.cells,
+        include_course_critic=payload.include_course_critic,
+        model_name=payload.model_name,
+    )
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/style-fix")
+def colab_style_fix_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabStyleFixRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    from backend.notebook_style_checker_service import naturalize_notebook_cell, quick_clean_notebook_cells
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
+    if payload.mode == "quick_clean":
+        return quick_clean_notebook_cells(payload.cells)
+    if payload.cell_index is None:
+        raise HTTPException(status_code=400, detail="cell_index is required for naturalize_cell mode.")
+    try:
+        return naturalize_notebook_cell(
+            session_id=session_id.strip(),
+            course_name=clean_course,
+            cells=payload.cells,
+            cell_index=payload.cell_index,
+            findings=payload.findings,
+            model_name=payload.model_name,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
+class ColabSyncMarkdownRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cells: List[Dict[str, Any]] = Field(default_factory=list, max_length=200)
+    model_name: Optional[str] = Field(default=None, max_length=120)
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/sync-markdown")
+def colab_sync_markdown_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabSyncMarkdownRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    from backend.notebook_style_checker_service import sync_markdown_cells_with_outputs
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    _require_studio_session_access(clean_course, session_id.strip(), current_user)
+    return sync_markdown_cells_with_outputs(
+        session_id=session_id.strip(),
+        course_name=clean_course,
+        cells=payload.cells,
+        model_name=payload.model_name,
     )
 
 

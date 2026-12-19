@@ -27,7 +27,9 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional
+import xml.etree.ElementTree as ET
+import zipfile
+from typing import Any, Dict, List, Optional, Tuple
 
 from backend.assignment_auth import sanitize_notebook_html
 from backend.gcs_storage import gcs_storage_service
@@ -1536,6 +1538,17 @@ def rehydrate_session_files_from_gcs(session_id: str, course_name: str = "") -> 
         _REHYDRATED_SESSIONS.add(cache_key)
 
     work_dir = get_session_work_dir(session_id)
+    try:
+        has_local_files = any(
+            n not in _IGNORED_WORKSPACE_ENTRIES
+            and not n.startswith(".")
+            and os.path.isfile(os.path.join(work_dir, n))
+            for n in os.listdir(work_dir)
+        )
+        if has_local_files:
+            return 0
+    except Exception:
+        pass
     restored = 0
     try:
         bucket = gcs_storage_service._get_bucket()
@@ -1692,8 +1705,111 @@ def delete_session_file(session_id: str, course_name: str, filename: str) -> boo
 
 
 MAX_WORKSPACE_FILE_PREVIEW_CHARS = 6000
-MAX_TOTAL_WORKSPACE_CONTEXT_CHARS = 16000
+MAX_WORKSPACE_DOC_PREVIEW_CHARS = 12000
+MAX_TOTAL_WORKSPACE_CONTEXT_CHARS = 24000
+MAX_VIEWER_TEXT_CHARS = 100000
+MAX_DOC_PREVIEW_CACHE_ENTRIES = 128
 _PREVIEWABLE_TEXT_EXTENSIONS = frozenset({".py", ".txt", ".md", ".json", ".yaml", ".yml"})
+_PREVIEWABLE_DOC_EXTENSIONS = frozenset({".pdf", ".pptx", ".docx"})
+_PREVIEWABLE_TABLE_EXTENSIONS = frozenset({".csv", ".tsv", ".xlsx", ".xls"})
+_PREVIEWABLE_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+_SCANNED_DOC_NOTICE = (
+    "[No selectable text could be extracted from this document — "
+    "it may be scanned/image-only or encrypted.]"
+)
+_DOC_PREVIEW_CACHE: Dict[Tuple[str, int, int, int], Tuple[str, int, bool]] = {}
+_DOC_PREVIEW_CACHE_LOCK = threading.Lock()
+
+
+def _extract_docx_text(raw_bytes: bytes) -> str:
+    """Extract paragraph text from a .docx archive using Python stdlib XML parsing."""
+    if not raw_bytes:
+        return ""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            if "word/document.xml" not in zf.namelist():
+                return ""
+            root = ET.fromstring(zf.read("word/document.xml"))
+    except Exception as exc:
+        logger.warning("[NotebookContext] state=docx_parse_failed error=%s", exc)
+        return ""
+
+    paragraphs: List[str] = []
+    for elem in root.iter():
+        if elem.tag.endswith("}p") or elem.tag == "p":
+            runs = [
+                node.text for node in elem.iter()
+                if (node.tag.endswith("}t") or node.tag == "t") and node.text
+            ]
+            line = "".join(runs).strip()
+            if line:
+                paragraphs.append(line)
+    return "\n".join(paragraphs).strip()
+
+
+def _extract_workspace_doc_details(
+    filepath: str,
+    max_chars: int = MAX_WORKSPACE_DOC_PREVIEW_CHARS,
+) -> Optional[Tuple[str, int, bool]]:
+    """Extract (text, page_count, has_text_layer) for .pdf/.pptx/.docx with mtime+size caching."""
+    ext = os.path.splitext(filepath)[1].lower()
+    if ext not in _PREVIEWABLE_DOC_EXTENSIONS:
+        return None
+    try:
+        stat = os.stat(filepath)
+        cache_key = (filepath, stat.st_mtime_ns, stat.st_size, max_chars)
+        with _DOC_PREVIEW_CACHE_LOCK:
+            cached = _DOC_PREVIEW_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        if stat.st_size > MAX_UPLOAD_BYTES:
+            return ("", 0, False)
+        with open(filepath, "rb") as fh:
+            raw_bytes = fh.read(MAX_UPLOAD_BYTES + 1)
+    except Exception as exc:
+        logger.warning("[NotebookContext] state=doc_read_failed path=%s error=%s", filepath, exc)
+        return None
+
+    fname = os.path.basename(filepath)
+    page_count = 0
+    extracted = ""
+    if ext in (".pdf", ".pptx"):
+        from backend.slide_parser import format_slides_for_llm, parse_slide_document
+        slides = parse_slide_document(raw_bytes, filename=fname)
+        page_count = len(slides)
+        extracted = format_slides_for_llm(slides, max_chars=max_chars).strip()
+    elif ext == ".docx":
+        raw_docx = _extract_docx_text(raw_bytes)
+        page_count = 1 if raw_docx else 0
+        extracted = (
+            raw_docx[:max_chars] + "\n... [document truncated]"
+            if len(raw_docx) > max_chars
+            else raw_docx
+        )
+
+    has_text = bool(extracted)
+    result = (extracted, page_count, has_text)
+    with _DOC_PREVIEW_CACHE_LOCK:
+        if len(_DOC_PREVIEW_CACHE) >= MAX_DOC_PREVIEW_CACHE_ENTRIES:
+            _DOC_PREVIEW_CACHE.pop(next(iter(_DOC_PREVIEW_CACHE)))
+        _DOC_PREVIEW_CACHE[cache_key] = result
+    logger.info(
+        "[NotebookContext] state=doc_extracted filename=%s pages=%s chars=%s has_text=%s",
+        fname, page_count, len(extracted), has_text,
+    )
+    return result
+
+
+def _preview_workspace_document_file(
+    filepath: str,
+    max_chars: int = MAX_WORKSPACE_DOC_PREVIEW_CHARS,
+) -> Optional[str]:
+    """Return extracted text for .pdf/.pptx/.docx workspace files, or an explicit scanned-doc notice."""
+    details = _extract_workspace_doc_details(filepath, max_chars=max_chars)
+    if details is None:
+        return None
+    text, _, has_text = details
+    return text if has_text else _SCANNED_DOC_NOTICE
 
 
 def _preview_workspace_text_file(filepath: str, max_chars: int = MAX_WORKSPACE_FILE_PREVIEW_CHARS) -> Optional[str]:
@@ -1716,38 +1832,123 @@ def _preview_workspace_text_file(filepath: str, max_chars: int = MAX_WORKSPACE_F
         return None
 
 
+def _preview_table_file_for_viewer(filepath: str, max_rows: int = 100) -> Dict[str, Any]:
+    """Read tabular preview (columns, bounded rows, total_rows) for CSV/TSV/Excel workspace files."""
+    ext = os.path.splitext(filepath)[1].lower()
+    cap_rows = max(1, min(int(max_rows or 100), 200))
+    if ext in (".csv", ".tsv"):
+        delimiter = "\t" if ext == ".tsv" else ","
+        with open(filepath, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+            reader = csv.reader(fh, delimiter=delimiter)
+            headers = [str(h) for h in next(reader, [])][:40]
+            rows: List[List[str]] = []
+            total_rows = 0
+            for row in reader:
+                total_rows += 1
+                if len(rows) < cap_rows:
+                    rows.append([str(c) for c in row[:40]])
+        return {"columns": headers, "rows": rows, "total_rows": total_rows, "truncated": total_rows > len(rows)}
+
+    import pandas as pd
+    df = pd.read_excel(filepath)
+    total_rows = int(len(df))
+    cols = [str(c) for c in list(df.columns)[:40]]
+    sliced = df.iloc[:cap_rows, :40].fillna("")
+    rows = [[str(v) for v in rec] for rec in sliced.values.tolist()]
+    return {"columns": cols, "rows": rows, "total_rows": total_rows, "truncated": total_rows > len(rows)}
+
+
+def get_workspace_file_preview(
+    session_id: str,
+    course_name: str,
+    filename: str,
+    max_rows: int = 100,
+) -> Optional[Dict[str, Any]]:
+    """Build a structured preview payload for an uploaded workspace file (PDF, doc, note, dataset, image)."""
+    work_dir = get_session_work_dir(session_id)
+    safe_name, full_path = _resolve_contained_workspace_path(work_dir, filename)
+    if not os.path.isfile(full_path):
+        restored = get_session_file_bytes(session_id, course_name, safe_name)
+        if restored is None or not os.path.isfile(full_path):
+            return None
+
+    ext = os.path.splitext(safe_name)[1].lower()
+    size_bytes = os.stat(full_path).st_size
+    base: Dict[str, Any] = {
+        "status": "success",
+        "filename": safe_name,
+        "extension": ext,
+        "size_bytes": size_bytes,
+    }
+    if ext == ".pdf":
+        details = _extract_workspace_doc_details(full_path, max_chars=MAX_VIEWER_TEXT_CHARS)
+        text, pages, has_text = details if details is not None else ("", 0, False)
+        return {**base, "kind": "pdf", "page_count": pages, "has_text_layer": has_text, "content": text if has_text else _SCANNED_DOC_NOTICE}
+    if ext in (".pptx", ".docx"):
+        details = _extract_workspace_doc_details(full_path, max_chars=MAX_VIEWER_TEXT_CHARS)
+        text, pages, has_text = details if details is not None else ("", 0, False)
+        return {**base, "kind": "document", "page_count": pages, "has_text_layer": has_text, "content": text if has_text else _SCANNED_DOC_NOTICE}
+    if ext in _PREVIEWABLE_TABLE_EXTENSIONS:
+        try:
+            tbl = _preview_table_file_for_viewer(full_path, max_rows=max_rows)
+            return {**base, "kind": "table", **tbl}
+        except Exception as exc:
+            logger.warning("[NotebookContext] state=table_preview_failed filename=%s error=%s", safe_name, exc)
+            return {**base, "kind": "binary", "content": ""}
+    if ext in _PREVIEWABLE_TEXT_EXTENSIONS:
+        raw_text = _preview_workspace_text_file(full_path, max_chars=MAX_VIEWER_TEXT_CHARS) or ""
+        kind = "markdown" if ext == ".md" else "text"
+        return {**base, "kind": kind, "content": raw_text, "truncated": size_bytes > MAX_VIEWER_TEXT_CHARS}
+    if ext in _PREVIEWABLE_IMAGE_EXTENSIONS:
+        return {**base, "kind": "image"}
+    return {**base, "kind": "binary"}
+
+
 def get_dataset_schema_context(session_id: str) -> str:
-    """Format uploaded workspace files, CSV schemas, and helper .py/text file contents for Co-Pilot grounding."""
+    """Format uploaded workspace files, CSV schemas, helper code, and PDF/DOCX/PPTX documents for Co-Pilot grounding."""
     files = list_session_files(session_id)
     if not files:
         return ""
     work_dir = get_session_work_dir(session_id)
-    lines = ["Workspace Dataset & Helper Files Available in Current Working Directory (load/import directly by filename):"]
-    code_blocks: List[str] = []
+    lines = ["Workspace Files, Datasets & Documents Available in Current Working Directory (load/import directly by filename):"]
+    content_blocks: List[str] = []
     used_preview_chars = 0
     for f in files:
         fname = f["filename"]
+        ext = os.path.splitext(fname)[1].lower()
         desc = f"- `{fname}` ({f['size_bytes']} bytes)"
         if f.get("columns"):
             desc += f" | Columns: {', '.join(f['columns'])}"
         lines.append(desc)
         remaining = MAX_TOTAL_WORKSPACE_CONTEXT_CHARS - used_preview_chars
-        if remaining >= 200:
-            try:
-                _, full_path = _resolve_contained_workspace_path(work_dir, fname)
-                preview = _preview_workspace_text_file(full_path, max_chars=min(MAX_WORKSPACE_FILE_PREVIEW_CHARS, remaining))
+        if remaining < 200:
+            continue
+        try:
+            _, full_path = _resolve_contained_workspace_path(work_dir, fname)
+            if ext in _PREVIEWABLE_DOC_EXTENSIONS:
+                doc_text = _preview_workspace_document_file(
+                    full_path, max_chars=min(MAX_WORKSPACE_DOC_PREVIEW_CHARS, remaining)
+                )
+                if doc_text:
+                    content_blocks.append(f"#### Workspace Document Content: `{fname}`\n{doc_text}")
+                    used_preview_chars += len(doc_text)
+            else:
+                preview = _preview_workspace_text_file(
+                    full_path, max_chars=min(MAX_WORKSPACE_FILE_PREVIEW_CHARS, remaining)
+                )
                 if preview:
-                    lang = "python" if fname.lower().endswith(".py") else ""
-                    code_blocks.append(f"#### Helper File Content: `{fname}`\n```{lang}\n{preview}\n```")
+                    lang = "python" if ext == ".py" else ""
+                    content_blocks.append(f"#### Helper File Content: `{fname}`\n```{lang}\n{preview}\n```")
                     used_preview_chars += len(preview)
-            except Exception:
-                continue
-    if code_blocks:
+        except Exception as exc:
+            logger.warning("[NotebookContext] state=preview_skip session_id=%s filename=%s error=%s", session_id, fname, exc)
+            continue
+    if content_blocks:
         logger.info(
-            f"[NotebookContext] Included {len(code_blocks)} helper file preview(s) "
-            f"({used_preview_chars} chars) for session_id={session_id}"
+            "[NotebookContext] state=assembled session_id=%s blocks=%s chars=%s",
+            session_id, len(content_blocks), used_preview_chars,
         )
-        lines.append("\n" + "\n\n".join(code_blocks))
+        lines.append("\n" + "\n\n".join(content_blocks))
     return "\n".join(lines)
 
 

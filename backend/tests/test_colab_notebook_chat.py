@@ -392,5 +392,115 @@ def test_resolve_session_pinned_model_repins_degraded_model(monkeypatch):
     assert should_pin is True
 
 
+def test_colab_notebook_chat_persists_message_ids_and_rewinds_on_replace_history(monkeypatch):
+    import backend.assignment_studio_service as studio_svc
+    import backend.colab_kernel_service as kernel_svc
+
+    stored_history = [
+        {"message_id": "msg_old1", "role": "user", "content": "first prompt"},
+        {"message_id": "msg_old2", "role": "assistant", "content": "old bad reply"},
+        {"message_id": "msg_old3", "role": "user", "content": "stale followup"},
+    ]
+
+    def fake_get_asgn(sid):
+        return {"assignment_id": sid, "chat_history": list(stored_history)}
+
+    def fake_update_session(assignment_id, **kw):
+        if "chat_history" in kw and kw["chat_history"] is not None:
+            stored_history[:] = list(kw["chat_history"])
+        return {"assignment_id": assignment_id}
+
+    studio_svc._NOTEBOOK_COURSE_CTX_CACHE.clear()
+    monkeypatch.setattr(studio_svc.db_manager, "get_assignment_by_id", fake_get_asgn)
+    monkeypatch.setattr(studio_svc.db_manager, "update_studio_session", fake_update_session)
+    monkeypatch.setattr(studio_svc, "gather_course_knowledge", lambda c, q: {})
+    monkeypatch.setattr(kernel_svc, "rehydrate_session_files_from_gcs", lambda sid, c="": 0)
+    monkeypatch.setattr(kernel_svc, "get_dataset_schema_context", lambda sid: "")
+    monkeypatch.setattr(
+        studio_svc,
+        "_call_studio_llm",
+        lambda **kw: json.dumps({"reply": "Fresh rewound answer.", "actions": []}),
+    )
+
+    res = studio_svc.colab_notebook_chat(
+        session_id="s_rewind_test",
+        course_name="Stats 101",
+        message="first prompt",
+        chat_history=[],
+        cells=[],
+        replace_history=True,
+    )
+
+    assert res["user_message_id"].startswith("msg_")
+    assert res["assistant_message_id"].startswith("msg_")
+    assert len(stored_history) == 2
+    assert stored_history[0]["role"] == "user"
+    assert stored_history[0]["message_id"] == res["user_message_id"]
+    assert stored_history[1]["role"] == "assistant"
+    assert stored_history[1]["message_id"] == res["assistant_message_id"]
+    assert stored_history[1]["content"] == "Fresh rewound answer."
+
+
+def test_workspace_pdf_simple_qa_stays_on_fast_model_without_rubric_escalation(monkeypatch):
+    import backend.assignment_studio_service as studio_svc
+    import backend.colab_kernel_service as kernel_svc
+
+    captured = []
+    pdf_ctx = (
+        "Workspace Files, Datasets & Documents Available:\n"
+        "- `Assignment_10.pdf` (68887 bytes)\n\n"
+        "#### Workspace Document Content: `Assignment_10.pdf`\n"
+        "Assignment 10: Hypothesis Testing on hypothesis_testing_assignment.csv.\n"
+        "Task 1a: Compute mean, median, and standard deviation.\n"
+        "Task 2a: Plot histograms and Q-Q plots for A, D, E and C - B.\n"
+        "Task 3a: One-sample Z-test on A with sigma=10.\n"
+        "Task 4a: One-sample t-test on first 15 observations of A.\n"
+        "Task 5a: Two-sample Z-test and independent t-test on D and E with Levene test.\n"
+        "Task 6a: Paired t-test between B and C.\n"
+        "Task 7a: Summarize all test statistics, p-values, and decisions in a table."
+    )
+
+    studio_svc._NOTEBOOK_COURSE_CTX_CACHE.clear()
+    monkeypatch.delenv("NOTEBOOK_CHAT_MODEL", raising=False)
+    monkeypatch.delenv("NOTEBOOK_AGENT_MODEL", raising=False)
+    monkeypatch.setattr(studio_svc.db_manager, "get_assignment_by_id", lambda sid: None)
+    monkeypatch.setattr(studio_svc, "append_studio_chat_message", lambda *a, **kw: None)
+    monkeypatch.setattr(studio_svc, "gather_course_knowledge", lambda c, q: {})
+    monkeypatch.setattr(studio_svc.llm_router, "_get_general_telemetry_snapshot", lambda: {})
+    monkeypatch.setattr(kernel_svc, "rehydrate_session_files_from_gcs", lambda sid, c="": 0)
+    monkeypatch.setattr(kernel_svc, "get_dataset_schema_context", lambda sid: pdf_ctx)
+    monkeypatch.setattr(
+        studio_svc,
+        "_call_studio_llm",
+        lambda **kw: captured.append(kw) or json.dumps({"reply": "Yes, I can read Assignment_10.pdf.", "actions": []}),
+    )
+
+    # 1. Conversational Q&A stays on fast model with 60s timeout and no rubric contract
+    studio_svc.colab_notebook_chat(
+        session_id="s_fast_qa",
+        course_name="Stats 101",
+        message="are you able to access the assignment",
+        chat_history=[],
+        cells=[],
+    )
+    assert captured[-1]["preferred_model"] == "gemini-3.8-flash"
+    assert captured[-1]["timeout"] == 60
+    assert "STRUCTURED RUBRIC CONTRACT" not in captured[-1]["user_prompt"]
+    assert "One-sample Z-test" in captured[-1]["user_prompt"]
+
+    # 2. Explicit solve request DOES escalate to complex brief + rubric contract
+    studio_svc.colab_notebook_chat(
+        session_id="s_solve_pdf",
+        course_name="Stats 101",
+        message="solve the uploaded pdf assignment",
+        chat_history=[],
+        cells=[],
+    )
+    assert captured[-1]["timeout"] == 120
+    assert "STRUCTURED RUBRIC CONTRACT" in captured[-1]["user_prompt"]
+
+
+
+
 
 

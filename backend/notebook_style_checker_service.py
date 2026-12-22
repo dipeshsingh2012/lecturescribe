@@ -471,7 +471,8 @@ def naturalize_notebook_cell(
         "RULES:\n"
         "1. Preserve ALL exact mathematical logic, statistical tests, variable names used by later cells, and numeric results.\n"
         "2. Remove AI tells (tutorial fluff comments, '===' banners, cliché prose like 'delve'/'crucial'/'comprehensive', boilerplate '**Reasoning**:' headers).\n"
-        "3. Prefer libraries and conventions taught in COURSE LECTURE CONTEXT when equivalent.\n"
+        "3. For Markdown prose: convert repeated '- **Label**: ...' bold-lead bullet lists into natural prose paragraphs, replace em-dashes ('—') with commas or periods, and vary sentence length naturally.\n"
+        "4. Prefer libraries and conventions taught in COURSE LECTURE CONTEXT when equivalent.\n"
         'Return strict JSON: {"updated_source": "complete rewritten cell text (no ``` fences)", "explanation": "1-sentence summary of changes"}'
     )
     downstream_block = (
@@ -492,7 +493,7 @@ def naturalize_notebook_cell(
         user_prompt=usr_prompt,
         task_type=TaskType.ASSIGNMENT,
         json_mode=True,
-        max_tokens=2048,
+        max_tokens=4096,
         preferred_model=model_name or "gemini-3.8-flash",
         model_out=used_models,
         timeout=35,

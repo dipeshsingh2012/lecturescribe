@@ -372,53 +372,177 @@ def _set_session_knowledge_cache(session_id: str, knowledge: Dict[str, Any]) -> 
 # 2. START STUDIO SESSION (STEP 1 & STEP 2: PROMPT + SCOPING)
 # =====================================================================
 
+MAX_STUDIO_UPLOAD_PDFS = 10
+MAX_STUDIO_PDF_CHARS_PER_FILE = 12000
+MAX_STUDIO_PDF_TOTAL_CHARS = 48000
+STUDIO_DISCUSSION_MAX_TOKENS = 4096
+
+
+def _extract_pdf_text_for_studio(
+    filename: str,
+    raw_bytes: bytes,
+    max_chars: int = MAX_STUDIO_PDF_CHARS_PER_FILE,
+) -> str:
+    """Extract bounded text from an uploaded PDF using the canonical slide_parser."""
+    try:
+        from backend.slide_parser import parse_slide_document, format_slides_for_llm
+        parsed = parse_slide_document(raw_bytes, filename=filename)
+        text = (format_slides_for_llm(parsed, max_chars=max_chars) or "").strip()
+        if text:
+            return text
+        logger.warning("[Studio Start] state=pdf_empty_text filename=%s bytes=%s", filename, len(raw_bytes))
+        return f"[No extractable text layer found in {filename}; PDF may be scanned or image-only.]"
+    except Exception as exc:
+        logger.exception("[Studio Start] state=pdf_extract_failed filename=%s error=%s", filename, exc)
+        return f"[Text extraction failed for {filename}.]"
+
+
+def _ingest_studio_uploaded_files(
+    session_id: str,
+    course_name: str,
+    question_files_data: Optional[List[Tuple[str, bytes]]],
+    sample_files_data: Optional[List[Tuple[str, bytes]]],
+) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], List[Dict[str, Any]]]:
+    """Persist uploaded PDFs to the session workspace + GCS and extract bounded text."""
+    from backend.colab_kernel_service import upload_session_file, list_session_files
+
+    used_names: set = set()
+    remaining_chars = MAX_STUDIO_PDF_TOTAL_CHARS
+    question_docs: List[Dict[str, str]] = []
+    sample_docs: List[Dict[str, str]] = []
+
+    def _store_and_extract(items: Optional[List[Tuple[str, bytes]]], prefix: str, target: List[Dict[str, str]]) -> None:
+        nonlocal remaining_chars
+        for raw_name, raw_bytes in (items or []):
+            stored_name = raw_name
+            if stored_name.lower() in used_names:
+                stored_name = f"{prefix}_{raw_name}"
+            used_names.add(stored_name.lower())
+            try:
+                upload_session_file(session_id, course_name, stored_name, raw_bytes)
+            except Exception as exc:
+                logger.warning(
+                    "[Studio Start] state=workspace_upload_failed session_id=%s filename=%s error=%s",
+                    session_id, stored_name, exc,
+                )
+            budget = min(MAX_STUDIO_PDF_CHARS_PER_FILE, max(0, remaining_chars))
+            extracted = _extract_pdf_text_for_studio(stored_name, raw_bytes, max_chars=budget) if budget > 0 else "[Omitted: total document context budget reached.]"
+            remaining_chars = max(0, remaining_chars - len(extracted))
+            target.append({"filename": stored_name, "text": extracted})
+
+    _store_and_extract(question_files_data, "question", question_docs)
+    _store_and_extract(sample_files_data, "sample", sample_docs)
+    ws_files = list_session_files(session_id, course_name)
+    return question_docs, sample_docs, ws_files
+
+
+def _build_studio_prompt_from_documents(
+    clean_prompt: str,
+    question_docs: List[Dict[str, str]],
+    sample_docs: List[Dict[str, str]],
+) -> Tuple[str, str, Optional[str]]:
+    """Compose structured problem_statement, concise chat bubble, and derived title."""
+    sections: List[str] = []
+    if clean_prompt:
+        sections.append(f"### Additional Instructions / Problem Statement\n{clean_prompt}")
+    if question_docs:
+        q_blocks = [f"#### Question PDF: {d['filename']}\n{d['text']}" for d in question_docs]
+        sections.append("### Question / Assignment Document(s)\n" + "\n\n".join(q_blocks))
+    if sample_docs:
+        s_blocks = [f"#### Sample / Reference PDF: {d['filename']}\n{d['text']}" for d in sample_docs]
+        sections.append("### Sample / Reference Document(s)\n" + "\n\n".join(s_blocks))
+
+    composite_prompt = "\n\n".join(sections).strip() or clean_prompt
+    summary_parts: List[str] = []
+    if clean_prompt:
+        summary_parts.append(clean_prompt)
+    if question_docs:
+        summary_parts.append("Attached Question PDF(s): " + ", ".join(d["filename"] for d in question_docs))
+    if sample_docs:
+        summary_parts.append("Attached Sample / Reference PDF(s): " + ", ".join(d["filename"] for d in sample_docs))
+    chat_summary = "\n\n".join(summary_parts).strip()
+
+    first_name = (question_docs[0]["filename"] if question_docs else (sample_docs[0]["filename"] if sample_docs else ""))
+    derived_title = re.sub(r"[_\-]+", " ", os.path.splitext(first_name)[0]).strip()[:60] if first_name else None
+    return composite_prompt, chat_summary, derived_title
+
+
 def start_studio_session(
     course_name: str,
     user_email: Optional[str],
     role: str,
-    prompt: str,
+    prompt: str = "",
     title: Optional[str] = None,
-    model_name: Optional[str] = None
+    model_name: Optional[str] = None,
+    question_files_data: Optional[List[Tuple[str, bytes]]] = None,
+    sample_files_data: Optional[List[Tuple[str, bytes]]] = None,
 ) -> Dict[str, Any]:
     """
-    Initialize a new Assignment Studio session.
-    1. Gathers initial course knowledge once (top_cues=12) and caches it for the session.
-    2. Co-Pilot analyzes the prompt, proposes an outline, and asks scoping questions.
-    3. Persists session in database with status='discussing' and per-message IDs.
+    Initialize a new Assignment Studio session from free-text prompt and/or uploaded PDFs.
+    1. Persists any uploaded Question/Sample PDFs into the session workspace + GCS.
+    2. Gathers initial course knowledge once (top_cues=12) and caches it for the session.
+    3. Co-Pilot analyzes the prompt/PDFs, proposes an outline, and asks scoping questions.
+    4. Persists session in database with status='discussing' and per-message IDs.
     """
     clean_course = db_manager.resolve_course_canonical_name((course_name or "").strip())
     t_start = time.perf_counter()
     clean_prompt = (prompt or "").strip()
     clean_role = (role or "student").strip().lower()
     clean_email = (user_email or "").strip().lower() if user_email else None
-    auto_title = (title or "").strip() or clean_prompt.split("\n")[0][:60].strip() or f"{clean_course} Assignment"
     session_id = f"asgn_studio_{uuid.uuid4().hex[:12]}"
+
+    question_docs: List[Dict[str, str]] = []
+    sample_docs: List[Dict[str, str]] = []
+    workspace_files: List[Dict[str, Any]] = []
+    if question_files_data or sample_files_data:
+        question_docs, sample_docs, workspace_files = _ingest_studio_uploaded_files(
+            session_id, clean_course, question_files_data, sample_files_data
+        )
+        effective_prompt, user_chat_content, derived_title = _build_studio_prompt_from_documents(
+            clean_prompt, question_docs, sample_docs
+        )
+    else:
+        effective_prompt = clean_prompt
+        user_chat_content = clean_prompt
+        derived_title = None
+
+    auto_title = (
+        (title or "").strip()
+        or (clean_prompt.split("\n")[0][:60].strip() if clean_prompt else "")
+        or derived_title
+        or f"{clean_course} Assignment"
+    )
     logger.info(
-        f"[Studio Start] Initializing session_id={session_id} course='{clean_course}' "
-        f"role={clean_role} title='{auto_title}' model={model_name or 'auto'}"
+        "[Studio Start] state=initializing session_id=%s course=%s role=%s title=%s model=%s question_pdfs=%s sample_pdfs=%s",
+        session_id, clean_course, clean_role, auto_title, model_name or "auto", len(question_docs), len(sample_docs),
     )
 
     # Fetch course knowledge once with broader top_cues and cache for the whole session
-    knowledge = gather_course_knowledge(clean_course, clean_prompt, user_email=clean_email, top_cues=12)
+    knowledge = gather_course_knowledge(clean_course, effective_prompt[:1500], user_email=clean_email, top_cues=12)
     _set_session_knowledge_cache(session_id, knowledge)
     context_str = knowledge["formatted_context"]
     citations = knowledge["citations"]
 
+    sample_guidance = (
+        "6. Sample/Reference document(s) were provided: treat them as style, formatting, structure, and depth exemplars while solving the actual tasks in the Question document(s) / prompt.\n"
+        if sample_docs else ""
+    )
     system_prompt = (
         f"You are the LectureScribe Assignment Studio Co-Pilot, an expert academic advisor, researcher, and teaching assistant for {clean_course}. "
-        f"A user ({clean_role}) has submitted an assignment problem statement, research topic, or essay prompt.\n\n"
+        f"A user ({clean_role}) has submitted an assignment problem statement, uploaded assignment/sample document(s), or research prompt.\n\n"
         "YOUR OBJECTIVE IN THIS INITIAL DISCUSSION STEP:\n"
-        "1. Warmly acknowledge and concisely synthesize what the problem statement/prompt requires.\n"
+        "1. Warmly acknowledge and concisely synthesize what the problem statement/uploaded question document(s) require.\n"
         "2. Connect the problem to relevant technical concepts and themes found in the course knowledge (do NOT promise internal video timestamps in the final document—the final draft will cite peer-reviewed literature).\n"
-        "3. Propose a clear, structured document outline tailored to the prompt.\n"
+        "3. Propose a clear, structured document outline tailored to the prompt and any uploaded documents.\n"
         "4. Ask 2-3 focused scoping questions to calibrate the draft (e.g. theoretical vs empirical depth, preferred notation, target length or style).\n"
-        "5. Conclude by letting the user know they can tweak this outline, answer the scoping questions, or say 'Generate First Draft' whenever they are ready to produce the full draft.\n\n"
+        "5. Conclude by letting the user know they can tweak this outline, answer the scoping questions, or say 'Generate First Draft' whenever they are ready to produce the full draft.\n"
+        f"{sample_guidance}\n"
         "Tone: Scholarly, direct, and collaborative. Use clean markdown formatting."
     )
 
     user_prompt = (
         f"User Role: {clean_role.capitalize()}\n"
-        f"Problem Statement / Prompt:\n{clean_prompt}\n\n"
+        f"Problem Statement / Uploaded Documents:\n{effective_prompt}\n\n"
         f"Grounded Course Context:\n{context_str}\n\n"
         "Please provide your initial co-pilot analysis, relevant concepts, proposed outline, and scoping questions."
     )
@@ -426,8 +550,8 @@ def start_studio_session(
     from backend.llm_audit import new_request_id
     req_id = new_request_id()
     fallback_welcome = (
-        f"Welcome to the Assignment Studio for **{clean_course}**! I've ingested your prompt:\n\n"
-        f"> *\"{clean_prompt[:200]}...\"*\n\n"
+        f"Welcome to the Assignment Studio for **{clean_course}**! I've ingested your materials:\n\n"
+        f"> *\"{user_chat_content[:200]}...\"*\n\n"
         "Based on our course materials, I will help you structure and synthesize a rigorous document. "
         "Shall we proceed with a standard 4-part academic structure (Problem Formulation, Theoretical Analysis, Methodology, and Discussion), "
         "or do you have specific sections in mind? You can reply with adjustments or say **'Generate First Draft'** to begin drafting."
@@ -437,7 +561,7 @@ def start_studio_session(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             task_type=TaskType.ASSIGNMENT,
-            max_tokens=1400,
+            max_tokens=STUDIO_DISCUSSION_MAX_TOKENS,
             preferred_model=model_name,
             request_id=req_id,
             course_name=clean_course,
@@ -445,7 +569,7 @@ def start_studio_session(
         if _is_offline_fallback(co_pilot_reply):
             co_pilot_reply = fallback_welcome
     except Exception as llm_err:
-        logger.error(f"[Studio Start LLM Error]: {llm_err}")
+        logger.exception("[Studio Start] state=llm_failed session_id=%s request_id=%s error=%s", session_id, req_id, llm_err)
         co_pilot_reply = fallback_welcome
 
     from backend.ai_metadata import resolve_model_display_name, utc_now_iso
@@ -456,7 +580,7 @@ def start_studio_session(
         {
             "message_id": _new_message_id(),
             "role": "user",
-            "content": clean_prompt,
+            "content": user_chat_content,
             "timestamp": gen_at
         },
         {
@@ -477,7 +601,7 @@ def start_studio_session(
         course_name=clean_course,
         user_email=clean_email,
         title=auto_title,
-        problem_statement=clean_prompt,
+        problem_statement=effective_prompt,
         chat_history=initial_chat,
         citations=citations,
         draft_markdown="",
@@ -485,8 +609,8 @@ def start_studio_session(
         selected_model=model_name
     )
     logger.info(
-        f"[Studio Start] Session {session_id} created in {response_time_ms}ms "
-        f"(req_id={req_id}, citations={len(citations)}, reply_chars={len(co_pilot_reply)})"
+        "[Studio Start] state=created session_id=%s request_id=%s elapsed_ms=%s citations=%s reply_chars=%s workspace_files=%s",
+        session_id, req_id, response_time_ms, len(citations), len(co_pilot_reply), len(workspace_files),
     )
 
     return {
@@ -497,6 +621,7 @@ def start_studio_session(
         "chat_history": initial_chat,
         "draft_markdown": "",
         "citations": citations,
+        "workspace_files": workspace_files,
         "selected_model": model_name,
         "model": friendly_model,
         "generated_at": gen_at,
@@ -715,6 +840,48 @@ def _extract_pinned_constraints(chat_history: Optional[List[Dict[str, Any]]]) ->
     return pinned[:8]
 
 
+def _format_recent_dialogue_lines(
+    messages: Optional[List[Dict[str, Any]]],
+    *,
+    user_label: str = "STUDENT",
+    assistant_label: str = "CO-PILOT",
+    user_char_limit: Optional[int] = None,
+    assistant_char_limit: int = 1200,
+    latest_assistant_char_limit: int = 2500,
+    include_notebook_metadata: bool = False,
+) -> List[str]:
+    """Format recent chat turns with generous budget for the latest assistant reply."""
+    valid = [m for m in (messages or []) if isinstance(m, dict)]
+    last_assistant_idx = max(
+        (i for i, m in enumerate(valid) if str(m.get("role") or "").lower() != "user"),
+        default=-1,
+    )
+    lines: List[str] = []
+    for i, m in enumerate(valid):
+        is_user = str(m.get("role") or "user").lower() == "user"
+        role = user_label if is_user else assistant_label
+        content = str(m.get("content") or "").strip()
+        limit = user_char_limit if is_user else (
+            latest_assistant_char_limit if i == last_assistant_idx else assistant_char_limit
+        )
+        if limit and len(content) > limit:
+            content = content[:limit] + "..."
+        if include_notebook_metadata:
+            if m.get("code"):
+                content += f"\n[Suggested Code]\n{str(m['code'])[:400]}"
+            elif isinstance(m.get("actions"), list) and m["actions"]:
+                act_desc = ", ".join(
+                    f"{a.get('type')}({a.get('title') or a.get('cell_index', '')})"
+                    for a in m["actions"][:4]
+                    if isinstance(a, dict)
+                )
+                if act_desc:
+                    content += f"\n[Proposed Actions: {act_desc}]"
+        if content:
+            lines.append(f"{role}: {content}")
+    return lines
+
+
 def _format_working_memory_dialogue(
     chat_history: Optional[List[Dict[str, Any]]],
     recent_window: int = 6,
@@ -747,15 +914,13 @@ def _format_working_memory_dialogue(
         if digest_lines:
             sections.append("EARLIER CONVERSATION DIGEST:\n" + "\n".join(digest_lines))
 
-    recent_lines: List[str] = []
-    for m in chat_history[-recent_window:]:
-        if not isinstance(m, dict):
-            continue
-        role = "STUDENT" if m.get("role") == "user" else "CO-PILOT"
-        content = (m.get("content") or "").strip()
-        if role == "CO-PILOT" and len(content) > 400:
-            content = content[:400] + "..."
-        recent_lines.append(f"{role}: {content}")
+    recent_lines = _format_recent_dialogue_lines(
+        chat_history[-recent_window:],
+        user_label="STUDENT",
+        assistant_label="CO-PILOT",
+        assistant_char_limit=1200,
+        latest_assistant_char_limit=2500,
+    )
     if recent_lines:
         sections.append("RECENT VERBATIM DIALOGUE:\n" + "\n".join(recent_lines))
 
@@ -770,6 +935,7 @@ def generate_first_draft(
     course_context: str,
     model_name: Optional[str] = None,
     session_id: Optional[str] = None,
+    request_id: Optional[str] = None,
 ) -> str:
     """Synthesize a complete, rigorous, course-grounded first draft (Jupyter Notebook or Academic Document)."""
     t_draft = time.perf_counter()
@@ -825,7 +991,7 @@ def generate_first_draft(
             logger.warning(f"[Studio Draft Literature Notice]: {lit_err}")
 
     ws_files_block = ""
-    if is_notebook and session_id:
+    if session_id:
         try:
             from backend.colab_kernel_service import get_dataset_schema_context, rehydrate_session_files_from_gcs
             rehydrate_session_files_from_gcs(session_id, course_name)
@@ -865,6 +1031,8 @@ def generate_first_draft(
         max_tokens=16384 if is_complex_nb else 8192,
         timeout=120 if is_complex_nb else 75,
         preferred_model=effective_model,
+        request_id=request_id,
+        course_name=course_name,
     )
     clean_draft = draft.strip()
     if _is_offline_fallback(clean_draft):
@@ -883,7 +1051,8 @@ def refine_existing_draft(
     user_feedback: str,
     course_context: str,
     chat_history: Optional[List[Dict[str, Any]]] = None,
-    model_name: Optional[str] = None
+    model_name: Optional[str] = None,
+    request_id: Optional[str] = None,
 ) -> Tuple[str, str]:
     """Iteratively revise the existing draft according to user critique and conversational history, returning (updated_draft, explanation)."""
     system_prompt = (
@@ -935,7 +1104,9 @@ def refine_existing_draft(
             user_prompt=user_prompt,
             task_type=TaskType.ASSIGNMENT,
             max_tokens=8192,
-            preferred_model=model_name
+            preferred_model=model_name,
+            request_id=request_id,
+            course_name=course_name,
         )
 
         res_str = raw_res.strip()
@@ -1038,7 +1209,8 @@ def studio_chat_turn(
     user_message: str,
     user_email: Optional[str] = None,
     model_name: Optional[str] = None,
-    action: Optional[str] = None
+    action: Optional[str] = None,
+    rewind_to_index: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Handle one conversational turn in the Studio session.
@@ -1058,7 +1230,14 @@ def studio_chat_turn(
     title = record.get("title") or "Assignment Studio"
     problem_statement = record.get("problem_statement") or ""
     current_draft = record.get("draft_markdown") or ""
-    chat_history = record.get("chat_history") or []
+    chat_history = list(record.get("chat_history") or [])
+    if rewind_to_index is not None:
+        clamped_idx = max(0, min(int(rewind_to_index), len(chat_history)))
+        logger.info(
+            "[Studio Chat] state=rewinding session_id=%s prev_turns=%s rewind_to_index=%s",
+            session_id, len(chat_history), clamped_idx,
+        )
+        chat_history = chat_history[:clamped_idx]
     citations = record.get("citations") or []
     current_status = record.get("status") or "discussing"
     active_model = (model_name or "").strip() or record.get("selected_model") or None
@@ -1141,6 +1320,7 @@ def studio_chat_turn(
                     course_context,
                     model_name=active_model,
                     session_id=session_id,
+                    request_id=req_id,
                 )
                 ai_reply = (
                     f"I have synthesized the **First Draft** of your document based on our discussion and grounded it in the "
@@ -1171,7 +1351,7 @@ def studio_chat_turn(
                     f"Student Question:\n{clean_msg}"
                 ),
                 task_type=TaskType.ASSIGNMENT,
-                max_tokens=1000,
+                max_tokens=STUDIO_DISCUSSION_MAX_TOKENS,
                 preferred_model=active_model,
                 request_id=req_id,
                 course_name=cname,
@@ -1189,7 +1369,8 @@ def studio_chat_turn(
                 user_feedback=clean_msg,
                 course_context=course_context,
                 chat_history=chat_history,
-                model_name=active_model
+                model_name=active_model,
+                request_id=req_id,
             )
             current_draft = updated_draft
             ai_reply = explanation
@@ -1209,7 +1390,7 @@ def studio_chat_turn(
                 system_prompt=system_prompt,
                 user_prompt=f"Working Memory:\n{recent_history}\n\nCourse Context:\n{course_context}\n\nRespond to the user's latest message:",
                 task_type=TaskType.ASSIGNMENT,
-                max_tokens=1000,
+                max_tokens=STUDIO_DISCUSSION_MAX_TOKENS,
                 preferred_model=active_model,
                 request_id=req_id,
                 course_name=cname,
@@ -3356,25 +3537,16 @@ def colab_notebook_chat(
         cell_blocks.append(block)
     notebook_str = "\n\n".join(cell_blocks) if cell_blocks else "Notebook is currently empty."
 
-    # Prior conversation turns (last 12 messages)
-    history_lines: List[str] = []
-    for m in (chat_history or [])[-12:]:
-        if not isinstance(m, dict):
-            continue
-        role = str(m.get("role") or "user").upper()
-        content = str(m.get("content") or "").strip()[:1200]
-        if m.get("code"):
-            content += f"\n[Suggested Code]\n{str(m['code'])[:400]}"
-        elif isinstance(m.get("actions"), list) and m["actions"]:
-            act_desc = ", ".join(
-                f"{a.get('type')}({a.get('title') or a.get('cell_index', '')})"
-                for a in m["actions"][:4]
-                if isinstance(a, dict)
-            )
-            if act_desc:
-                content += f"\n[Proposed Actions: {act_desc}]"
-        if content:
-            history_lines.append(f"{role}: {content}")
+    # Prior conversation turns (last 12 messages) — reuses shared dialogue formatter
+    history_lines = _format_recent_dialogue_lines(
+        (chat_history or [])[-12:],
+        user_label="USER",
+        assistant_label="ASSISTANT",
+        user_char_limit=1200,
+        assistant_char_limit=1200,
+        latest_assistant_char_limit=2500,
+        include_notebook_metadata=True,
+    )
     history_str = "\n".join(history_lines) if history_lines else "No prior messages."
 
     system_prompt = (

@@ -1061,3 +1061,144 @@ def test_working_memory_preserves_turn_1_constraints_after_25_turns():
     assert len(wm) < 4000
 
 
+def test_studio_start_with_files_optional_prompt_and_samples(mock_llm_responses, monkeypatch):
+    """Studio starts with empty prompt when Question + Sample PDFs are uploaded and persists them in workspace."""
+    from backend import slide_parser, colab_kernel_service
+
+    def fake_parse_slide(raw_bytes, filename="doc.pdf"):
+        text = raw_bytes.decode("utf-8", errors="ignore")
+        return [{"slide_number": 1, "title": filename, "text": text}]
+
+    monkeypatch.setattr(slide_parser, "parse_slide_document", fake_parse_slide)
+    monkeypatch.setattr(colab_kernel_service, "upload_session_file", lambda sid, c, fn, b: {"filename": fn, "size_bytes": len(b)})
+    uploaded_names = []
+
+    def tracking_upload(sid, c, fn, b):
+        uploaded_names.append(fn)
+        return {"filename": fn, "size_bytes": len(b)}
+
+    monkeypatch.setattr(colab_kernel_service, "upload_session_file", tracking_upload)
+    monkeypatch.setattr(
+        colab_kernel_service,
+        "list_session_files",
+        lambda sid, c="": [{"filename": fn, "size_bytes": 64} for fn in uploaded_names],
+    )
+
+    resp = client.post(
+        "/api/course/NLP-101/assignments/studio/start-with-files",
+        files=[
+            ("question_files", ("hw1_questions.pdf", b"%PDF-1.4 Question 1: Derive Viterbi algorithm.", "application/pdf")),
+            ("question_files", ("hw1_rubric.pdf", b"%PDF-1.4 Rubric: 50% derivation, 50% analysis.", "application/pdf")),
+            ("sample_files", ("sample_solution.pdf", b"%PDF-1.4 Sample Answer Format: Abstract, Derivation, Results.", "application/pdf")),
+        ],
+        data={"prompt": ""},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "success"
+    assert body["title"] == "hw1 questions"
+    assert len(body["workspace_files"]) == 3
+    assert set(uploaded_names) == {"hw1_questions.pdf", "hw1_rubric.pdf", "sample_solution.pdf"}
+
+    user_msg = body["chat_history"][0]["content"]
+    assert "hw1_questions.pdf" in user_msg
+    assert "sample_solution.pdf" in user_msg
+    assert "Derive Viterbi algorithm" not in user_msg  # concise chat bubble
+
+    rec = db_manager.get_assignment_by_id(body["session_id"])
+    assert "### Question / Assignment Document(s)" in rec["problem_statement"]
+    assert "### Sample / Reference Document(s)" in rec["problem_statement"]
+    assert "Derive Viterbi algorithm" in rec["problem_statement"]
+    assert "Sample Answer Format" in rec["problem_statement"]
+
+
+def test_studio_start_with_files_validation_errors(mock_llm_responses):
+    """Rejects empty prompt + no files, non-PDF files, and >10 PDFs with 400."""
+    # 1. Empty prompt and no files
+    r_empty = client.post(
+        "/api/course/NLP-101/assignments/studio/start-with-files",
+        data={"prompt": "   "},
+    )
+    assert r_empty.status_code == 400
+
+    # 2. Non-PDF file rejected
+    r_bad_ext = client.post(
+        "/api/course/NLP-101/assignments/studio/start-with-files",
+        files=[("question_files", ("notes.txt", b"Plain text not a PDF", "text/plain"))],
+    )
+    assert r_bad_ext.status_code == 400
+
+    # 3. More than 10 PDFs rejected
+    too_many = [
+        ("question_files", (f"q{i}.pdf", b"%PDF-1.4 sample content bytes", "application/pdf"))
+        for i in range(11)
+    ]
+    r_too_many = client.post(
+        "/api/course/NLP-101/assignments/studio/start-with-files",
+        files=too_many,
+    )
+    assert r_too_many.status_code == 400
+
+
+def test_working_memory_preserves_multi_option_copilot_suggestions():
+    """Latest Co-Pilot turn keeps multi-option suggestions intact beyond 400 chars (regression for 1848440d)."""
+    from backend.assignment_studio_service import _format_working_memory_dialogue
+
+    suggestions_reply = (
+        "Here are 3 SNLP project ideas:\n\n"
+        + "### 1. Voice-Enabled Lecture Summarizer\n" + ("Details about option one. " * 25) + "\n\n"
+        + "### 2. Multilingual Intent Classifier\n" + ("Details about option two. " * 25) + "\n\n"
+        + "### 3. Clinical Speech-to-SOAP Note Extractor\n" + ("Details about option three. " * 15)
+    )
+    history = [
+        {"role": "user", "content": "Suggest some real-world SNLP problems."},
+        {"role": "assistant", "content": suggestions_reply},
+        {"role": "user", "content": "i like the 3rd suggestion"},
+    ]
+    wm = _format_working_memory_dialogue(history, recent_window=6)
+    assert "### 1. Voice-Enabled Lecture Summarizer" in wm
+    assert "### 3. Clinical Speech-to-SOAP Note Extractor" in wm
+    assert "i like the 3rd suggestion" in wm
+
+
+def test_studio_chat_rewind_to_index_truncates_db_history_and_validates(mock_llm_responses):
+    """Retrying an earlier turn via rewind_to_index rewinds DB chat_history cleanly and rejects negative index."""
+    init_res = start_studio_session(
+        course_name="NLP-101",
+        user_email="student@iiitdwd.ac.in",
+        role="student",
+        prompt="Initial prompt.",
+    )
+    sid = init_res["session_id"]
+
+    # Add Turn 2 (user + assistant) -> 4 messages total
+    r1 = client.post(f"/api/course/NLP-101/assignments/studio/{sid}/chat", json={"message": "Second question"})
+    assert r1.status_code == 200
+    assert len(r1.json()["chat_history"]) == 4
+
+    # Add Turn 3 (user + assistant) -> 6 messages total
+    r2 = client.post(f"/api/course/NLP-101/assignments/studio/{sid}/chat", json={"message": "Third question"})
+    assert r2.status_code == 200
+    assert len(r2.json()["chat_history"]) == 6
+
+    # Rewind to index 2 (Second question) and retry -> should have 4 messages total (0,1 + retried 2,3)
+    r_retry = client.post(
+        f"/api/course/NLP-101/assignments/studio/{sid}/chat",
+        json={"message": "Second question", "rewind_to_index": 2},
+    )
+    assert r_retry.status_code == 200
+    body = r_retry.json()
+    assert len(body["chat_history"]) == 4
+    assert body["chat_history"][2]["content"] == "Second question"
+
+    # Negative rewind_to_index rejected by Pydantic validation (422)
+    r_neg = client.post(
+        f"/api/course/NLP-101/assignments/studio/{sid}/chat",
+        json={"message": "Invalid", "rewind_to_index": -1},
+    )
+    assert r_neg.status_code == 422
+
+
+
+
+

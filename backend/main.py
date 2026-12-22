@@ -7796,6 +7796,7 @@ class StudioChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=30000)
     model_name: Optional[str] = Field(default=None, max_length=120)
     action: Optional[str] = Field(default=None, max_length=60)
+    rewind_to_index: Optional[int] = Field(default=None, ge=0)
 
 
 class StudioDraftUpdateRequest(BaseModel):
@@ -7843,6 +7844,84 @@ def start_assignment_studio_endpoint(
     return res
 
 
+def _read_validated_studio_pdfs(files: List[UploadFile], label: str) -> List[tuple]:
+    """Validate and read bounded PDF uploads for Assignment Studio."""
+    validated: List[tuple] = []
+    for upload in files:
+        if not upload or not upload.filename:
+            continue
+        safe_name = _sanitize_safe_filename(upload.filename, default="document.pdf")
+        if not safe_name.lower().endswith(".pdf"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Only PDF documents (.pdf) are supported for {label} (got '{safe_name}').",
+            )
+        pdf_bytes = _read_upload_sync_bounded(upload.file, MAX_PDF_UPLOAD_BYTES, label=label)
+        if not pdf_bytes or len(pdf_bytes) < 10:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Uploaded PDF '{safe_name}' is empty or unreadable.",
+            )
+        validated.append((safe_name, pdf_bytes))
+    return validated
+
+
+@app.post("/api/course/{course_name}/assignments/studio/start-with-files")
+def start_assignment_studio_with_files_endpoint(
+    course_name: str,
+    question_files: List[UploadFile] = File(default=[]),
+    sample_files: List[UploadFile] = File(default=[]),
+    prompt: Optional[str] = Form(default=None),
+    title: Optional[str] = Form(default=None),
+    model_name: Optional[str] = Form(default=None),
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Initialize a Studio session from uploaded Question/Sample PDFs and/or an optional prompt."""
+    from backend.assignment_studio_service import MAX_STUDIO_UPLOAD_PDFS, start_studio_session
+
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    clean_prompt = (prompt or "").strip()
+    if len(clean_prompt) > 50000:
+        raise HTTPException(status_code=400, detail="Problem statement exceeds maximum length (50,000 chars).")
+    if title and len(title) > 300:
+        raise HTTPException(status_code=400, detail="Title exceeds maximum length (300 chars).")
+    if model_name and len(model_name) > 120:
+        raise HTTPException(status_code=400, detail="Model name exceeds maximum length (120 chars).")
+
+    q_data = _read_validated_studio_pdfs(question_files, label="Question PDF")
+    s_data = _read_validated_studio_pdfs(sample_files, label="Sample PDF")
+    total_pdfs = len(q_data) + len(s_data)
+    if total_pdfs > MAX_STUDIO_UPLOAD_PDFS:
+        logger.warning("[Studio Start] state=validation_failed course=%s reason=too_many_pdfs count=%s", clean_course, total_pdfs)
+        raise HTTPException(
+            status_code=400,
+            detail=f"You can upload at most {MAX_STUDIO_UPLOAD_PDFS} PDFs at once (got {total_pdfs}).",
+        )
+    if not clean_prompt and total_pdfs == 0:
+        logger.warning("[Studio Start] state=validation_failed course=%s reason=empty_prompt_and_files", clean_course)
+        raise HTTPException(
+            status_code=400,
+            detail="Provide a problem statement or attach at least one Question or Sample PDF.",
+        )
+
+    caller_email = (current_user.get("email") or "").strip().lower()
+    derived_role = "tutor" if _is_course_tutor(clean_course, current_user) else "student"
+    logger.info(
+        "[Studio Start] state=starting_with_files course=%s role=%s question_pdfs=%s sample_pdfs=%s has_prompt=%s model=%s",
+        clean_course, derived_role, len(q_data), len(s_data), bool(clean_prompt), model_name or "auto",
+    )
+    return start_studio_session(
+        course_name=clean_course,
+        user_email=caller_email,
+        role=derived_role,
+        prompt=clean_prompt,
+        title=title,
+        model_name=model_name,
+        question_files_data=q_data,
+        sample_files_data=s_data,
+    )
+
+
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/chat")
 def studio_chat_turn_endpoint(
     course_name: str,
@@ -7866,7 +7945,8 @@ def studio_chat_turn_endpoint(
             user_message=payload.message,
             user_email=caller_email,
             model_name=payload.model_name,
-            action=payload.action
+            action=payload.action,
+            rewind_to_index=payload.rewind_to_index,
         )
         return res
     except ValueError as ve:

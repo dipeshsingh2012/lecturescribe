@@ -63,6 +63,7 @@ def test_unauthenticated_requests_rejected_with_401():
     """All protected assignment/studio/notebook/grading/role routes reject missing Bearer tokens."""
     course = "Data-Science-101"
     assert client.post(f"/api/course/{course}/assignments/studio/start", json={"prompt": "test"}).status_code == 401
+    assert client.post(f"/api/course/{course}/assignments/studio/start-with-files", data={"prompt": "test"}).status_code == 401
     assert client.post(f"/api/course/{course}/assignments/studio/s1/compile-ipynb", json={"draft_markdown": "```python\nprint(1)\n```"}).status_code == 401
     assert client.post(f"/api/course/{course}/assignments/studio/s1/notebook/execute-cell", json={"code": "print(1)"}).status_code == 401
     assert client.patch("/api/auth/role", json={"role": "tutor", "update_system_role": True}).status_code == 401

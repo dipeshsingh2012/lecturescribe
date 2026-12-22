@@ -25,6 +25,7 @@ export default function NotebookStyleCheckModal({
   open,
   loading,
   fixingKey,
+  fixAllProgress = null,
   error,
   result,
   onClose,
@@ -32,6 +33,7 @@ export default function NotebookStyleCheckModal({
   onJumpToCell,
   onQuickClean,
   onNaturalizeCell,
+  onFixAll,
   canRevert = false,
   onRevert,
   onRunAndVerify,
@@ -161,18 +163,36 @@ export default function NotebookStyleCheckModal({
                   </Button>
                 )}
               </Box>
-              {hasAutoCleanable && (
-                <Button
-                  size="small"
-                  variant="contained"
-                  disabled={Boolean(fixingKey)}
-                  startIcon={fixingKey === 'quick_clean' ? <CircularProgress size={13} color="inherit" /> : <Wand2 size={13} />}
-                  onClick={onQuickClean}
-                  sx={{ textTransform: 'none', fontWeight: 700 }}
-                >
-                  Quick Clean Boilerplate
-                </Button>
-              )}
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+                {hasAutoCleanable && (
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    disabled={Boolean(fixingKey)}
+                    startIcon={fixingKey === 'quick_clean' ? <CircularProgress size={13} color="inherit" /> : <Wand2 size={13} />}
+                    onClick={onQuickClean}
+                    sx={{ textTransform: 'none', fontWeight: 700, color: '#e8eaed', borderColor: '#5f6368' }}
+                  >
+                    Quick Clean Boilerplate
+                  </Button>
+                )}
+                {findings.length > 0 && onFixAll && (
+                  <Button
+                    size="small"
+                    variant="contained"
+                    disabled={Boolean(fixingKey)}
+                    startIcon={fixingKey === 'fix_all' ? <CircularProgress size={13} color="inherit" /> : <Sparkles size={13} />}
+                    onClick={onFixAll}
+                    sx={{ textTransform: 'none', fontWeight: 700 }}
+                  >
+                    {fixingKey === 'fix_all'
+                      ? fixAllProgress?.total
+                        ? `Fixing ${fixAllProgress.completed}/${fixAllProgress.total}…`
+                        : 'Fixing All…'
+                      : 'Fix All'}
+                  </Button>
+                )}
+              </Box>
             </Box>
 
             {findings.length === 0 ? (

@@ -40,7 +40,10 @@ import {
   ExternalLink,
   Maximize2,
   Minimize2,
-  X
+  X,
+  FolderOpen,
+  ChevronDown,
+  ChevronUp
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkMath from 'remark-math';
@@ -51,11 +54,21 @@ import { normalizeCourseSlug } from '../../utils/routing';
 import {
   isNotebookContent,
   downloadDraftAsIpynb,
-  downloadIpynbObject
+  downloadIpynbObject,
+  draftMarkdownToStyleCells,
+  notebookCellsToMarkdown
 } from '../../utils/notebookUtils';
 import ColabNotebookEditor from './ColabNotebookEditor';
+import StudioPdfUploadSection from './StudioPdfUploadSection';
+import StudioWorkspaceFilesBar from './StudioWorkspaceFilesBar';
+import NotebookStyleCheckModal from './NotebookStyleCheckModal';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
+import ChatMessageActionsBar from '../common/ChatMessageActionsBar';
 import { getAuthHeaders, isSafeExternalUrl } from '../../utils/authHeaders';
+import { useNotebookChromeStore } from '../../store/notebookChromeStore';
+import { useFullPageWorkspaceHeight } from '../../hooks/useFullPageWorkspaceHeight';
+import { useNotebookStyleCheck } from '../../hooks/useNotebookStyleCheck';
+import { downloadAuthenticatedUrl } from '../../hooks/useWorkspaceFilePreview';
 
 export default function AssignmentStudio({
   courseName = 'Active Course',
@@ -69,6 +82,19 @@ export default function AssignmentStudio({
   userName = ''
 }) {
   const courseSlug = normalizeCourseSlug(courseName);
+  const workspaceRef = useRef(null);
+  const isChromeCollapsed = useNotebookChromeStore((s) => s.isOuterChromeCollapsed);
+  const enterNotebookMode = useNotebookChromeStore((s) => s.enterNotebookMode);
+  const exitNotebookMode = useNotebookChromeStore((s) => s.exitNotebookMode);
+  const toggleOuterHeader = useNotebookChromeStore((s) => s.toggleOuterChrome);
+  const workspaceHeight = useFullPageWorkspaceHeight(workspaceRef, isChromeCollapsed);
+
+  useEffect(() => {
+    enterNotebookMode();
+    return () => {
+      exitNotebookMode();
+    };
+  }, [enterNotebookMode, exitNotebookMode]);
 
   // Storage Keys for persistent progress across tab switches and refreshes
   const activeSessionKey = `lecturescribe_active_studio_session_${courseSlug}`;
@@ -90,6 +116,10 @@ export default function AssignmentStudio({
 
   const [title, setTitle] = useState('');
   const [problemPrompt, setProblemPrompt] = useState('');
+  const [questionFiles, setQuestionFiles] = useState([]);
+  const [sampleFiles, setSampleFiles] = useState([]);
+  const [workspaceFiles, setWorkspaceFiles] = useState([]);
+  const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
   const [hasRestoredDraft, setHasRestoredDraft] = useState(false);
   const [chatHistory, setChatHistory] = useState([]);
   const [draftMarkdown, setDraftMarkdown] = useState('');
@@ -104,12 +134,29 @@ export default function AssignmentStudio({
   // UI state
   const [loadingSession, setLoadingSession] = useState(false);
   const [sendingMessage, setSendingMessage] = useState(false);
+  const sendingMessageRef = useRef(false);
+  const chatMutationSeqRef = useRef(0);
   const [messageInput, setMessageInput] = useState('');
   const [compilingPdf, setCompilingPdf] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [compilingIpynb, setCompilingIpynb] = useState(false);
   const [verifyingContent, setVerifyingContent] = useState(false);
   const [verificationReport, setVerificationReport] = useState(null);
   const [showVerificationPanel, setShowVerificationPanel] = useState(false);
+  const [styleModalOpen, setStyleModalOpen] = useState(false);
+  const [canRevertStyleFix, setCanRevertStyleFix] = useState(false);
+  const styleSnapshotRef = useRef(null);
+  const {
+    result: styleCheckResult,
+    loading: styleCheckLoading,
+    fixingKey: styleFixingKey,
+    fixAllProgress: styleFixAllProgress,
+    error: styleCheckError,
+    runStyleCheck,
+    runQuickClean,
+    runNaturalizeCell,
+    runFixAll
+  } = useNotebookStyleCheck({ courseSlug, sessionId });
   const [isExecutingApproved, setIsExecutingApproved] = useState(false);
   const [pdfDownloadUrl, setPdfDownloadUrl] = useState(null);
   const [ipynbDownloadUrl, setIpynbDownloadUrl] = useState(null);
@@ -124,6 +171,8 @@ export default function AssignmentStudio({
   const [savingDraft, setSavingDraft] = useState(false);
   const [copiedDraft, setCopiedDraft] = useState(false);
   const [copiedMsgKey, setCopiedMsgKey] = useState(null);
+  const [editingMsgIdx, setEditingMsgIdx] = useState(null);
+  const [editingMsgText, setEditingMsgText] = useState('');
   const [isFullPagePreview, setIsFullPagePreview] = useState(false);
   const [errorMsg, setErrorMsg] = useState(null);
 
@@ -303,7 +352,8 @@ export default function AssignmentStudio({
 
   // Load existing session data from backend
   const fetchSessionData = async (targetId, showSpinner = true) => {
-    if (!targetId || !courseSlug) return;
+    if (!targetId || targetId === 'new' || !courseSlug) return;
+    const seqAtStart = chatMutationSeqRef.current;
     if (showSpinner) setLoadingSession(true);
     try {
       const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(targetId)}`, {
@@ -312,6 +362,12 @@ export default function AssignmentStudio({
       if (!res.ok) throw new Error('Could not load studio session');
       const data = await res.json();
 
+      // Never overwrite in-flight or newer local chat mutations (e.g. tab-focus refresh racing with Retry)
+      if (!showSpinner && (sendingMessageRef.current || chatMutationSeqRef.current !== seqAtStart)) {
+        return;
+      }
+
+      fetchedSessionRef.current = data.session_id;
       setSessionId(data.session_id);
       if (onSessionChange && initialSessionId !== data.session_id) {
         onSessionChange(data.session_id);
@@ -357,8 +413,10 @@ export default function AssignmentStudio({
 
   // Load existing session once if initialSessionId or restored sessionId is provided
   useEffect(() => {
-    const targetSessionId = initialSessionId || sessionId;
-    if (!targetSessionId || !courseSlug) return;
+    const normalizedInitialId =
+      initialSessionId && initialSessionId !== 'new' ? initialSessionId : null;
+    const targetSessionId = normalizedInitialId || sessionId;
+    if (!targetSessionId || targetSessionId === 'new' || !courseSlug) return;
     if (fetchedSessionRef.current === targetSessionId) return;
     fetchedSessionRef.current = targetSessionId;
     fetchSessionData(targetSessionId, true);
@@ -395,24 +453,70 @@ export default function AssignmentStudio({
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [sessionId, courseSlug, sendingMessage]);
 
+  const baseNotebookFilesUrl =
+    sessionId && courseSlug
+      ? `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook`
+      : null;
+
+  useEffect(() => {
+    if (!baseNotebookFilesUrl) return undefined;
+    let active = true;
+    fetch(`${baseNotebookFilesUrl}/files`, { headers: getAuthHeaders() })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && Array.isArray(data?.files)) {
+          setWorkspaceFiles(data.files);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [baseNotebookFilesUrl]);
+
   // Start new studio session
+  const hasStartInput = Boolean(
+    problemPrompt.trim() || questionFiles.length > 0 || sampleFiles.length > 0
+  );
+
   const handleStartSession = async (e) => {
     e?.preventDefault();
-    if (!problemPrompt.trim() || !courseSlug) return;
+    if (!hasStartInput || !courseSlug) return;
 
+    sendingMessageRef.current = true;
+    chatMutationSeqRef.current += 1;
     setSendingMessage(true);
     setErrorMsg(null);
     const t0 = performance.now();
+    const hasFiles = questionFiles.length > 0 || sampleFiles.length > 0;
     try {
-      const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/start`, {
-        method: 'POST',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          prompt: problemPrompt.trim(),
-          title: title.trim() || undefined,
-          model_name: selectedModel || undefined
-        })
-      });
+      let res;
+      if (hasFiles) {
+        const formData = new FormData();
+        questionFiles.forEach((f) => formData.append('question_files', f));
+        sampleFiles.forEach((f) => formData.append('sample_files', f));
+        if (problemPrompt.trim()) formData.append('prompt', problemPrompt.trim());
+        if (title.trim()) formData.append('title', title.trim());
+        if (selectedModel) formData.append('model_name', selectedModel);
+        res = await fetch(
+          `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/start-with-files`,
+          {
+            method: 'POST',
+            headers: getAuthHeaders(),
+            body: formData
+          }
+        );
+      } else {
+        res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/start`, {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            prompt: problemPrompt.trim(),
+            title: title.trim() || undefined,
+            model_name: selectedModel || undefined
+          })
+        });
+      }
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
@@ -428,12 +532,18 @@ export default function AssignmentStudio({
               : m
           )
         : [];
+      fetchedSessionRef.current = data.session_id;
       setSessionId(data.session_id);
       setTitle(data.title);
       setChatHistory(historyWithTime);
       setDraftMarkdown(data.draft_markdown || '');
       latestDraftRef.current = data.draft_markdown || '';
       setCitations(data.citations || []);
+      if (Array.isArray(data.workspace_files)) {
+        setWorkspaceFiles(data.workspace_files);
+      }
+      setQuestionFiles([]);
+      setSampleFiles([]);
       if (data.selected_model) {
         setSelectedModel(data.selected_model);
       }
@@ -451,29 +561,41 @@ export default function AssignmentStudio({
       console.error('Start studio session error:', err);
       setErrorMsg(err.message || 'Failed to initialize session.');
     } finally {
+      sendingMessageRef.current = false;
       setSendingMessage(false);
     }
   };
 
   // Send conversational chat turn (discussion, trigger draft, or iterate)
-  const handleSendMessage = async (customText = null, action = null) => {
+  const handleSendMessage = async (customText = null, action = null, options = {}) => {
     const textToSend = (customText || messageInput).trim();
     if (!textToSend || !sessionId || !courseSlug) return;
 
-    setMessageInput('');
-    if (inputStorageKey) {
-      try { localStorage.removeItem(inputStorageKey); } catch (e) {}
+    const rewindToIndex = typeof options.rewindToIndex === 'number' ? options.rewindToIndex : null;
+    const prevHistorySnapshot = chatHistory;
+
+    if (!customText) {
+      setMessageInput('');
+      if (inputStorageKey) {
+        try { localStorage.removeItem(inputStorageKey); } catch (e) {}
+      }
     }
+    sendingMessageRef.current = true;
+    chatMutationSeqRef.current += 1;
     setSendingMessage(true);
     setErrorMsg(null);
 
-    // Optimistically append user message
+    // Optimistically append (or rewind & append) user message
     const optimisticMessage = {
       role: 'user',
       content: textToSend,
       timestamp: new Date().toISOString()
     };
-    setChatHistory((prev) => [...prev, optimisticMessage]);
+    if (rewindToIndex !== null) {
+      setChatHistory([...prevHistorySnapshot.slice(0, rewindToIndex), optimisticMessage]);
+    } else {
+      setChatHistory((prev) => [...prev, optimisticMessage]);
+    }
 
     const t0 = performance.now();
     try {
@@ -483,7 +605,8 @@ export default function AssignmentStudio({
         body: JSON.stringify({
           message: textToSend,
           model_name: selectedModel || undefined,
-          action: action || undefined
+          action: action || undefined,
+          rewind_to_index: rewindToIndex !== null ? rewindToIndex : undefined
         })
       });
 
@@ -494,7 +617,14 @@ export default function AssignmentStudio({
 
       const data = await res.json();
       const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
-      if (data.assistant_message) {
+      if (rewindToIndex !== null && Array.isArray(data.chat_history)) {
+        const historyWithTime = data.chat_history.map((m, i, arr) =>
+          i === arr.length - 1 && m.role === 'assistant' && !m.response_time_ms
+            ? { ...m, response_time_ms: elapsedMs }
+            : m
+        );
+        setChatHistory(historyWithTime);
+      } else if (data.assistant_message) {
         const finalizedUserMsg = data.user_message || optimisticMessage;
         const finalizedAiMsg = data.assistant_message.response_time_ms
           ? data.assistant_message
@@ -515,6 +645,8 @@ export default function AssignmentStudio({
       if (data.draft_markdown) {
         setDraftMarkdown(data.draft_markdown);
         latestDraftRef.current = data.draft_markdown;
+        setVerificationReport(null);
+        setShowVerificationPanel(false);
         setEditorMode('preview'); // Automatically activate preview pane
         if (draftStorageKey) {
           try {
@@ -537,12 +669,51 @@ export default function AssignmentStudio({
       if (onAssignmentUpdated) onAssignmentUpdated();
     } catch (err) {
       console.error('Studio chat turn error:', err);
-      setChatHistory((prev) => prev.filter((m) => m !== optimisticMessage));
+      if (rewindToIndex !== null) {
+        setChatHistory(prevHistorySnapshot);
+      } else {
+        setChatHistory((prev) => prev.filter((m) => m !== optimisticMessage));
+      }
       if (!customText) setMessageInput(textToSend);
       setErrorMsg(err.message || 'Co-pilot communication error.');
     } finally {
+      sendingMessageRef.current = false;
       setSendingMessage(false);
     }
+  };
+
+  // Rewind conversation to the target user turn and re-send (mirrors Notebook retry)
+  const handleRetryMessage = (msgIdx) => {
+    if (sendingMessage) return;
+    let userIdx = msgIdx;
+    while (userIdx >= 0 && chatHistory[userIdx]?.role !== 'user') {
+      userIdx -= 1;
+    }
+    if (userIdx < 0) return;
+    const targetPrompt = String(chatHistory[userIdx]?.content || '').trim();
+    if (!targetPrompt) return;
+    handleSendMessage(targetPrompt, null, { rewindToIndex: userIdx });
+  };
+
+  const handleStartEditMessage = (msgIdx) => {
+    if (sendingMessage) return;
+    const target = chatHistory[msgIdx];
+    if (!target || target.role !== 'user') return;
+    setEditingMsgIdx(msgIdx);
+    setEditingMsgText(String(target.content || ''));
+  };
+
+  const handleCancelEditMessage = () => {
+    setEditingMsgIdx(null);
+    setEditingMsgText('');
+  };
+
+  const handleSaveEditMessage = async (msgIdx) => {
+    const trimmed = editingMsgText.trim();
+    if (!trimmed || sendingMessage) return;
+    setEditingMsgIdx(null);
+    setEditingMsgText('');
+    await handleSendMessage(trimmed, null, { rewindToIndex: msgIdx });
   };
 
   // Direct manual draft editing with immediate local backup and debounced cloud save
@@ -649,7 +820,78 @@ export default function AssignmentStudio({
     if (parts.length === 0) return;
 
     const prompt = `Please audit and fix the following content authenticity issues in the draft without inventing unverified papers:\n- ${parts.join('\n- ')}`;
+    setShowVerificationPanel(false);
+    setVerificationReport(null);
     await handleSendMessage(prompt);
+  };
+
+  const applyStyledDraft = (nextMarkdown, recheck = true) => {
+    setDraftMarkdown(nextMarkdown);
+    latestDraftRef.current = nextMarkdown;
+    flushDraftSave(nextMarkdown);
+    if (recheck) {
+      runStyleCheck({
+        cells: draftMarkdownToStyleCells(nextMarkdown),
+        includeCourseCritic: true
+      });
+    }
+  };
+
+  const handleOpenStyleCheck = () => {
+    if (!draftMarkdown.trim() || !sessionId) return;
+    setStyleModalOpen(true);
+    runStyleCheck({
+      cells: draftMarkdownToStyleCells(draftMarkdown),
+      includeCourseCritic: true
+    });
+  };
+
+  const handleStyleQuickClean = async () => {
+    const cells = draftMarkdownToStyleCells(draftMarkdown);
+    const res = await runQuickClean({ cells });
+    if (res?.updated_cells && res.changes_count > 0) {
+      styleSnapshotRef.current = draftMarkdown;
+      setCanRevertStyleFix(true);
+      applyStyledDraft(notebookCellsToMarkdown(res.updated_cells));
+    }
+  };
+
+  const handleStyleNaturalizeCell = async (finding) => {
+    const cells = draftMarkdownToStyleCells(draftMarkdown);
+    const cellFindings = (styleCheckResult?.findings || []).filter((f) => f.cell_index === finding.cell_index);
+    const res = await runNaturalizeCell({
+      cells,
+      cellIndex: finding.cell_index,
+      cellId: finding.cell_id,
+      findings: cellFindings
+    });
+    if (res?.updated_source && typeof res.cell_index === 'number' && cells[res.cell_index]) {
+      styleSnapshotRef.current = draftMarkdown;
+      setCanRevertStyleFix(true);
+      const nextCells = cells.map((c, idx) => (idx === res.cell_index ? { ...c, source: res.updated_source } : c));
+      applyStyledDraft(notebookCellsToMarkdown(nextCells));
+    }
+  };
+
+  const handleStyleFixAll = async () => {
+    const cells = draftMarkdownToStyleCells(draftMarkdown);
+    const res = await runFixAll({
+      cells,
+      findings: styleCheckResult?.findings || []
+    });
+    if (res?.updated_cells && res.fixed_count > 0) {
+      styleSnapshotRef.current = draftMarkdown;
+      setCanRevertStyleFix(true);
+      applyStyledDraft(notebookCellsToMarkdown(res.updated_cells));
+    }
+  };
+
+  const handleRevertStyleFix = () => {
+    if (!styleSnapshotRef.current) return;
+    const prevMd = styleSnapshotRef.current;
+    styleSnapshotRef.current = null;
+    setCanRevertStyleFix(false);
+    applyStyledDraft(prevMd);
   };
 
   // Compile PDF
@@ -684,6 +926,21 @@ export default function AssignmentStudio({
       setErrorMsg(err.message || 'Failed to compile PDF.');
     } finally {
       setCompilingPdf(false);
+    }
+  };
+
+  const handleDownloadPdf = async () => {
+    if (!pdfDownloadUrl || downloadingPdf) return;
+    setDownloadingPdf(true);
+    setErrorMsg(null);
+    try {
+      const safeTitle = (title || 'Assignment_Solution').trim().replace(/[^a-zA-Z0-9_\-]+/g, '_');
+      await downloadAuthenticatedUrl(pdfDownloadUrl, `${safeTitle}_Solution.pdf`);
+    } catch (err) {
+      console.error('PDF download error:', err);
+      setErrorMsg(err.message || 'Failed to download PDF.');
+    } finally {
+      setDownloadingPdf(false);
     }
   };
 
@@ -814,14 +1071,31 @@ export default function AssignmentStudio({
   // Render initial setup screen if session not started yet
   if (!sessionId) {
     return (
-      <Box sx={{ width: '100%', maxWidth: 900, mx: 'auto', p: 3 }}>
-        <Button
-          startIcon={<ArrowLeft size={16} />}
-          onClick={handleBackOrClose}
-          sx={{ mb: 3, textTransform: 'none', color: palette.textSecondary, fontWeight: 600 }}
-        >
-          Back to Assignments
-        </Button>
+      <Box sx={{ width: '100%', maxWidth: 960, mx: 'auto', px: { xs: 2, md: 3 }, py: 3 }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 2.5 }}>
+          <Button
+            startIcon={<ArrowLeft size={16} />}
+            onClick={handleBackOrClose}
+            sx={{ textTransform: 'none', color: palette.textSecondary, fontWeight: 600 }}
+          >
+            Back to Assignments
+          </Button>
+          <Tooltip title={isChromeCollapsed ? 'Show navigation header' : 'Hide navigation header'}>
+            <IconButton
+              size="small"
+              onClick={toggleOuterHeader}
+              aria-label={isChromeCollapsed ? 'Show navigation header' : 'Hide navigation header'}
+              sx={{
+                color: palette.textSecondary,
+                border: `1px solid ${palette.cardBorder}`,
+                borderRadius: 2,
+                p: 0.6
+              }}
+            >
+              {isChromeCollapsed ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
+            </IconButton>
+          </Tooltip>
+        </Box>
 
         <Paper
           elevation={0}
@@ -900,7 +1174,7 @@ export default function AssignmentStudio({
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
-                  if (problemPrompt.trim() && !sendingMessage) {
+                  if (hasStartInput && !sendingMessage) {
                     handleStartSession(e);
                   }
                 }
@@ -909,19 +1183,32 @@ export default function AssignmentStudio({
               size="small"
             />
 
+            <StudioPdfUploadSection
+              questionFiles={questionFiles}
+              sampleFiles={sampleFiles}
+              onQuestionFilesChange={setQuestionFiles}
+              onSampleFilesChange={setSampleFiles}
+              disabled={sendingMessage}
+              palette={palette}
+            />
+
             <TextField
               fullWidth
               multiline
               rows={5}
-              required
-              label="Problem Statement / Question / Prompt"
-              placeholder="Paste or type the problem statement, essay question, or research task here... (e.g. Compare Bahdanau vs Luong attention mechanisms, derive their mathematical formulations, and analyze computational complexity based on course lectures)"
+              required={questionFiles.length === 0 && sampleFiles.length === 0}
+              label={
+                questionFiles.length > 0 || sampleFiles.length > 0
+                  ? 'Problem Statement / Additional Instructions (Optional)'
+                  : 'Problem Statement / Question / Prompt (Optional if PDFs attached)'
+              }
+              placeholder="Paste or type the problem statement, essay question, or any extra instructions here... (optional when Question or Sample PDFs are attached)"
               value={problemPrompt}
               onChange={(e) => handlePromptChange(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                   e.preventDefault();
-                  if (problemPrompt.trim() && !sendingMessage) {
+                  if (hasStartInput && !sendingMessage) {
                     handleStartSession(e);
                   }
                 }
@@ -985,7 +1272,7 @@ export default function AssignmentStudio({
               <Button
                 type="submit"
                 variant="contained"
-                disabled={sendingMessage || !problemPrompt.trim()}
+                disabled={sendingMessage || !hasStartInput}
                 startIcon={sendingMessage ? <CircularProgress size={16} color="inherit" /> : <Sparkles size={16} />}
                 sx={{
                   textTransform: 'none',
@@ -1004,7 +1291,17 @@ export default function AssignmentStudio({
   }
 
   return (
-    <Box sx={{ width: '100%', height: 'calc(100vh - 120px)', minHeight: 650, display: 'flex', flexDirection: 'column' }}>
+    <Box
+      ref={workspaceRef}
+      data-testid="assignment-studio-workspace"
+      sx={{
+        width: '100%',
+        height: workspaceHeight,
+        minHeight: 540,
+        display: 'flex',
+        flexDirection: 'column'
+      }}
+    >
       {/* TOP ACTION BAR */}
       <Paper
         elevation={0}
@@ -1041,6 +1338,17 @@ export default function AssignmentStudio({
         </Box>
 
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
+          <Button
+            size="small"
+            variant={filesDrawerOpen ? 'contained' : 'outlined'}
+            startIcon={<FolderOpen size={14} />}
+            onClick={() => setFilesDrawerOpen((prev) => !prev)}
+            aria-label="Toggle Studio Workspace Files"
+            sx={{ textTransform: 'none', fontWeight: 700, fontSize: '0.76rem', borderRadius: 2 }}
+          >
+            Files{workspaceFiles.length > 0 ? ` (${workspaceFiles.length})` : ''}
+          </Button>
+
           {/* Dynamic Model Selector in active studio */}
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
             <FormControl size="small" sx={{ minWidth: 190 }}>
@@ -1081,57 +1389,59 @@ export default function AssignmentStudio({
             </Tooltip>
           </Box>
 
-          {/* Preview / Split / Edit Toggle */}
-          <Box sx={{ bgcolor: 'rgba(0,0,0,0.04)', borderRadius: 2, p: 0.5, display: 'flex', gap: 0.5 }}>
-            <Button
-              size="small"
-              startIcon={<Eye size={14} />}
-              onClick={() => handleToggleEditorMode('preview')}
-              sx={{
-                textTransform: 'none',
-                fontWeight: 700,
-                fontSize: '0.78rem',
-                borderRadius: 1.5,
-                bgcolor: editorMode === 'preview' ? palette.cardBg : 'transparent',
-                color: editorMode === 'preview' ? palette.primary : palette.textSecondary,
-                boxShadow: editorMode === 'preview' ? 1 : 0
-              }}
-            >
-              Preview
-            </Button>
-            <Button
-              size="small"
-              startIcon={<Columns size={14} />}
-              onClick={() => handleToggleEditorMode('split')}
-              sx={{
-                textTransform: 'none',
-                fontWeight: 700,
-                fontSize: '0.78rem',
-                borderRadius: 1.5,
-                bgcolor: editorMode === 'split' ? palette.cardBg : 'transparent',
-                color: editorMode === 'split' ? palette.primary : palette.textSecondary,
-                boxShadow: editorMode === 'split' ? 1 : 0
-              }}
-            >
-              Split
-            </Button>
-            <Button
-              size="small"
-              startIcon={<Edit3 size={14} />}
-              onClick={() => handleToggleEditorMode('edit')}
-              sx={{
-                textTransform: 'none',
-                fontWeight: 700,
-                fontSize: '0.78rem',
-                borderRadius: 1.5,
-                bgcolor: editorMode === 'edit' ? palette.cardBg : 'transparent',
-                color: editorMode === 'edit' ? palette.primary : palette.textSecondary,
-                boxShadow: editorMode === 'edit' ? 1 : 0
-              }}
-            >
-              Edit Raw {savingDraft && '...'}
-            </Button>
-          </Box>
+          {/* Preview / Split / Edit Toggle (shown once a draft exists) */}
+          {draftMarkdown.trim() && (
+            <Box sx={{ bgcolor: 'rgba(0,0,0,0.04)', borderRadius: 2, p: 0.5, display: 'flex', gap: 0.5 }}>
+              <Button
+                size="small"
+                startIcon={<Eye size={14} />}
+                onClick={() => handleToggleEditorMode('preview')}
+                sx={{
+                  textTransform: 'none',
+                  fontWeight: 700,
+                  fontSize: '0.78rem',
+                  borderRadius: 1.5,
+                  bgcolor: editorMode === 'preview' ? palette.cardBg : 'transparent',
+                  color: editorMode === 'preview' ? palette.primary : palette.textSecondary,
+                  boxShadow: editorMode === 'preview' ? 1 : 0
+                }}
+              >
+                Preview
+              </Button>
+              <Button
+                size="small"
+                startIcon={<Columns size={14} />}
+                onClick={() => handleToggleEditorMode('split')}
+                sx={{
+                  textTransform: 'none',
+                  fontWeight: 700,
+                  fontSize: '0.78rem',
+                  borderRadius: 1.5,
+                  bgcolor: editorMode === 'split' ? palette.cardBg : 'transparent',
+                  color: editorMode === 'split' ? palette.primary : palette.textSecondary,
+                  boxShadow: editorMode === 'split' ? 1 : 0
+                }}
+              >
+                Split
+              </Button>
+              <Button
+                size="small"
+                startIcon={<Edit3 size={14} />}
+                onClick={() => handleToggleEditorMode('edit')}
+                sx={{
+                  textTransform: 'none',
+                  fontWeight: 700,
+                  fontSize: '0.78rem',
+                  borderRadius: 1.5,
+                  bgcolor: editorMode === 'edit' ? palette.cardBg : 'transparent',
+                  color: editorMode === 'edit' ? palette.primary : palette.textSecondary,
+                  boxShadow: editorMode === 'edit' ? 1 : 0
+                }}
+              >
+                Edit Raw {savingDraft && '...'}
+              </Button>
+            </Box>
+          )}
 
           {/* Auto-save Status Badge */}
           {draftMarkdown && (
@@ -1178,15 +1488,14 @@ export default function AssignmentStudio({
             </Button>
           )}
 
-          {/* Download PDF button if compiled */}
+          {/* Download PDF button if compiled (authenticated Blob download) */}
           {pdfDownloadUrl && (
             <Button
               variant="outlined"
               size="small"
-              startIcon={<Download size={14} />}
-              href={pdfDownloadUrl}
-              target="_blank"
-              download
+              disabled={downloadingPdf}
+              startIcon={downloadingPdf ? <CircularProgress size={14} color="inherit" /> : <Download size={14} />}
+              onClick={handleDownloadPdf}
               sx={{
                 textTransform: 'none',
                 fontWeight: 700,
@@ -1194,7 +1503,26 @@ export default function AssignmentStudio({
                 borderColor: '#10b981'
               }}
             >
-              Download PDF
+              {downloadingPdf ? 'Downloading…' : 'Download PDF'}
+            </Button>
+          )}
+
+          {/* AI Style Check Button (reuses Notebook AI-Signal Detector) */}
+          {draftMarkdown.trim() && (
+            <Button
+              variant="outlined"
+              size="small"
+              disabled={styleCheckLoading || !draftMarkdown.trim()}
+              onClick={handleOpenStyleCheck}
+              startIcon={styleCheckLoading ? <CircularProgress size={14} color="inherit" /> : <Sparkles size={14} />}
+              sx={{
+                textTransform: 'none',
+                fontWeight: 700,
+                color: '#7e22ce',
+                borderColor: '#c084fc'
+              }}
+            >
+              {styleCheckLoading ? 'Checking…' : 'AI Style Check'}
             </Button>
           )}
 
@@ -1235,8 +1563,53 @@ export default function AssignmentStudio({
           >
             {compilingPdf ? 'Compiling PDF...' : 'Compile to PDF'}
           </Button>
+
+          <Tooltip title={isChromeCollapsed ? 'Show navigation header' : 'Hide navigation header'}>
+            <IconButton
+              size="small"
+              onClick={toggleOuterHeader}
+              aria-label={isChromeCollapsed ? 'Show navigation header' : 'Hide navigation header'}
+              sx={{
+                color: palette.textSecondary,
+                border: `1px solid ${palette.cardBorder}`,
+                borderRadius: 2,
+                p: 0.55
+              }}
+            >
+              {isChromeCollapsed ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
+            </IconButton>
+          </Tooltip>
         </Box>
       </Paper>
+
+      <StudioWorkspaceFilesBar
+        open={filesDrawerOpen}
+        baseStudioUrl={baseNotebookFilesUrl}
+        files={workspaceFiles}
+        onFilesChange={setWorkspaceFiles}
+        onError={setErrorMsg}
+        palette={palette}
+      />
+
+      <NotebookStyleCheckModal
+        open={styleModalOpen}
+        loading={styleCheckLoading}
+        fixingKey={styleFixingKey}
+        fixAllProgress={styleFixAllProgress}
+        error={styleCheckError}
+        result={styleCheckResult}
+        onClose={() => setStyleModalOpen(false)}
+        onRecheck={handleOpenStyleCheck}
+        onJumpToCell={() => {
+          setStyleModalOpen(false);
+          handleToggleEditorMode('edit');
+        }}
+        onQuickClean={handleStyleQuickClean}
+        onNaturalizeCell={handleStyleNaturalizeCell}
+        onFixAll={handleStyleFixAll}
+        canRevert={canRevertStyleFix}
+        onRevert={handleRevertStyleFix}
+      />
 
       {/* SPLIT STUDIO WORKSPACE */}
       {errorMsg && (
@@ -1301,6 +1674,7 @@ export default function AssignmentStudio({
             )}
             {chatHistory.map((msg, idx) => {
               const isUser = msg.role === 'user';
+              const reqId = !isUser ? (msg.request_id || msg.requestId || null) : null;
               const msgId = msg.message_id || msg.messageId || `msg_${idx + 1}`;
               const displayId = `#${idx + 1} · ${msgId}`;
               const copyContentKey = `content:${msgId}:${idx}`;
@@ -1318,33 +1692,24 @@ export default function AssignmentStudio({
                     <Typography variant="caption" sx={{ color: palette.textSecondary, fontWeight: 700 }}>
                       {isUser ? 'You' : 'Co-Pilot'}
                     </Typography>
-                    <Tooltip title={copiedMsgKey === copyIdKey ? 'Copied ID!' : 'Click to copy message ID'}>
-                      <Chip
-                        size="small"
-                        data-testid="chat-message-id"
-                        label={copiedMsgKey === copyIdKey ? `Copied ${msgId}` : displayId}
-                        onClick={() => handleCopyText(copyIdKey, msgId)}
-                        sx={{
-                          height: 18,
-                          fontSize: '0.65rem',
-                          fontFamily: 'Consolas, Monaco, monospace',
-                          bgcolor: 'rgba(15, 23, 42, 0.06)',
-                          color: palette.textSecondary,
-                          cursor: 'pointer'
-                        }}
-                      />
-                    </Tooltip>
-                    <Tooltip title={copiedMsgKey === copyContentKey ? 'Copied message!' : 'Copy message'}>
-                      <IconButton
-                        size="small"
-                        aria-label={`Copy ${isUser ? 'user' : 'AI'} message ${idx + 1}`}
-                        data-testid="copy-chat-message-btn"
-                        onClick={() => handleCopyText(copyContentKey, msg.content || '')}
-                        sx={{ p: 0.35, color: palette.textSecondary }}
-                      >
-                        {copiedMsgKey === copyContentKey ? <Check size={13} color="#059669" /> : <Copy size={13} />}
-                      </IconButton>
-                    </Tooltip>
+                    {!reqId && (
+                      <Tooltip title={copiedMsgKey === copyIdKey ? 'Copied ID!' : 'Click to copy message ID'}>
+                        <Chip
+                          size="small"
+                          data-testid="chat-message-id"
+                          label={copiedMsgKey === copyIdKey ? `Copied ${msgId}` : displayId}
+                          onClick={() => handleCopyText(copyIdKey, msgId)}
+                          sx={{
+                            height: 18,
+                            fontSize: '0.65rem',
+                            fontFamily: 'Consolas, Monaco, monospace',
+                            bgcolor: 'rgba(15, 23, 42, 0.06)',
+                            color: palette.textSecondary,
+                            cursor: 'pointer'
+                          }}
+                        />
+                      </Tooltip>
+                    )}
                     {!isUser && (
                       <ResponseTimeBadge
                         model={msg.model || msg.model_used || selectedModel}
@@ -1368,15 +1733,85 @@ export default function AssignmentStudio({
                     }}
                   >
                     {isUser ? (
-                      <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>
-                        {msg.content}
-                      </Typography>
+                      editingMsgIdx === idx ? (
+                        <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: { xs: 220, sm: 340 } }}>
+                          <TextField
+                            fullWidth
+                            multiline
+                            minRows={2}
+                            maxRows={8}
+                            size="small"
+                            autoFocus
+                            value={editingMsgText}
+                            onChange={(e) => setEditingMsgText(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                e.preventDefault();
+                                handleCancelEditMessage();
+                              } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                                e.preventDefault();
+                                handleSaveEditMessage(idx);
+                              }
+                            }}
+                            slotProps={{
+                              input: {
+                                'aria-label': `Edit user message ${idx + 1}`,
+                                sx: { bgcolor: '#ffffff', color: '#0f172a', borderRadius: 1.5, fontSize: '0.86rem' }
+                              }
+                            }}
+                          />
+                          <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 0.75 }}>
+                            <Button
+                              size="small"
+                              onClick={handleCancelEditMessage}
+                              sx={{ textTransform: 'none', color: 'rgba(255,255,255,0.9)', fontWeight: 600 }}
+                            >
+                              Cancel
+                            </Button>
+                            <Button
+                              size="small"
+                              variant="contained"
+                              disabled={sendingMessage || !editingMsgText.trim()}
+                              onClick={() => handleSaveEditMessage(idx)}
+                              sx={{
+                                textTransform: 'none',
+                                fontWeight: 700,
+                                bgcolor: '#ffffff',
+                                color: palette.primary,
+                                '&:hover': { bgcolor: '#f1f5f9' }
+                              }}
+                            >
+                              Save &amp; Resend
+                            </Button>
+                          </Box>
+                        </Box>
+                      ) : (
+                        <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>
+                          {msg.content}
+                        </Typography>
+                      )
                     ) : (
                       <Box sx={{ '& p': { m: 0, mb: 1 }, '& p:last-child': { mb: 0 }, '& ul, & ol': { pl: 2, m: 0 } }}>
                         <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
                           {msg.content}
                         </ReactMarkdown>
                       </Box>
+                    )}
+                    {editingMsgIdx !== idx && (
+                      <ChatMessageActionsBar
+                        copied={copiedMsgKey === copyContentKey}
+                        onCopy={() => handleCopyText(copyContentKey, msg.content || '')}
+                        copyAriaLabel={`Copy ${isUser ? 'user' : 'AI'} message ${idx + 1}`}
+                        canEdit={isUser}
+                        editDisabled={sendingMessage}
+                        onEdit={() => handleStartEditMessage(idx)}
+                        editAriaLabel={`Edit user message ${idx + 1}`}
+                        canRetry={isUser || idx > 0}
+                        retryDisabled={sendingMessage}
+                        onRetry={() => handleRetryMessage(idx)}
+                        retryAriaLabel={`Retry ${isUser ? 'user' : 'AI'} message ${idx + 1}`}
+                        inverted={isUser}
+                      />
                     )}
                   </Paper>
                 </Box>
@@ -1395,39 +1830,29 @@ export default function AssignmentStudio({
             <div ref={chatBottomRef} />
           </Box>
 
-          {/* Quick Action Suggestion Chips */}
-          <Box sx={{ px: 2, py: 1, borderTop: `1px solid ${palette.cardBorder}`, display: 'flex', gap: 1, overflowX: 'auto', bgcolor: 'rgba(0,0,0,0.01)' }}>
-            {!draftMarkdown ? (
+          {/* Quick Action Suggestion Chips (shown once a draft exists) */}
+          {draftMarkdown && (
+            <Box sx={{ px: 2, py: 1, borderTop: `1px solid ${palette.cardBorder}`, display: 'flex', gap: 1, overflowX: 'auto', bgcolor: 'rgba(0,0,0,0.01)' }}>
               <Chip
-                icon={<Eye size={12} color="#ffffff" />}
-                label="Preview Document"
+                label="Expand derivations"
                 size="small"
-                onClick={handleTriggerPreview}
-                sx={{ bgcolor: palette.primary, color: '#fff', fontWeight: 700, cursor: 'pointer' }}
+                onClick={() => handleSendMessage('Please expand the mathematical derivations step-by-step.')}
+                sx={{ cursor: 'pointer', fontSize: '0.75rem' }}
               />
-            ) : (
-              <>
-                <Chip
-                  label="Expand derivations"
-                  size="small"
-                  onClick={() => handleSendMessage('Please expand the mathematical derivations step-by-step.')}
-                  sx={{ cursor: 'pointer', fontSize: '0.75rem' }}
-                />
-                <Chip
-                  label="Add complexity table"
-                  size="small"
-                  onClick={() => handleSendMessage('Add a structured markdown comparison table for computational complexity.')}
-                  sx={{ cursor: 'pointer', fontSize: '0.75rem' }}
-                />
-                <Chip
-                  label="Formal academic tone"
-                  size="small"
-                  onClick={() => handleSendMessage('Refine the tone to be formal, scholarly, and publication-ready.')}
-                  sx={{ cursor: 'pointer', fontSize: '0.75rem' }}
-                />
-              </>
-            )}
-          </Box>
+              <Chip
+                label="Add complexity table"
+                size="small"
+                onClick={() => handleSendMessage('Add a structured markdown comparison table for computational complexity.')}
+                sx={{ cursor: 'pointer', fontSize: '0.75rem' }}
+              />
+              <Chip
+                label="Formal academic tone"
+                size="small"
+                onClick={() => handleSendMessage('Refine the tone to be formal, scholarly, and publication-ready.')}
+                sx={{ cursor: 'pointer', fontSize: '0.75rem' }}
+              />
+            </Box>
+          )}
 
           {/* Chat input box */}
           <Box sx={{ p: 2, borderTop: `1px solid ${palette.cardBorder}` }}>

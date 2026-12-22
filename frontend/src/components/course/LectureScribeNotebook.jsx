@@ -53,6 +53,7 @@ import { getAuthHeaders } from '../../utils/authHeaders';
 import { sanitizeMarkdownMath } from '../common/MarkdownWithTimestamps';
 import { useNotebookAgentStream } from '../../hooks/useNotebookAgentStream';
 import { useNotebookStyleCheck } from '../../hooks/useNotebookStyleCheck';
+import { downloadAuthenticatedUrl } from '../../hooks/useWorkspaceFilePreview';
 import { useNotebookChromeStore } from '../../store/notebookChromeStore';
 
 const inFlightBlankNotebookRequests = new Map();
@@ -141,7 +142,8 @@ export default function LectureScribeNotebook({
     error: styleCheckError,
     runStyleCheck,
     runQuickClean,
-    runNaturalizeCell
+    runNaturalizeCell,
+    runFixAll
   } = useNotebookStyleCheck({ courseSlug, sessionId });
 
   const handleOpenStyleCheck = () => {
@@ -187,6 +189,25 @@ export default function LectureScribeNotebook({
       );
       await runStyleCheck({
         cells: nextCells,
+        includeCourseCritic: true,
+        modelName: selectedModel || undefined
+      });
+    }
+  };
+
+  const handleStyleFixAll = async () => {
+    const currentCells = editorRef.current?.getCells() || [];
+    const res = await runFixAll({
+      cells: currentCells,
+      findings: styleCheckResult?.findings || [],
+      modelName: selectedModel || undefined
+    });
+    if (res?.updated_cells && res.fixed_count > 0) {
+      styleSnapshotRef.current = currentCells.map((c) => ({ ...c }));
+      setCanRevertStyleFix(true);
+      editorRef.current?.replaceAllCells?.(res.updated_cells);
+      await runStyleCheck({
+        cells: res.updated_cells,
         includeCourseCritic: true,
         modelName: selectedModel || undefined
       });
@@ -594,14 +615,8 @@ export default function LectureScribeNotebook({
       );
       if (!res.ok) throw new Error(`PDF export failed (${res.status})`);
       const pdfUrl = `${API_BASE}/api/course/assignment/${encodeURIComponent(sessionId)}/download/pdf`;
-      const a = document.createElement('a');
-      a.href = pdfUrl;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      a.download = `${(title || 'Untitled_Notebook').replace(/\.ipynb$/i, '')}.pdf`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+      const pdfName = `${(title || 'Untitled_Notebook').replace(/\.ipynb$/i, '')}.pdf`;
+      await downloadAuthenticatedUrl(pdfUrl, pdfName);
       setStatusNotice('Downloaded notebook PDF.');
       if (onAssignmentUpdated) onAssignmentUpdated();
     } catch (err) {
@@ -2175,6 +2190,7 @@ export default function LectureScribeNotebook({
         }}
         onQuickClean={handleStyleQuickClean}
         onNaturalizeCell={handleStyleNaturalizeCell}
+        onFixAll={handleStyleFixAll}
         canRevert={canRevertStyleFix}
         onRevert={handleRevertStyleFix}
         onRunAndVerify={() => {

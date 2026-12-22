@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import os
 import json
+import logging
 import re
 import uuid
 import time
 import datetime
 from typing import Optional, Dict, Any, List, Callable
+
+logger = logging.getLogger("lecturescribe.gcs_storage")
 
 try:
     from dotenv import load_dotenv
@@ -43,6 +46,78 @@ except ImportError:
 DEFAULT_BUCKET_NAME = os.getenv("GCS_RESOURCES_BUCKET", "lecturescribe-resources")
 GCS_VIDEO_UPLOAD_RETRY_DEADLINE_SECONDS = 600
 GCS_VIDEO_UPLOAD_TIMEOUT = (30, 180)
+HLS_DOWNLOAD_RETRY_ATTEMPTS = 2
+HLS_RETRY_BACKOFF_SECONDS = 2.0
+_TRANSIENT_HLS_ERROR_MARKERS = (
+    "TLSV1_ALERT_INTERNAL_ERROR",
+    "SSLError",
+    "SSL:",
+    "ConnectionResetError",
+    "RemoteDisconnected",
+    "timed out",
+    "HTTP Error 502",
+    "HTTP Error 503",
+    "HTTP Error 504",
+)
+
+
+def _is_transient_hls_error(exc: Exception) -> bool:
+    """Return True if an HLS download exception looks like a transient TLS/network error."""
+    msg = str(exc)
+    return any(marker in msg for marker in _TRANSIENT_HLS_ERROR_MARKERS)
+
+
+def _clear_partial_hls_files(temp_dir: str) -> None:
+    """Remove partial files left by a failed yt-dlp attempt before retrying."""
+    if not os.path.isdir(temp_dir):
+        return
+    for name in os.listdir(temp_dir):
+        path = os.path.join(temp_dir, name)
+        if os.path.isfile(path) and name.endswith((".part", ".ytdl", ".mp4", ".mkv", ".webm", ".ts")):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def _download_hls_with_fallback(
+    yt_dlp_module: Any,
+    candidate_urls: List[str],
+    ydl_opts: Dict[str, Any],
+    temp_dir: str,
+    video_id: str,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> str:
+    """Download an HLS stream with transient TLS retries and alternate CDN fallback."""
+    last_error: Optional[Exception] = None
+    for cdn_idx, candidate_url in enumerate(candidate_urls):
+        attempts = HLS_DOWNLOAD_RETRY_ATTEMPTS if len(candidate_urls) == 1 or cdn_idx == 0 else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                if cdn_idx > 0 or attempt > 1:
+                    logger.info(
+                        "[GCS HLS] state=retrying video_id=%s cdn_index=%s attempt=%s url=%s",
+                        video_id, cdn_idx, attempt, candidate_url[:80],
+                    )
+                    if progress_callback:
+                        progress_callback(
+                            f"Retrying stream download (source {cdn_idx + 1}/{len(candidate_urls)}, attempt {attempt})..."
+                        )
+                with yt_dlp_module.YoutubeDL(ydl_opts) as ydl:
+                    ydl.download([candidate_url])
+                return candidate_url
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "[GCS HLS] state=attempt_failed video_id=%s cdn_index=%s attempt=%s error=%s",
+                    video_id, cdn_idx, attempt, exc,
+                )
+                _clear_partial_hls_files(temp_dir)
+                if attempt < attempts and _is_transient_hls_error(exc):
+                    time.sleep(HLS_RETRY_BACKOFF_SECONDS * attempt)
+                    continue
+                break
+    raise last_error or RuntimeError("No HLS candidate URLs available")
 
 
 def to_gcs_course_slug(course_name: Optional[str]) -> str:
@@ -537,7 +612,8 @@ class GCSStorageService:
         referer: Optional[str] = None,
         video_id: str = "",
         max_height: int = 720,
-        progress_callback: Optional[Callable[[str], None]] = None
+        progress_callback: Optional[Callable[[str], None]] = None,
+        fallback_urls: Optional[List[str]] = None
     ) -> Dict[str, Any]:
         """Download adaptive HLS stream (video+audio) via yt-dlp, mux into MP4, and upload directly to GCS."""
         target_bucket_name = bucket_name or self.bucket_name
@@ -611,6 +687,7 @@ class GCSStorageService:
             "quiet": True,
             "no_warnings": True,
             "concurrent_fragment_downloads": 8,
+            "extractor_retries": 3,
             "fragment_retries": 10,
             "retries": 10,
             "buffersize": 1024 * 64,
@@ -619,9 +696,19 @@ class GCSStorageService:
         if ffmpeg_bin:
             ydl_opts["ffmpeg_location"] = ffmpeg_bin
 
+        candidate_urls = [hls_url] + [
+            u for u in (fallback_urls or []) if u and u != hls_url
+        ]
+
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([hls_url])
+            _download_hls_with_fallback(
+                yt_dlp_module=yt_dlp,
+                candidate_urls=candidate_urls,
+                ydl_opts=ydl_opts,
+                temp_dir=temp_dir,
+                video_id=video_id,
+                progress_callback=progress_callback,
+            )
 
             actual_mp4 = temp_mp4
             if not os.path.exists(actual_mp4):
@@ -828,7 +915,9 @@ class GCSStorageService:
                     uploaded.append(video_result)
             else:
                 # Fallback to Adaptive HLS streaming & muxing
-                hls_master = streams_info.get("hls", {}).get("master_url")
+                hls_info = streams_info.get("hls") or {}
+                hls_master = hls_info.get("master_url")
+                hls_fallbacks = hls_info.get("fallback_urls") or []
                 if hls_master:
                     print(f"\n🎬 [GCS Video Upload Starting - Adaptive HLS Stream]")
                     print(f"   HLS Master:      {hls_master[:80]}...")
@@ -841,7 +930,8 @@ class GCSStorageService:
                         referer=referer,
                         video_id=video_id,
                         max_height=720,
-                        progress_callback=progress_callback
+                        progress_callback=progress_callback,
+                        fallback_urls=hls_fallbacks
                     )
                     if video_result.get("status") in ("success", "emulated"):
                         uploaded.append(video_result)

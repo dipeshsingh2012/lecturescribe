@@ -227,6 +227,7 @@ def get_video_download_streams(config: Dict[str, Any], video_id: str = "") -> Di
     hls_data = files.get("hls", {})
     hls_master_url: Optional[str] = None
     hls_cdn: Optional[str] = None
+    hls_fallback_urls: List[str] = []
     hls_qualities: List[str] = []
 
     if isinstance(hls_data, dict):
@@ -241,6 +242,14 @@ def get_video_download_streams(config: Dict[str, Any], video_id: str = "") -> Di
             hls_master_url = cdns[first_key].get("url")
         elif hls_data.get("url"):
             hls_master_url = hls_data.get("url")
+
+        if isinstance(cdns, dict):
+            for cdn_info in cdns.values():
+                if not isinstance(cdn_info, dict):
+                    continue
+                cand_url = cdn_info.get("url")
+                if cand_url and cand_url != hls_master_url and cand_url not in hls_fallback_urls:
+                    hls_fallback_urls.append(cand_url)
 
         raw_streams = hls_data.get("streams", [])
         if isinstance(raw_streams, list):
@@ -275,6 +284,7 @@ def get_video_download_streams(config: Dict[str, Any], video_id: str = "") -> Di
         "hls": {
             "master_url": hls_master_url,
             "cdn": hls_cdn,
+            "fallback_urls": hls_fallback_urls,
             "qualities": hls_qualities,
         },
         "commands": commands,

@@ -2,14 +2,14 @@ import { useEffect, useState } from 'react';
 import { getAuthHeaders } from '../utils/authHeaders';
 
 /**
- * Download a workspace file using authenticated fetch (supports Bearer token auth).
+ * Download any auth-protected file URL using authenticated fetch + Blob download.
  */
-export async function downloadWorkspaceFile(baseStudioUrl, filename) {
-  if (!baseStudioUrl || !filename) return;
-  const url = `${baseStudioUrl}/files/${encodeURIComponent(filename)}`;
+export async function downloadAuthenticatedUrl(url, filename = 'download') {
+  if (!url) return;
   const res = await fetch(url, { headers: getAuthHeaders() });
   if (!res.ok) {
-    throw new Error(`Failed to download ${filename} (HTTP ${res.status})`);
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.detail || `Failed to download ${filename} (HTTP ${res.status})`);
   }
   const blob = await res.blob();
   const objUrl = URL.createObjectURL(blob);
@@ -20,6 +20,15 @@ export async function downloadWorkspaceFile(baseStudioUrl, filename) {
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+}
+
+/**
+ * Download a workspace file using authenticated fetch (supports Bearer token auth).
+ */
+export async function downloadWorkspaceFile(baseStudioUrl, filename) {
+  if (!baseStudioUrl || !filename) return;
+  const url = `${baseStudioUrl}/files/${encodeURIComponent(filename)}`;
+  return downloadAuthenticatedUrl(url, filename);
 }
 
 /**

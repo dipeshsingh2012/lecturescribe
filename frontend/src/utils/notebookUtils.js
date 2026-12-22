@@ -87,6 +87,30 @@ export function parseDraftToNotebookCells(draftMarkdown = '') {
 }
 
 /**
+ * Split a studio draft (notebook or Markdown paper) into style-check cells with stable IDs.
+ */
+export function draftMarkdownToStyleCells(draftMarkdown = '') {
+  const parsed = parseDraftToNotebookCells(draftMarkdown);
+  if (parsed.length === 0) return [];
+  if (parsed.length > 1 || parsed[0].cell_type === 'code') {
+    return parsed.map((c, idx) => ({
+      id: c.id || `cell_${idx + 1}`,
+      cell_type: c.cell_type,
+      source: c.source,
+    }));
+  }
+  const sections = String(parsed[0].source || '')
+    .split(/(?=^#{1,2}\s+)/m)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return (sections.length > 0 ? sections : [parsed[0].source]).map((src, idx) => ({
+    id: `sec_${idx + 1}`,
+    cell_type: 'markdown',
+    source: src,
+  }));
+}
+
+/**
  * Convert an array of notebook cells back into studio draft_markdown.
  */
 export function notebookCellsToMarkdown(cells = []) {

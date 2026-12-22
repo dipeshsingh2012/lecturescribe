@@ -16,10 +16,19 @@ describe('notebookChromeStore & LectureScribeNotebook header collapse', () => {
     window.history.replaceState({}, '', '/course/ml-101?tab=assignments&notebook=nb_42');
     expect(isNotebookUrlActive()).toBe(true);
 
+    window.history.replaceState({}, '', '/course/ml-101?tab=assignments&studio=new');
+    expect(isNotebookUrlActive()).toBe(true);
+
+    window.history.replaceState({}, '', '/course/ml-101?tab=assignments&studio=asgn_studio_99');
+    expect(isNotebookUrlActive()).toBe(true);
+
     window.history.replaceState({}, '', '/course/ml-101?tab=assignments&notebook=');
     expect(isNotebookUrlActive()).toBe(false);
 
     window.history.replaceState({}, '', '/course/ml-101?tab=lectures&notebook=nb_42');
+    expect(isNotebookUrlActive()).toBe(false);
+
+    window.history.replaceState({}, '', '/course/ml-101?tab=lectures&studio=asgn_studio_99');
     expect(isNotebookUrlActive()).toBe(false);
   });
 

@@ -48,31 +48,72 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
   const [courseRoles, setCourseRoles] = useState({});
   const [sessionToken, setSessionToken] = useState(() => {
     try {
-      return localStorage.getItem('lecturescribe_session_token') || '';
+      const stored = localStorage.getItem('lecturescribe_session_token');
+      if (stored) return stored;
+    } catch {}
+    try {
+      return sessionStorage.getItem('lecturescribe_session_token') || '';
     } catch {
       return '';
     }
   });
+  const sessionTokenRef = useRef(sessionToken);
+  sessionTokenRef.current = sessionToken;
 
-  const persistSessionToken = (token) => {
-    if (!token || typeof token !== 'string') return;
-    setSessionToken(token);
+  const broadcastAuthTokenToExtension = (token) => {
+    if (typeof window === 'undefined') return;
     try {
-      localStorage.setItem('lecturescribe_session_token', token);
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new Event('lecturescribe:auth-token-updated'));
+      window.dispatchEvent(new Event('lecturescribe:auth-token-updated'));
+    } catch {}
+    try {
+      const origin = window.location?.origin;
+      if (origin && origin !== 'null') {
+        window.postMessage(
+          { type: 'LECTURESCRIBE_AUTH_TOKEN', token: typeof token === 'string' ? token : '' },
+          origin
+        );
       }
     } catch {}
   };
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    if (sessionToken) {
+      broadcastAuthTokenToExtension(sessionToken);
+    }
+    const handleExtensionTokenRequest = (event) => {
+      if (event.source !== window) return;
+      if (event.origin !== window.location?.origin) return;
+      if (event.data?.type !== 'LECTURESCRIBE_REQUEST_AUTH_TOKEN') return;
+      broadcastAuthTokenToExtension(sessionTokenRef.current || '');
+    };
+    window.addEventListener('message', handleExtensionTokenRequest);
+    return () => window.removeEventListener('message', handleExtensionTokenRequest);
+  }, [sessionToken]);
+
+  const persistSessionToken = (token) => {
+    if (!token || typeof token !== 'string') return;
+    sessionTokenRef.current = token;
+    setSessionToken(token);
+    try {
+      localStorage.setItem('lecturescribe_session_token', token);
+    } catch {}
+    try {
+      sessionStorage.setItem('lecturescribe_session_token', token);
+    } catch {}
+    broadcastAuthTokenToExtension(token);
+  };
+
   const clearSessionToken = () => {
+    sessionTokenRef.current = '';
     setSessionToken('');
     try {
       localStorage.removeItem('lecturescribe_session_token');
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new Event('lecturescribe:auth-token-updated'));
-      }
     } catch {}
+    try {
+      sessionStorage.removeItem('lecturescribe_session_token');
+    } catch {}
+    broadcastAuthTokenToExtension('');
   };
 
   const updateLocalUserProfile = (patch) => {
@@ -447,10 +488,12 @@ export function useGoogleAuth(activeData, onUploadSuccess) {
       localStorage.removeItem('lecturescribe_google_user');
       localStorage.removeItem('lecturescribe_user_role');
       localStorage.removeItem('lecturescribe_session_token');
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new Event('lecturescribe:auth-token-updated'));
-      }
     } catch {}
+    try {
+      sessionStorage.removeItem('lecturescribe_session_token');
+    } catch {}
+    sessionTokenRef.current = '';
+    broadcastAuthTokenToExtension('');
   };
 
   const startUploadWithToken = async (activeToken) => {

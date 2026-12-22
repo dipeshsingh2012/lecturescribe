@@ -32,8 +32,6 @@ import {
   CloudUpload,
   Loader2,
   AlertCircle,
-  Copy,
-  Search,
   Edit3,
   PanelRightClose,
   PanelRightOpen
@@ -127,7 +125,6 @@ export default function LecturePlayer({
   const freshGcsVideoUrl = isGcsSignedUrlFresh(rawGcsVideoUrl) ? rawGcsVideoUrl : null;
   const [videoCollapsed, setVideoCollapsed] = useState(false);
   const [videoError, setVideoError] = useState(false);
-  const [copiedTitle, setCopiedTitle] = useState(false);
   const [isRenameDialogOpen, setIsRenameDialogOpen] = useState(false);
   const [autoPlayNext, setAutoPlayNext] = useState(readAutoPlayPreference);
   const [upNextSeconds, setUpNextSeconds] = useState(null);
@@ -137,7 +134,6 @@ export default function LecturePlayer({
 
   useEffect(() => {
     setVideoError(false);
-    setCopiedTitle(false);
     setUpNextSeconds(null);
     failedUrlsRef.current.clear();
   }, [activeData?.videoId]);
@@ -1338,11 +1334,18 @@ export default function LecturePlayer({
           }
 
           if (videoError && !gcsUploadState.isUploading) {
-            const rawSource = activeData.source_url || activeData.sourceUrl || activeData.moodle_url || activeData.moodleUrl || '';
-            const sourceInfo = getVideoSourceInfo(rawSource, courseName);
-            const sourceDirectUrl = (sourceInfo && sourceInfo.url && !sourceInfo.url.includes('video.lecturescribe.local')) ? sourceInfo.url : null;
-            const sourcePlatformLabel = sourceInfo?.label || 'Original Platform';
-            const moodleSearchUrl = courseName ? `https://learning.iiitdwd.ac.in/course/search.php?search=${encodeURIComponent(courseName)}` : 'https://learning.iiitdwd.ac.in/';
+            const cleanedSyncError = gcsUploadState.error
+              ? String(gcsUploadState.error)
+                  .replace(/\x1b\[[0-9;]*m/g, '')
+                  .replace(/;\s*please report this issue on[\s\S]*$/i, '')
+                  .replace(/^Error:\s*ERROR:\s*/i, '')
+                  .replace(/^ERROR:\s*/i, '')
+                  .trim()
+              : '';
+            const displaySyncError =
+              cleanedSyncError.length > 180
+                ? `${cleanedSyncError.slice(0, 177)}…`
+                : cleanedSyncError;
 
             return (
               <Box
@@ -1364,8 +1367,9 @@ export default function LecturePlayer({
               >
                 <Box
                   sx={{
-                    width: 54,
-                    height: 54,
+                    width: 44,
+                    height: 44,
+                    flexShrink: 0,
                     borderRadius: '50%',
                     bgcolor: 'rgba(245, 158, 11, 0.15)',
                     border: '1px solid rgba(245, 158, 11, 0.4)',
@@ -1376,18 +1380,18 @@ export default function LecturePlayer({
                     color: '#f59e0b'
                   }}
                 >
-                  <AlertCircle size={28} />
+                  <AlertCircle size={24} />
                 </Box>
 
-                <Typography variant="h6" sx={{ fontWeight: 600, fontSize: { xs: '0.95rem', sm: '1.15rem' }, mb: 0.75 }}>
+                <Typography variant="h6" sx={{ fontWeight: 600, fontSize: { xs: '0.95rem', sm: '1.1rem' }, mb: 0.75 }}>
                   Video Stream Not Synced to Cloud Storage
                 </Typography>
 
-                <Typography variant="body2" sx={{ color: 'rgba(255, 255, 255, 0.7)', maxWidth: 480, mb: gcsUploadState.error ? 1.25 : 2.5, fontSize: '0.82rem', lineHeight: 1.5 }}>
-                  This recording is hosted on {sourcePlatformLabel}. You can view the original stream directly on {sourcePlatformLabel}, or sync it to Cloud Storage for native in-app playback.
+                <Typography variant="body2" sx={{ color: 'rgba(255, 255, 255, 0.72)', maxWidth: 420, mb: displaySyncError ? 1.5 : 2.25, fontSize: '0.82rem', lineHeight: 1.5 }}>
+                  Sync this lecture to Cloud Storage for native in-app playback.
                 </Typography>
 
-                {gcsUploadState.error && (
+                {displaySyncError && (
                   <Typography
                     variant="caption"
                     data-testid="gcs-sync-error"
@@ -1397,82 +1401,18 @@ export default function LecturePlayer({
                       border: '1px solid rgba(239, 68, 68, 0.35)',
                       borderRadius: '6px',
                       px: 1.5,
-                      py: 0.5,
+                      py: 0.75,
                       mb: 2,
-                      maxWidth: 480,
-                      fontSize: '0.76rem'
+                      maxWidth: 460,
+                      fontSize: '0.75rem',
+                      lineHeight: 1.4
                     }}
                   >
-                    {gcsUploadState.error}
+                    {displaySyncError}
                   </Typography>
                 )}
 
-                <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, justifyContent: 'center', alignItems: 'center' }}>
-                  {sourceDirectUrl && (
-                    <Button
-                      variant="contained"
-                      size="small"
-                      component="a"
-                      href={sourceDirectUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      startIcon={<ExternalLink size={14} />}
-                      sx={{
-                        bgcolor: sourceInfo?.color || '#f59e0b',
-                        color: sourceInfo?.platform === 'youtube' ? '#fff' : '#000',
-                        fontWeight: 700,
-                        textTransform: 'none',
-                        fontSize: '0.78rem',
-                        '&:hover': { filter: 'brightness(0.9)' }
-                      }}
-                    >
-                      {sourceInfo?.platform === 'moodle' ? 'Open Video on Moodle' : `Open Video on ${sourcePlatformLabel}`}
-                    </Button>
-                  )}
-
-                  <Button
-                    variant="outlined"
-                    size="small"
-                    component="a"
-                    href={moodleSearchUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    startIcon={<Search size={14} />}
-                    sx={{
-                      borderColor: 'rgba(255, 255, 255, 0.3)',
-                      color: '#fff',
-                      fontWeight: 600,
-                      textTransform: 'none',
-                      fontSize: '0.78rem',
-                      '&:hover': { borderColor: '#fff', bgcolor: 'rgba(255, 255, 255, 0.05)' }
-                    }}
-                  >
-                    Search Course on Moodle
-                  </Button>
-
-                  <Button
-                    variant="outlined"
-                    size="small"
-                    onClick={() => {
-                      if (activeData?.title) {
-                        navigator.clipboard?.writeText(activeData.title);
-                        setCopiedTitle(true);
-                        setTimeout(() => setCopiedTitle(false), 2500);
-                      }
-                    }}
-                    startIcon={copiedTitle ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
-                    sx={{
-                      borderColor: 'rgba(255, 255, 255, 0.3)',
-                      color: copiedTitle ? '#10b981' : '#fff',
-                      fontWeight: 600,
-                      textTransform: 'none',
-                      fontSize: '0.78rem',
-                      '&:hover': { borderColor: '#fff', bgcolor: 'rgba(255, 255, 255, 0.05)' }
-                    }}
-                  >
-                    {copiedTitle ? 'Title Copied!' : 'Copy Session Title'}
-                  </Button>
-
+                <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.25, justifyContent: 'center', alignItems: 'center' }}>
                   <Button
                     variant="contained"
                     size="small"
@@ -1483,7 +1423,8 @@ export default function LecturePlayer({
                       bgcolor: 'var(--theme-primary, #3b82f6)',
                       fontWeight: 600,
                       textTransform: 'none',
-                      fontSize: '0.78rem',
+                      fontSize: '0.8rem',
+                      px: 2,
                       '&:hover': { bgcolor: '#2563eb' }
                     }}
                   >
@@ -1491,7 +1432,7 @@ export default function LecturePlayer({
                   </Button>
 
                   <Button
-                    variant="text"
+                    variant="outlined"
                     size="small"
                     onClick={() => {
                       const vid = activeData?.videoId;
@@ -1500,15 +1441,17 @@ export default function LecturePlayer({
                       }
                       failedUrlsRef.current.clear();
                       setVideoError(false);
+                      setSyncPollGeneration(prev => prev + 1);
                       const v = iframeRef?.current;
                       if (v) v.load();
                     }}
                     startIcon={<RotateCcw size={14} />}
                     sx={{
-                      color: 'rgba(255, 255, 255, 0.65)',
+                      borderColor: 'rgba(255, 255, 255, 0.25)',
+                      color: 'rgba(255, 255, 255, 0.85)',
                       textTransform: 'none',
-                      fontSize: '0.78rem',
-                      '&:hover': { color: '#fff' }
+                      fontSize: '0.8rem',
+                      '&:hover': { borderColor: '#fff', color: '#fff', bgcolor: 'rgba(255, 255, 255, 0.06)' }
                     }}
                   >
                     Retry Stream

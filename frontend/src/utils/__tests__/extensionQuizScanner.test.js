@@ -255,9 +255,12 @@ describe('Extension LMS Quiz Scanner & Pagination Helpers', () => {
     expect(authErr.errorCode).toBe('AUTH_REQUIRED');
     expect(authErr.error).toMatch(/sign out and sign in again/i);
     expect(bgHelpers.getWebAppUrlPatterns('http://localhost:5173')).toEqual([
-      'http://localhost:5173/*',
-      'http://127.0.0.1:5173/*',
+      'http://localhost/*',
+      'http://127.0.0.1/*',
     ]);
+    expect(bgHelpers.isMatchingWebAppTabUrl('http://localhost:5173/course/ml', 'http://localhost:5173')).toBe(true);
+    expect(bgHelpers.isMatchingWebAppTabUrl('http://127.0.0.1:5173/', 'http://localhost:5173')).toBe(true);
+    expect(bgHelpers.isMatchingWebAppTabUrl('http://localhost:8000/docs', 'http://localhost:5173')).toBe(false);
     expect(bgHelpers.computeLmsQuizId('14677', '3838')).toBe('lms_attempt_14677_cmid_3838');
     expect(bgHelpers.computeLmsQuizId('14677', '')).toBe('lms_attempt_14677');
     expect(bgHelpers.computeLmsQuizId('', '')).toBe('');
@@ -1345,6 +1348,70 @@ describe('lmsContext auth token synchronization', () => {
     const sendResponseMock = vi.fn();
     messageHandler({ type: 'READ_AUTH_TOKEN' }, {}, sendResponseMock);
     expect(sendResponseMock).toHaveBeenCalledWith({ success: true, token: 'fresh-same-tab-token' });
+  });
+
+  it('falls back to postMessage in-memory token when localStorage throws NS_ERROR_NOT_AVAILABLE', async () => {
+    const ctxCode = fs.readFileSync(path.join(REPO_ROOT, 'extension/content/lmsContext.js'), 'utf8');
+    const sendMessageMock = vi.fn().mockResolvedValue({ success: true });
+    let messageHandler = null;
+    const windowTarget = new EventTarget();
+    windowTarget.top = windowTarget;
+    windowTarget.location = { origin: 'http://localhost:5173' };
+    Object.defineProperty(windowTarget, 'localStorage', {
+      get() {
+        throw new Error('NS_ERROR_NOT_AVAILABLE');
+      },
+    });
+    Object.defineProperty(windowTarget, 'sessionStorage', {
+      get() {
+        throw new Error('NS_ERROR_NOT_AVAILABLE');
+      },
+    });
+    windowTarget.postMessage = vi.fn((data, origin) => {
+      if (data?.type === 'LECTURESCRIBE_REQUEST_AUTH_TOKEN') {
+        const reply = new MessageEvent('message', {
+          data: { type: 'LECTURESCRIBE_AUTH_TOKEN', token: 'in-memory-fallback-token' },
+          origin,
+          source: windowTarget,
+        });
+        windowTarget.dispatchEvent(reply);
+      }
+    });
+
+    const sandbox = {
+      chrome: {
+        runtime: {
+          sendMessage: sendMessageMock,
+          onMessage: { addListener: (fn) => { messageHandler = fn; } },
+        },
+        storage: { sync: { get: vi.fn().mockResolvedValue({ webAppUrl: 'http://localhost:5173' }) } },
+      },
+      window: windowTarget,
+      document: { hidden: false, addEventListener: vi.fn() },
+      globalThis: {},
+      URL,
+      console,
+      setTimeout,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(ctxCode, sandbox);
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(windowTarget.postMessage).toHaveBeenCalledWith(
+      { type: 'LECTURESCRIBE_REQUEST_AUTH_TOKEN' },
+      'http://localhost:5173'
+    );
+    expect(sendMessageMock).toHaveBeenLastCalledWith({
+      type: 'SYNC_AUTH_TOKEN',
+      token: 'in-memory-fallback-token',
+    });
+
+    const sendResponseMock = vi.fn();
+    messageHandler({ type: 'READ_AUTH_TOKEN' }, {}, sendResponseMock);
+    expect(sendResponseMock).toHaveBeenCalledWith({
+      success: true,
+      token: 'in-memory-fallback-token',
+    });
   });
 });
 

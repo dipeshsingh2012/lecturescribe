@@ -63,42 +63,78 @@ function classifyImportHttpError(status, detail, webAppUrl) {
 function getWebAppUrlPatterns(webAppUrl) {
   try {
     const parsed = new URL((webAppUrl || "http://localhost:5173").trim());
-    const portPart = parsed.port ? `:${parsed.port}` : "";
+    // WebExtension match patterns forbid port numbers (e.g. :5173 throws Invalid url pattern).
     if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
       return [
-        `${parsed.protocol}//localhost${portPart}/*`,
-        `${parsed.protocol}//127.0.0.1${portPart}/*`,
+        `${parsed.protocol}//localhost/*`,
+        `${parsed.protocol}//127.0.0.1/*`,
       ];
     }
-    return [`${parsed.origin}/*`];
+    return [`${parsed.protocol}//${parsed.hostname}/*`];
   } catch (_) {
-    return ["http://localhost:5173/*", "http://127.0.0.1:5173/*"];
+    return ["http://localhost/*", "http://127.0.0.1/*"];
   }
 }
 
+function isMatchingWebAppTabUrl(tabUrl, webAppUrl) {
+  try {
+    const cur = new URL(String(tabUrl || ""));
+    const target = new URL((webAppUrl || "http://localhost:5173").trim());
+    if (cur.origin === target.origin) return true;
+    const loopbackHosts = new Set(["localhost", "127.0.0.1"]);
+    return (
+      cur.protocol === target.protocol &&
+      cur.port === target.port &&
+      loopbackHosts.has(cur.hostname) &&
+      loopbackHosts.has(target.hostname)
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+async function findMatchingWebAppTabs(webAppUrl) {
+  if (!ext.tabs?.query) return [];
+  // Query all tabs and filter by URL in JS because Firefox match patterns
+  // like "http://localhost/*" do not match non-default ports (e.g. :5173).
+  const tabs = await ext.tabs.query({}).catch(() => []) || [];
+  return tabs.filter((tab) => isMatchingWebAppTabUrl(tab?.url, webAppUrl));
+}
+
 async function readTokenFromTab(tabId) {
-  if (!tabId) return "";
+  if (!tabId) return { token: "", reason: "no_tab_id" };
+  let scriptErr = "";
   try {
     if (ext.scripting?.executeScript) {
       const results = await ext.scripting.executeScript({
         target: { tabId },
         func: () => {
           try {
-            return window.localStorage?.getItem("lecturescribe_session_token") || "";
-          } catch (_) {
-            return "";
-          }
+            const ls = window.localStorage?.getItem("lecturescribe_session_token");
+            if (ls) return ls;
+          } catch (_) {}
+          try {
+            const ss = window.sessionStorage?.getItem("lecturescribe_session_token");
+            if (ss) return ss;
+          } catch (_) {}
+          return "";
         },
       });
       const token = String(results?.[0]?.result || "").trim();
-      if (token) return token;
+      if (token) return { token, reason: "ok" };
     }
-  } catch (_) {}
+  } catch (err) {
+    scriptErr = err?.message || "script_blocked";
+  }
   try {
     const res = await ext.tabs.sendMessage(tabId, { type: "READ_AUTH_TOKEN" });
-    return String(res?.token || "").trim();
-  } catch (_) {
-    return "";
+    const token = String(res?.token || "").trim();
+    return { token, reason: token ? "ok" : "empty_token_in_tab" };
+  } catch (err) {
+    return {
+      token: "",
+      reason: scriptErr ? `tab_permission_or_script_error: ${scriptErr}` : `content_script_unreachable: ${err?.message || "no_receiver"}`,
+    };
   }
 }
 
@@ -107,19 +143,20 @@ async function autolinkSessionToken(settings, { forceRefresh = false } = {}) {
     const stored = await ext.storage.local.get(AUTH_TOKEN_STORAGE_KEY).catch(() => ({}));
     const existing = String(stored?.[AUTH_TOKEN_STORAGE_KEY] || "").trim();
     if (existing) {
-      return { token: existing, source: "storage", openTabId: null };
+      return { token: existing, source: "storage", openTabId: null, reason: "ok" };
     }
   }
-  const patterns = getWebAppUrlPatterns(settings?.webAppUrl);
-  const tabs = await ext.tabs?.query?.({ url: patterns }).catch(() => []) || [];
+  const tabs = await findMatchingWebAppTabs(settings?.webAppUrl);
+  let lastReason = tabs.length === 0 ? "no_matching_webapp_tab_open" : "empty_token_in_tab";
   for (const tab of tabs) {
-    const token = await readTokenFromTab(tab.id);
-    if (token) {
-      await ext.storage.local.set({ [AUTH_TOKEN_STORAGE_KEY]: token }).catch(() => {});
-      return { token, source: "tab", openTabId: tab.id };
+    const res = await readTokenFromTab(tab.id);
+    if (res.token) {
+      await ext.storage.local.set({ [AUTH_TOKEN_STORAGE_KEY]: res.token }).catch(() => {});
+      return { token: res.token, source: "tab", openTabId: tab.id, reason: "ok" };
     }
+    if (res.reason) lastReason = res.reason;
   }
-  return { token: "", source: "none", openTabId: tabs[0]?.id || null };
+  return { token: "", source: "none", openTabId: tabs[0]?.id || null, reason: lastReason };
 }
 
 function buildQuizQaPairs(quizRecord) {
@@ -334,9 +371,10 @@ async function quickSolveVisibleTabQuestions(tabId, settings, { flowMode = null 
   if (!visible?.success || !questions.length) {
     return { success: false, stage: "extract", error: "No visible quiz questions found on this Moodle page." };
   }
-  let { token } = await autolinkSessionToken(settings);
+  let { token, reason } = await autolinkSessionToken(settings);
   if (!token) {
-    return { success: false, stage: "solve", errorCode: "AUTH_REQUIRED", error: `Sign in on local LectureScribe (${settings.webAppUrl}) first, then retry.` };
+    const diag = reason && reason !== "ok" ? ` (${reason})` : "";
+    return { success: false, stage: "solve", errorCode: "AUTH_REQUIRED", error: `Sign in on local LectureScribe (${settings.webAppUrl}) first, then retry.${diag}` };
   }
   const payload = {
     course_name: visible.course_name || "Course",
@@ -588,6 +626,8 @@ globalThis.__LectureScribeBgHelpers = {
   isLocalhostUrl,
   classifyImportHttpError,
   getWebAppUrlPatterns,
+  isMatchingWebAppTabUrl,
+  findMatchingWebAppTabs,
   computeLmsQuizId,
   buildQuizQaPairs,
 };
@@ -1053,8 +1093,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const settings = await getSettings();
         const webBase = (settings.webAppUrl || "http://localhost:5173").trim().replace(/\/+$/, "");
         const fullUrl = `${webBase}${message.deepLinkPath || ""}`;
-        const patterns = getWebAppUrlPatterns(webBase);
-        const tabs = await ext.tabs?.query?.({ url: patterns }).catch(() => []) || [];
+        const tabs = await findMatchingWebAppTabs(webBase);
         if (tabs[0]?.id) {
           await ext.tabs.update(tabs[0].id, { url: fullUrl, active: true });
           if (tabs[0].windowId && ext.windows?.update) {
@@ -1268,12 +1307,13 @@ async function handleImportQuizMessage(message) {
       };
     }
 
-    let { token } = await autolinkSessionToken(settings);
+    let { token, reason } = await autolinkSessionToken(settings);
     if (!token) {
+      const diag = reason && reason !== "ok" ? ` (${reason})` : "";
       return {
         success: false,
         errorCode: "AUTH_REQUIRED",
-        error: `Sign in on local LectureScribe (${settings.webAppUrl}) first, then retry.`,
+        error: `Sign in on local LectureScribe (${settings.webAppUrl}) first, then retry.${diag}`,
       };
     }
 

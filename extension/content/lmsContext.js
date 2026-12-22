@@ -164,13 +164,40 @@
     }
   }
 
-  async function syncLectureScribeAuthToken() {
+  let inMemorySessionToken = "";
+
+  function readLocalSessionToken() {
+    try {
+      const ls = window.localStorage?.getItem("lecturescribe_session_token");
+      if (ls) return String(ls).trim();
+    } catch (_) {}
+    try {
+      const ss = window.sessionStorage?.getItem("lecturescribe_session_token");
+      if (ss) return String(ss).trim();
+    } catch (_) {}
+    return inMemorySessionToken;
+  }
+
+  function requestInMemoryAuthTokenFromPage() {
+    try {
+      const origin = window.location?.origin;
+      if (origin && origin !== "null") {
+        window.postMessage({ type: "LECTURESCRIBE_REQUEST_AUTH_TOKEN" }, origin);
+      }
+    } catch (_) {}
+  }
+
+  async function syncLectureScribeAuthToken(explicitToken = null) {
     if (!ext?.runtime?.sendMessage || typeof window === "undefined") return;
     try {
-      const data = await ext.storage.sync.get(["webAppUrl"]);
+      const data = await ext.storage?.sync?.get?.(["webAppUrl"]).catch(() => ({})) || {};
       const webAppUrl = (data?.webAppUrl || "http://localhost:5173").trim();
       if (!isMatchingWebAppOrigin(window.location.origin, webAppUrl)) return;
-      const token = window.localStorage?.getItem("lecturescribe_session_token") || "";
+      const token =
+        typeof explicitToken === "string" ? explicitToken.trim() : readLocalSessionToken();
+      if (token) {
+        inMemorySessionToken = token;
+      }
       await ext.runtime.sendMessage({ type: "SYNC_AUTH_TOKEN", token });
     } catch (_) {}
   }
@@ -185,21 +212,70 @@
     syncLectureScribeAuthToken,
   };
 
+  function isSameWindowSource(source) {
+    if (!source) return false;
+    if (source === window) return true;
+    try {
+      if (window.wrappedJSObject && source === window.wrappedJSObject) return true;
+    } catch (_) {}
+    return false;
+  }
+
   if (typeof window !== "undefined" && typeof document !== "undefined" && window.top === window && ext?.runtime) {
+    window.addEventListener("message", (event) => {
+      if (!isSameWindowSource(event.source)) return;
+      if (event.origin && window.location?.origin && event.origin !== window.location.origin) return;
+      if (event.data?.type !== "LECTURESCRIBE_AUTH_TOKEN") return;
+      const nextToken = typeof event.data.token === "string" ? event.data.token.trim() : "";
+      inMemorySessionToken = nextToken;
+      syncLectureScribeAuthToken(nextToken);
+    });
     syncLectureScribeAuthToken();
-    window.addEventListener("focus", syncLectureScribeAuthToken);
-    window.addEventListener("lecturescribe:auth-token-updated", syncLectureScribeAuthToken);
+    if (!readLocalSessionToken()) {
+      requestInMemoryAuthTokenFromPage();
+    }
+    window.addEventListener("focus", () => {
+      if (!readLocalSessionToken()) requestInMemoryAuthTokenFromPage();
+      syncLectureScribeAuthToken();
+    });
+    window.addEventListener("lecturescribe:auth-token-updated", () => syncLectureScribeAuthToken());
     window.addEventListener("storage", (event) => {
       if (event.key === "lecturescribe_session_token") syncLectureScribeAuthToken();
     });
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) syncLectureScribeAuthToken();
+      if (!document.hidden) {
+        if (!readLocalSessionToken()) requestInMemoryAuthTokenFromPage();
+        syncLectureScribeAuthToken();
+      }
     });
     ext.runtime.onMessage?.addListener((message, _sender, sendResponse) => {
       if (message?.type !== "READ_AUTH_TOKEN") return false;
-      const token = window.localStorage?.getItem("lecturescribe_session_token") || "";
-      sendResponse({ success: true, token });
-      return false;
+      const immediate = readLocalSessionToken();
+      if (immediate) {
+        sendResponse({ success: true, token: immediate });
+        return false;
+      }
+      let settled = false;
+      const onReply = (event) => {
+        if (!isSameWindowSource(event.source)) return;
+        if (event.origin && window.location?.origin && event.origin !== window.location.origin) return;
+        if (event.data?.type !== "LECTURESCRIBE_AUTH_TOKEN") return;
+        if (settled) return;
+        settled = true;
+        window.removeEventListener("message", onReply);
+        const token = typeof event.data.token === "string" ? event.data.token.trim() : "";
+        inMemorySessionToken = token;
+        sendResponse({ success: true, token });
+      };
+      window.addEventListener("message", onReply);
+      requestInMemoryAuthTokenFromPage();
+      setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener("message", onReply);
+        sendResponse({ success: true, token: readLocalSessionToken() });
+      }, 250);
+      return true;
     });
   }
 })();

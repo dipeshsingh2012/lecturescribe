@@ -32,6 +32,24 @@ except ImportError:
 
 REDIS_MODELS_METADATA_KEY = "ls:llm_router:models_metadata"
 REDIS_MODELS_CACHE_TTL = 86400  # 24 hours retention
+DEFAULT_CONNECT_TIMEOUT_SEC = 5.0
+
+
+def _supports_gemini_thinking_budget(model_name: str) -> bool:
+    """Return True for Gemini reasoning models that accept thinkingConfig.thinkingBudget."""
+    low = (model_name or "").strip().lower()
+    if not low or "flash-lite" in low:
+        return False
+    return low.startswith(("gemini-4-", "gemini-3.", "gemini-2.5-"))
+
+
+def _resolve_attempt_timeout(per_attempt: float, remaining: float, *, use_tuple: bool) -> Any:
+    """Bound per-attempt timeout by remaining global deadline and split connect/read when using requests."""
+    read_sec = max(2.0, min(float(per_attempt), float(remaining)))
+    if use_tuple:
+        connect_sec = min(DEFAULT_CONNECT_TIMEOUT_SEC, read_sec)
+        return (connect_sec, read_sec)
+    return read_sec
 
 
 class TaskType(str, Enum):
@@ -744,6 +762,24 @@ class LLMRouter:
                     cooldown_sec = 5.0
                     spec.cooldown_until = now + cooldown_sec
                     logger.warning("[LLMRouter] state=payload_413_cooldown model=%s cooldown_sec=5", model_name)
+                elif status_code == 0 or "timed out" in err_low or "timeout" in err_low:
+                    cooldown_sec = min(1800.0, 60.0 * (3 ** min(spec.consecutive_errors - 1, 3)))
+                    spec.cooldown_until = now + cooldown_sec
+                    logger.warning(
+                        "[LLMRouter] state=timeout_cooldown model=%s cooldown_sec=%s consecutive_errors=%s",
+                        model_name,
+                        int(cooldown_sec),
+                        spec.consecutive_errors,
+                    )
+                elif status_code == 400 and spec.consecutive_errors >= 2:
+                    cooldown_sec = 120.0 * min(spec.consecutive_errors, 5)
+                    spec.cooldown_until = now + cooldown_sec
+                    logger.warning(
+                        "[LLMRouter] state=repeated_400_cooldown model=%s cooldown_sec=%s consecutive_errors=%s",
+                        model_name,
+                        int(cooldown_sec),
+                        spec.consecutive_errors,
+                    )
 
                 self._save_to_redis()
 
@@ -1126,6 +1162,7 @@ class LLMRouter:
         thinking_budget: Optional[int] = None,
         timeout: int = 60,
         groq_timeout: Optional[int] = None,
+        total_deadline_sec: Optional[float] = None,
         preferred_model: Optional[str] = None,
         multimodal: bool = False,
         gemini_extra_parts_fn: Optional[Callable[[ModelSpec], List[Dict[str, Any]]]] = None,
@@ -1165,16 +1202,47 @@ class LLMRouter:
             preferred_model=preferred_model,
         )
         do_post = post_fn or self._http_session.post
+        use_tuple_timeout = post_fn is None
         use_groq_json = json_mode if groq_json_mode is None else groq_json_mode
         eff_groq_max = groq_max_tokens if groq_max_tokens is not None else min(max_tokens, 4096)
         eff_groq_timeout = groq_timeout if groq_timeout is not None else timeout
+        eff_deadline_sec = (
+            float(total_deadline_sec)
+            if total_deadline_sec is not None
+            else max(float(timeout), 45.0) * 1.6
+        )
+        deadline_ts = time.monotonic() + eff_deadline_sec
         req_id = (request_id or "").strip() or new_request_id()
         eff_caller = caller or log_prefix
         attempt_idx = 0
 
+        _base_record_llm_event = record_llm_event
+        _router_meta = {
+            "router_tag": os.getenv("LLM_ROUTER_TAG", "latency_v1_deadline_thinking_cb").strip() or "latency_v1_deadline_thinking_cb",
+            "thinking_budget": thinking_budget,
+            "total_deadline_sec": round(eff_deadline_sec, 1),
+        }
+
+        def record_llm_event(**ev_kwargs: Any) -> Any:
+            merged_meta = dict(_router_meta)
+            if isinstance(ev_kwargs.get("extra_metadata"), dict):
+                merged_meta.update(ev_kwargs["extra_metadata"])
+            ev_kwargs["extra_metadata"] = merged_meta
+            return _base_record_llm_event(**ev_kwargs)
+
         for model_spec in candidates:
             if skip_model_fn and skip_model_fn(model_spec):
                 continue
+            remaining_sec = deadline_ts - time.monotonic()
+            if remaining_sec < 2.0:
+                logger.warning(
+                    "[LLMRouter] state=deadline_exceeded req_id=%s task=%s deadline_sec=%.1f attempts=%s",
+                    req_id,
+                    task_type.value,
+                    eff_deadline_sec,
+                    attempt_idx,
+                )
+                break
             model_name = model_spec.name
 
             if model_spec.provider == "gemini" and gemini_key:
@@ -1197,6 +1265,8 @@ class LLMRouter:
                     }
                     if json_mode:
                         gen_config["responseMimeType"] = "application/json"
+                    if thinking_budget is not None and _supports_gemini_thinking_budget(model_name):
+                        gen_config["thinkingConfig"] = {"thinkingBudget": int(thinking_budget)}
 
                     payload: Dict[str, Any] = {
                         "contents": [{"role": "user", "parts": user_parts}],
@@ -1204,11 +1274,12 @@ class LLMRouter:
                     }
                     if system_prompt:
                         payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+                    attempt_timeout = _resolve_attempt_timeout(timeout, remaining_sec, use_tuple=use_tuple_timeout)
                     resp = do_post(
                         api_url,
                         headers={"Content-Type": "application/json"},
                         json=payload,
-                        timeout=timeout,
+                        timeout=attempt_timeout,
                     )
                     latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
                     if resp.status_code == 200:
@@ -1417,11 +1488,12 @@ class LLMRouter:
                     if thinking_budget == 0 and "gpt-oss" in model_name.lower():
                         payload["reasoning_effort"] = "low"
 
+                    attempt_timeout = _resolve_attempt_timeout(eff_groq_timeout, remaining_sec, use_tuple=use_tuple_timeout)
                     resp = do_post(
                         "https://api.groq.com/openai/v1/chat/completions",
                         headers=headers,
                         json=payload,
-                        timeout=eff_groq_timeout,
+                        timeout=attempt_timeout,
                     )
                     latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
                     if resp.status_code == 200:

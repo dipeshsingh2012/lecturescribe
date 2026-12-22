@@ -341,6 +341,11 @@ def record_llm_event(
         context_tags["course_name"] = str(course_name)[:255]
 
     domain = (str(task_type.value if hasattr(task_type, "value") else task_type) or "unknown").strip()[:64]
+    merged_extra: Dict[str, Any] = dict(extra_metadata) if isinstance(extra_metadata, dict) else {}
+    merged_extra.setdefault(
+        "router_tag",
+        os.getenv("LLM_ROUTER_TAG", "latency_v1_deadline_thinking_cb").strip() or "latency_v1_deadline_thinking_cb",
+    )
     event: Dict[str, Any] = {
         "env": os.getenv("LLM_PULSE_ENV", "prod"),
         "request_id": (request_id or new_request_id())[:64],
@@ -372,7 +377,7 @@ def record_llm_event(
         "actor_id": _hash_actor(user_email),
         "cooldown_triggered_sec": round(float(cooldown_triggered_sec), 1) if cooldown_triggered_sec else None,
         "context_tags": context_tags,
-        "extra_metadata": extra_metadata if isinstance(extra_metadata, dict) else {},
+        "extra_metadata": merged_extra,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
 

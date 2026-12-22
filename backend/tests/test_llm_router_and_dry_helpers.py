@@ -370,3 +370,92 @@ def test_database_db_cursor_and_cached_json_record(monkeypatch):
 
     # Restore _explicit_url
     monkeypatch.setattr(db_manager, "_explicit_url", None)
+
+
+def test_llm_router_timeout_circuit_breaker_and_repeated_400_cooldown():
+    from backend.llm_router import LLMRouter
+
+    router = LLMRouter()
+    # Exponential timeout cooldowns: 60s -> 180s -> 540s
+    cd1 = router.record_error("gemini-3.8-flash", 0, "Read timed out.", _skip_audit=True)
+    cd2 = router.record_error("gemini-3.8-flash", 0, "Read timed out.", _skip_audit=True)
+    cd3 = router.record_error("gemini-3.8-flash", 0, "Read timed out.", _skip_audit=True)
+    assert cd1 == 60.0
+    assert cd2 == 180.0
+    assert cd3 == 540.0
+    assert not router._models["gemini-3.8-flash"].is_available()
+
+    # Repeated 400 errors trigger cooldown on 2nd failure
+    assert router.record_error("gemini-4-argon", 400, "Bad request", _skip_audit=True) == 0.0
+    cd_400 = router.record_error("gemini-4-argon", 400, "Bad request", _skip_audit=True)
+    assert cd_400 == 240.0
+    assert not router._models["gemini-4-argon"].is_available()
+
+
+def test_llm_router_gemini_thinking_budget_and_global_deadline(monkeypatch):
+    from backend.llm_router import LLMRouter, TaskType, _resolve_attempt_timeout
+
+    # Split (connect, read) tuple timeout bounded by remaining deadline
+    assert _resolve_attempt_timeout(60, 12.0, use_tuple=True) == (5.0, 12.0)
+    assert _resolve_attempt_timeout(60, 3.0, use_tuple=True) == (3.0, 3.0)
+    assert _resolve_attempt_timeout(60, 12.0, use_tuple=False) == 12.0
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gem")
+    monkeypatch.setenv("GROQ_API_KEY", "")
+
+    router = LLMRouter()
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["url"] = url
+        captured["json"] = json
+        captured["timeout"] = timeout
+        return _mock_response(200, {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+
+    res = router.invoke_chat(
+        TaskType.ASSIGNMENT,
+        "sys",
+        "usr",
+        preferred_model="gemini-4-hydrogen",
+        thinking_budget=256,
+        timeout=60,
+        total_deadline_sec=15.0,
+        post_fn=fake_post,
+    )
+    assert res == "ok"
+    assert captured["json"]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 256}
+    assert captured["timeout"] <= 15.0
+
+    # When deadline is already exhausted (<2s), invoke_chat stops without calling post_fn
+    calls = []
+    res_expired = router.invoke_chat(
+        TaskType.ASSIGNMENT,
+        "sys",
+        "usr",
+        preferred_model="gemini-4-hydrogen",
+        total_deadline_sec=0.5,
+        post_fn=lambda *a, **kw: calls.append(a),
+    )
+    assert res_expired is None
+    assert calls == []
+
+    # Audit events carry the versioned router_tag + thinking_budget + total_deadline_sec for before/after comparison
+    from backend import llm_audit
+    recorded = []
+    monkeypatch.setattr(llm_audit, "record_llm_event", lambda **kw: recorded.append(kw))
+    router.invoke_chat(
+        TaskType.ASSIGNMENT,
+        "sys",
+        "usr",
+        preferred_model="gemini-4-hydrogen",
+        thinking_budget=256,
+        total_deadline_sec=45.0,
+        post_fn=fake_post,
+    )
+    assert len(recorded) == 1
+    assert recorded[0]["extra_metadata"] == {
+        "router_tag": "latency_v1_deadline_thinking_cb",
+        "thinking_budget": 256,
+        "total_deadline_sec": 45.0,
+    }
+

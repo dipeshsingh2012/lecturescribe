@@ -40,7 +40,7 @@ def _supports_gemini_thinking_budget(model_name: str) -> bool:
     low = (model_name or "").strip().lower()
     if not low or "flash-lite" in low:
         return False
-    return low.startswith(("gemini-4-", "gemini-3.", "gemini-2.5-"))
+    return low.startswith(("gemini-4-", "gemini-3.", "gemini-3-", "gemini-2.5-", "gemini-helium"))
 
 
 def _resolve_attempt_timeout(per_attempt: float, remaining: float, *, use_tuple: bool) -> Any:

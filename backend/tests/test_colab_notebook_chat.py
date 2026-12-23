@@ -475,7 +475,7 @@ def test_workspace_pdf_simple_qa_stays_on_fast_model_without_rubric_escalation(m
         lambda **kw: captured.append(kw) or json.dumps({"reply": "Yes, I can read Assignment_10.pdf.", "actions": []}),
     )
 
-    # 1. Conversational Q&A stays on fast model with 60s timeout and no rubric contract
+    # 1. Raw user message + workspace PDF content are sent verbatim to thinking model without regex routing
     studio_svc.colab_notebook_chat(
         session_id="s_fast_qa",
         course_name="Stats 101",
@@ -483,21 +483,21 @@ def test_workspace_pdf_simple_qa_stays_on_fast_model_without_rubric_escalation(m
         chat_history=[],
         cells=[],
     )
-    assert captured[-1]["preferred_model"] == "gemini-3.8-flash"
-    assert captured[-1]["timeout"] == 60
-    assert "STRUCTURED RUBRIC CONTRACT" not in captured[-1]["user_prompt"]
+    assert captured[-1]["timeout"] == 75
+    assert captured[-1]["thinking_budget"] == 1024
     assert "One-sample Z-test" in captured[-1]["user_prompt"]
 
-    # 2. Explicit solve request DOES escalate to complex brief + rubric contract
+    # 2. Discussion / solve requests use the same thinking-model path without regex escalation
     studio_svc.colab_notebook_chat(
         session_id="s_solve_pdf",
         course_name="Stats 101",
-        message="solve the uploaded pdf assignment",
+        message="do not generate code yet, let's discuss the uploaded pdf assignment",
         chat_history=[],
         cells=[],
     )
-    assert captured[-1]["timeout"] == 120
-    assert "STRUCTURED RUBRIC CONTRACT" in captured[-1]["user_prompt"]
+    assert captured[-1]["timeout"] == 75
+    assert captured[-1]["thinking_budget"] == 1024
+    assert "do not generate code yet" in captured[-1]["user_prompt"]
 
 
 

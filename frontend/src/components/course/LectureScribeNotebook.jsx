@@ -47,6 +47,7 @@ import { normalizeCourseSlug } from '../../utils/routing';
 import { downloadDraftAsIpynb, downloadIpynbObject } from '../../utils/notebookUtils';
 import ColabNotebookEditor from './ColabNotebookEditor';
 import ColabResourceMonitor from './ColabResourceMonitor';
+import InlineCellDiffView from './InlineCellDiffView';
 import NotebookReportModal from './NotebookReportModal';
 import NotebookStyleCheckModal from './NotebookStyleCheckModal';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
@@ -237,6 +238,7 @@ export default function LectureScribeNotebook({
     toggleAgentMode,
     shouldRunAgentForPrompt,
     agentSteps,
+    streamingReply: agentStreamingReply,
     runNotebookAgent,
     cancelAgentRun
   } = useNotebookAgentStream({
@@ -250,6 +252,7 @@ export default function LectureScribeNotebook({
 
   const {
     liveSteps: notebookThinkingSteps,
+    streamingReply: chatStreamingReply,
     streamTurn: streamNotebookChatTurn,
     cancelStream: cancelNotebookChatStream
   } = useCopilotChatStream();
@@ -1995,22 +1998,37 @@ export default function LectureScribeNotebook({
                               }}
                             />
                           </Box>
-                          <Box
-                            component="pre"
-                            sx={{
-                              m: 0,
-                              p: 1,
-                              borderRadius: 1,
-                              bgcolor: '#131314',
-                              color: '#e8eaed',
-                              border: '1px solid #3c4043',
-                              fontFamily: 'Consolas, Monaco, "Courier New", monospace',
-                              fontSize: '0.74rem',
-                              overflowX: 'auto'
-                            }}
-                          >
-                            <code>{act.content}</code>
-                          </Box>
+                          {isReplace ? (() => {
+                            const liveCells = editorRef.current?.getCells?.() || [];
+                            const targetCell = liveCells[act.cell_index];
+                            const prevSrc = Array.isArray(targetCell?.source)
+                              ? targetCell.source.join('')
+                              : String(targetCell?.source || '');
+                            return (
+                              <InlineCellDiffView
+                                oldText={prevSrc}
+                                newText={act.content}
+                                testId={`inline-cell-diff-${idx}-${aIdx}`}
+                              />
+                            );
+                          })() : (
+                            <Box
+                              component="pre"
+                              sx={{
+                                m: 0,
+                                p: 1,
+                                borderRadius: 1,
+                                bgcolor: '#131314',
+                                color: '#e8eaed',
+                                border: '1px solid #3c4043',
+                                fontFamily: 'Consolas, Monaco, "Courier New", monospace',
+                                fontSize: '0.74rem',
+                                overflowX: 'auto'
+                              }}
+                            >
+                              <code>{act.content}</code>
+                            </Box>
+                          )}
                           <Box sx={{ display: 'flex', gap: 0.75, flexWrap: 'wrap', mt: 0.75 }}>
                             <Button
                               size="small"
@@ -2061,21 +2079,40 @@ export default function LectureScribeNotebook({
               })}
 
               {aiSending && (
-                <ThinkingStepsTrace
-                  steps={
-                    isAgentStreaming
-                      ? (agentSteps.length > 0
-                          ? agentSteps
-                          : [{ id: 'init', label: 'Executing & verifying steps in live kernel…', status: 'running' }])
-                      : (notebookThinkingSteps.length > 0
-                          ? notebookThinkingSteps
-                          : [{ id: 'init', label: 'Thinking with notebook context…', status: 'running' }])
-                  }
-                  isStreaming
-                  variant="dark"
-                  onCancel={isAgentStreaming ? cancelAgentRun : cancelNotebookChatStream}
-                  testId={isAgentStreaming ? 'notebook-agent-step-trace' : 'notebook-live-thinking-steps'}
-                />
+                <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                  <ThinkingStepsTrace
+                    steps={
+                      isAgentStreaming
+                        ? (agentSteps.length > 0
+                            ? agentSteps
+                            : [{ id: 'init', label: 'Thinking & planning with notebook context…', status: 'running' }])
+                        : (notebookThinkingSteps.length > 0
+                            ? notebookThinkingSteps
+                            : [{ id: 'init', label: 'Thinking with notebook context…', status: 'running' }])
+                    }
+                    isStreaming
+                    variant="dark"
+                    onCancel={isAgentStreaming ? cancelAgentRun : cancelNotebookChatStream}
+                    testId={isAgentStreaming ? 'notebook-agent-step-trace' : 'notebook-live-thinking-steps'}
+                  />
+                  {(isAgentStreaming ? agentStreamingReply : chatStreamingReply) && (
+                    <Box
+                      data-testid="notebook-live-streaming-reply"
+                      sx={{
+                        bgcolor: '#282a2c',
+                        color: '#e8eaed',
+                        border: '1px solid #3c4043',
+                        borderRadius: '12px',
+                        p: 1.25,
+                        fontSize: '0.8rem'
+                      }}
+                    >
+                      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
+                        {sanitizeMarkdownMath(isAgentStreaming ? agentStreamingReply : chatStreamingReply)}
+                      </ReactMarkdown>
+                    </Box>
+                  )}
+                </Box>
               )}
               <div ref={aiChatBottomRef} />
             </Box>
@@ -2132,29 +2169,29 @@ export default function LectureScribeNotebook({
                   <Typography variant="caption" sx={{ color: '#9aa0a6', fontSize: '0.7rem' }}>
                     {courseName}
                   </Typography>
-                  <Chip
-                    size="small"
-                    clickable
-                    onClick={toggleAgentMode}
-                    aria-label="Toggle Agent Run Mode"
-                    label={
+                  <Tooltip
+                    title={
                       isAgentMode
-                        ? 'Agent Run: ON'
-                        : agentPreference === false
-                          ? 'Agent Run: OFF'
-                          : shouldRunAgentForPrompt(aiInput, editorRef.current?.getWorkspaceFiles?.() || [])
-                            ? 'Agent Run: AUTO (Active)'
-                            : 'Agent Run: AUTO'
+                        ? 'Agent ON (Colab style): multi-turn thinking model decides when to discuss vs write & run cells in the live kernel'
+                        : 'Chat Only: conversational Q&A and reviewable code cards without automatic kernel execution'
                     }
-                    sx={{
-                      height: 20,
-                      fontSize: '0.66rem',
-                      fontWeight: 700,
-                      bgcolor: isAgentMode || shouldRunAgentForPrompt(aiInput, editorRef.current?.getWorkspaceFiles?.() || []) ? 'rgba(16, 185, 129, 0.18)' : 'rgba(148, 163, 184, 0.12)',
-                      color: isAgentMode || shouldRunAgentForPrompt(aiInput, editorRef.current?.getWorkspaceFiles?.() || []) ? '#34d399' : '#9aa0a6',
-                      border: `1px solid ${isAgentMode || shouldRunAgentForPrompt(aiInput, editorRef.current?.getWorkspaceFiles?.() || []) ? '#059669' : '#3c4043'}`
-                    }}
-                  />
+                  >
+                    <Chip
+                      size="small"
+                      clickable
+                      onClick={toggleAgentMode}
+                      aria-label="Toggle Agent Run Mode"
+                      label={isAgentMode ? 'Agent: ON' : 'Chat Only'}
+                      sx={{
+                        height: 20,
+                        fontSize: '0.66rem',
+                        fontWeight: 700,
+                        bgcolor: isAgentMode ? 'rgba(16, 185, 129, 0.18)' : 'rgba(148, 163, 184, 0.12)',
+                        color: isAgentMode ? '#34d399' : '#9aa0a6',
+                        border: `1px solid ${isAgentMode ? '#059669' : '#3c4043'}`
+                      }}
+                    />
+                  </Tooltip>
                   {selectedModel && (
                     <Chip
                       size="small"

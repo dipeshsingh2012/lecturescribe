@@ -18,6 +18,7 @@ async function parseErrorMessage(res, defaultMessage) {
 
 export function useCopilotChatStream() {
   const [liveSteps, setLiveSteps] = useState([]);
+  const [streamingReply, setStreamingReply] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const abortRef = useRef(null);
 
@@ -48,7 +49,9 @@ export function useCopilotChatStream() {
 
     const seeded = initialStep ? [initialStep] : [];
     const collectedSteps = [...seeded];
+    let streamedText = '';
     setLiveSteps(seeded);
+    setStreamingReply('');
     setIsStreaming(true);
 
     try {
@@ -103,10 +106,15 @@ export function useCopilotChatStream() {
           const updated = upsertThinkingStep(collectedSteps, evt.step);
           collectedSteps.splice(0, collectedSteps.length, ...updated);
           setLiveSteps([...collectedSteps]);
+        } else if (evt.type === 'token' && typeof evt.delta === 'string') {
+          streamedText += evt.delta;
+          setStreamingReply(streamedText);
         } else if (evt.type === 'result' && evt.data) {
           resultData = evt.data;
+          setStreamingReply('');
         } else if (evt.type === 'done') {
           resultData = evt;
+          setStreamingReply('');
         } else if (evt.type === 'error') {
           throw new Error(evt.error || `${errorPrefix}.`);
         }
@@ -139,11 +147,13 @@ export function useCopilotChatStream() {
         abortRef.current = null;
       }
       setIsStreaming(false);
+      setStreamingReply('');
     }
   }, []);
 
   return {
     liveSteps,
+    streamingReply,
     isStreaming,
     streamTurn,
     cancelStream,

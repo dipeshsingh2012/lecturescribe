@@ -211,6 +211,9 @@ describe('ColabNotebookEditor Component', () => {
       expect(screen.getByRole('button', { name: /Toggle AI Assistant/i })).toBeInTheDocument();
     });
 
+    // Switch to Chat Only mode to test reviewable code-card insertion
+    fireEvent.click(screen.getByRole('button', { name: /Toggle Agent Run Mode/i }));
+
     // Colab AI Assistant is open by default on the right — ask for code and insert into notebook
     global.fetch = vi.fn().mockImplementation(async (url) => {
       if (url.includes('/notebook/chat')) {
@@ -723,7 +726,8 @@ describe('ColabNotebookEditor Component', () => {
     });
     expect(onSessionChange).toHaveBeenCalledWith('asgn_studio_nb_saved1');
 
-    // 2. Sending a new AI prompt persists the updated chat_history via PUT /notebook/state
+    // 2. Switch to Chat Only mode and send a new AI prompt to test code-card actions & persistence
+    fireEvent.click(screen.getByRole('button', { name: /Toggle Agent Run Mode/i }));
     const chatInput = screen.getByLabelText(/Ask Colab AI Assistant/i);
     fireEvent.change(chatInput, { target: { value: 'Compute mean of 1, 2, 3' } });
     fireEvent.click(screen.getByLabelText(/Send AI prompt/i));
@@ -1262,13 +1266,12 @@ describe('ColabNotebookEditor Component', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /Toggle Agent Run Mode/i })).toBeInTheDocument();
     });
-    expect(screen.getByText(/Agent Run: AUTO/i)).toBeInTheDocument();
+    // Agent: ON is now the default (Google Colab Data Science Agent style)
+    expect(screen.getByText(/Agent: ON/i)).toBeInTheDocument();
 
-    // Typing a multi-part brief automatically activates AUTO mode without requiring a click
     fireEvent.change(screen.getByLabelText(/Ask Colab AI Assistant/i), {
       target: { value: 'Solve Task 1a, Task 2a, and Task 3a from scratch and verify theft rate' }
     });
-    expect(screen.getByText(/Agent Run: AUTO \(Active\)/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Send AI prompt/i }));
 
     await waitFor(() => {
@@ -1290,7 +1293,7 @@ describe('ColabNotebookEditor Component', () => {
       if (u.includes('/files')) {
         return Promise.resolve({ ok: true, json: () => Promise.resolve({ files: [] }) });
       }
-      if (u.includes('/notebook/chat')) {
+      if (u.includes('/notebook/chat') || u.includes('/notebook/agent-stream')) {
         const body = JSON.parse(opts.body || '{}');
         chatPayloads.push(body);
         return Promise.resolve({

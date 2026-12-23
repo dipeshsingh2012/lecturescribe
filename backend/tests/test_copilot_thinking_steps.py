@@ -92,7 +92,39 @@ def test_colab_notebook_chat_emits_and_persists_thinking_steps(monkeypatch):
     assert appended[-1]["thinking_steps"] == result["thinking_steps"]
     assert any(s["status"] == "running" and s["id"] == "hygiene" for s in emitted_steps)
     routing_step = next(s for s in result["thinking_steps"] if s["id"] == "routing")
-    assert "budget=256" in routing_step["detail"]
+    assert "budget=1024" in routing_step["detail"]
+    llm_step = next(s for s in result["thinking_steps"] if s["id"] == "llm")
+    assert "mode=edit_notebook" in llm_step["detail"]
+
+
+def test_colab_notebook_chat_honors_discuss_mode_without_generating_cells(monkeypatch):
+    monkeypatch.setattr(svc, "append_studio_chat_message", lambda *a, **kw: None)
+    monkeypatch.setattr(svc, "_get_cached_notebook_course_context", lambda c, q: "")
+    monkeypatch.setattr(svc, "_resolve_session_pinned_model", lambda sid, m, prompt_hint="": ("gemini-4-hydrogen", False))
+    monkeypatch.setattr(
+        svc,
+        "_call_studio_llm",
+        lambda **kwargs: json.dumps({
+            "mode": "discuss",
+            "reply": "Let's discuss the dataset splits and model architecture first.",
+            "actions": [
+                {"type": "insert_code", "title": "Should be dropped", "content": "print('nope')"}
+            ],
+        }),
+    )
+
+    result = svc.colab_notebook_chat(
+        session_id="nb_discuss_1",
+        course_name="ML101",
+        message="Do not generate code yet, let's discuss the TheftProject brief first.",
+        cells=[],
+    )
+
+    assert result["actions"] == []
+    assert "discuss" in result["reply"].lower()
+    llm_step = next(s for s in result["thinking_steps"] if s["id"] == "llm")
+    assert "mode=discuss" in llm_step["detail"]
+    assert all(s["id"] != "hygiene" for s in result["thinking_steps"])
 
 
 def test_gemini_helium_supports_thinking_budget():

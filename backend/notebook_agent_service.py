@@ -47,12 +47,23 @@ def _sse_frame(payload: Dict[str, Any]) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
 
-def _step_event(step_id: str, label: str, status: str, detail: str = "") -> str:
+def _step_event(
+    step_id: str,
+    label: str,
+    status: str,
+    detail: str = "",
+    duration_ms: Optional[int] = None,
+) -> str:
     """Build a standard collapsible UI step trace SSE event."""
-    return _sse_frame({
-        "type": "step",
-        "step": {"id": step_id, "label": label, "status": status, "detail": detail[:260]},
-    })
+    step_obj: Dict[str, Any] = {
+        "id": step_id,
+        "label": label,
+        "status": status,
+        "detail": (detail or "")[:260],
+    }
+    if duration_ms is not None:
+        step_obj["duration_ms"] = int(duration_ms)
+    return _sse_frame({"type": "step", "step": step_obj})
 
 
 def _parse_llm_json_dict(raw_text: str) -> Dict[str, Any]:
@@ -146,6 +157,156 @@ def _inspect_execution_failure(exec_res: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _extract_png_outputs(exec_res: Dict[str, Any], max_images: int = 2) -> List[str]:
+    """Extract up to max_images base64 PNG plots from a cell's execution outputs."""
+    images: List[str] = []
+    for out in (exec_res.get("outputs") or []):
+        if not isinstance(out, dict):
+            continue
+        data = out.get("data") if isinstance(out.get("data"), dict) else {}
+        png_b64 = data.get("image/png") or out.get("image_png")
+        if isinstance(png_b64, str) and len(png_b64.strip()) > 100:
+            images.append(png_b64.strip())
+            if len(images) >= max_images:
+                break
+    return images
+
+
+def _inspect_plot_visual_quality(
+    png_b64_list: List[str],
+    code_src: str,
+    course_name: str,
+    req_id: str,
+    used_models: List[str],
+) -> Optional[str]:
+    """Multimodal vision critic: inspect rendered PNG plots for blank axes, overlap, or clipping."""
+    if not png_b64_list:
+        return None
+    from backend.llm_router import llm_router
+
+    sys_prompt = (
+        "You are a strict scientific visualization QA reviewer inspecting rendered matplotlib/seaborn notebook figures.\n"
+        "Check for genuine visual defects ONLY:\n"
+        "1. Completely blank, empty, or all-white figure/axes.\n"
+        "2. Severely overlapping tick labels, unreadable cramped text, or clipped titles/legends.\n"
+        "3. Missing axis labels or broken colorbar/heatmap annotations.\n"
+        "If the plot is clear and readable, return {\"ok\": true}.\n"
+        "If a genuine defect exists, return {\"ok\": false, \"issue\": \"concise 1-sentence fix instruction (e.g. rotate x-tick labels 45 deg and call plt.tight_layout())\"}."
+    )
+    parts = [{"inlineData": {"mimeType": "image/png", "data": b64}} for b64 in png_b64_list[:2]]
+    try:
+        raw = llm_router.invoke_chat(
+            task_type=TaskType.QUICK_SOLVE,
+            system_prompt=sys_prompt,
+            user_prompt=f"Inspect the attached rendered figure(s) produced by this Python cell:\n{code_src[:1800]}\nReturn strict JSON.",
+            json_mode=True,
+            max_tokens=300,
+            timeout=18,
+            total_deadline_sec=22.0,
+            multimodal=True,
+            gemini_extra_parts_fn=lambda _spec: parts,
+            request_id=req_id,
+            course_name=course_name,
+            caller="notebook_plot_vision_critic",
+        )
+        parsed = _parse_llm_json_dict(str(raw or ""))
+        if parsed and parsed.get("ok") is False and str(parsed.get("issue") or "").strip():
+            issue = str(parsed["issue"]).strip()[:240]
+            logger.info("[NotebookAgent] state=visual_defect_detected req_id=%s issue=%r", req_id, issue)
+            return f"Visual plot quality issue detected in rendered figure: {issue}"
+    except Exception as exc:
+        logger.debug("[NotebookAgent] state=visual_critic_skipped req_id=%s error=%s", req_id, exc)
+    return None
+
+
+def _format_agent_chat_history(chat_history: Optional[List[Dict[str, Any]]], max_turns: int = 10) -> str:
+    """Format recent multi-turn conversation history for the agentic planner."""
+    if not isinstance(chat_history, list) or not chat_history:
+        return "No prior conversation turns."
+    lines: List[str] = []
+    for msg in chat_history[-max_turns:]:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").upper()
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            continue
+        lines.append(f"{role}: {content[:1200]}")
+    return "\n".join(lines) if lines else "No prior conversation turns."
+
+
+def plan_notebook_agent_turn(
+    course_name: str,
+    full_brief: str,
+    latest_message: str,
+    chat_history: Optional[List[Dict[str, Any]]],
+    ds_ctx: str,
+    existing_digest: str,
+    max_steps: int,
+    model_name: str,
+    req_id: str,
+    used_models: List[str],
+    env_ctx: str = "",
+) -> Dict[str, Any]:
+    """Thinking-model planner: decide multi-turn 'discuss' (no cells) vs 'execute' (task groups)."""
+    cap = max(1, min(max_steps, MAX_AGENT_STEPS))
+    sys_prompt = (
+        f"You are the LectureScribe Agentic Notebook Co-Pilot for '{course_name}' (Google Colab Data Science Agent style).\n"
+        "Read the user's LATEST MESSAGE literally (including negations!) together with the prior conversation history, "
+        "workspace files, and current notebook cells, and decide which mode fits this turn:\n"
+        "1. mode='discuss': Use when the user is asking a conceptual question, brainstorming, comparing approaches, "
+        "reviewing a plan, asking for clarification, or explicitly asking NOT to generate/run code yet.\n"
+        "   - Put a thorough, insightful, collaborative Markdown response in 'reply' and set 'groups': [].\n"
+        "2. mode='execute': Use when the user wants you to write, modify, fix, plot, or execute code/analysis in the notebook.\n"
+        f"   - Split the work into at most {cap} sequential execution groups in 'groups' (preserving exact part labels, "
+        "respecting KERNEL SANDBOX & INSTALLED PACKAGES, and honoring any plan agreed in CONVERSATION HISTORY).\n"
+        'Return strict JSON: {"mode": "discuss" | "execute", "reply": "Markdown reply when mode=discuss else empty string", '
+        '"groups": [{"id": "step_1", "title": "Task 1 (1a, 1b)", "parts": ["1a", "1b"], "goal": "exact requirements", "needs_written_explanation": true}]}'
+    )
+    history_str = _format_agent_chat_history(chat_history)
+    usr_prompt = (
+        (f"{env_ctx}\n\n" if env_ctx else "")
+        + f"WORKSPACE FILES:\n{ds_ctx or 'None'}\n\n"
+        + f"EXISTING NOTEBOOK:\n{existing_digest}\n\n"
+        + f"CONVERSATION HISTORY:\n{history_str}\n\n"
+        + (f"ASSIGNMENT BRIEF / CONTEXT:\n{full_brief}\n\n" if full_brief and full_brief != latest_message else "")
+        + f"LATEST USER MESSAGE:\n{latest_message}\n\n"
+        + "Return strict JSON with 'mode', 'reply', and 'groups'."
+    )
+    raw = _call_studio_llm(
+        system_prompt=sys_prompt,
+        user_prompt=usr_prompt,
+        task_type=TaskType.ASSIGNMENT,
+        json_mode=True,
+        max_tokens=4096,
+        preferred_model=model_name,
+        model_out=used_models,
+        timeout=60,
+        thinking_budget=1024,
+        total_deadline_sec=75.0,
+        request_id=req_id,
+        course_name=course_name,
+    )
+    parsed = _parse_llm_json_dict(raw)
+    raw_mode = str(parsed.get("mode") or "").strip().lower()
+    reply_txt = str(parsed.get("reply") or "").strip()
+    groups = parsed.get("groups")
+    valid_groups = (
+        [g for g in groups[:cap] if isinstance(g, dict) and (g.get("goal") or g.get("title"))]
+        if isinstance(groups, list)
+        else []
+    )
+    if raw_mode == "discuss" or (not valid_groups and reply_txt):
+        return {
+            "mode": "discuss",
+            "reply": reply_txt or "Let's discuss the approach before writing code—what part would you like to focus on first?",
+            "groups": [],
+        }
+    if not valid_groups:
+        valid_groups = [{"id": "step_1", "title": "Execute Request", "parts": [], "goal": latest_message[:2000], "needs_written_explanation": False}]
+    return {"mode": "execute", "reply": "", "groups": valid_groups}
+
+
 def plan_notebook_task_groups(
     course_name: str,
     full_brief: str,
@@ -157,42 +318,21 @@ def plan_notebook_task_groups(
     used_models: List[str],
     env_ctx: str = "",
 ) -> List[Dict[str, Any]]:
-    """Ask the LLM to split a lab prompt into bounded, sequential task groups."""
-    cap = max(1, min(max_steps, MAX_AGENT_STEPS))
-    sys_prompt = (
-        f"You are the LectureScribe Notebook Execution Planner for '{course_name}'.\n"
-        f"Split the user's request into at most {cap} sequential execution groups.\n"
-        "Group closely coupled sub-parts of the same task together (e.g. Task 1: ['1a', '1b']), "
-        "preserving exact part labels and noting whether any sub-part requires a written explanation or manual math.\n"
-        "Respect KERNEL SANDBOX & INSTALLED PACKAGES (only include `%pip install` steps when an explicitly required package is not preinstalled and pip installs are enabled).\n"
-        'Return strict JSON: {"groups": [{"id": "step_1", "title": "Task 1 (1a, 1b)", '
-        '"parts": ["1a", "1b"], "goal": "exact requirements", "needs_written_explanation": true}]}'
-    )
-    usr_prompt = (
-        (f"{env_ctx}\n\n" if env_ctx else "")
-        + f"WORKSPACE FILES:\n{ds_ctx or 'None'}\n\n"
-        + f"EXISTING NOTEBOOK:\n{existing_digest}\n\n"
-        + f"USER REQUEST / ASSIGNMENT BRIEF:\n{full_brief}\n\n"
-        + "Return JSON with 'groups'."
-    )
-    raw = _call_studio_llm(
-        system_prompt=sys_prompt,
-        user_prompt=usr_prompt,
-        task_type=TaskType.ASSIGNMENT,
-        json_mode=True,
-        max_tokens=2048,
-        preferred_model=model_name,
-        model_out=used_models,
-        timeout=60,
-        request_id=req_id,
+    """Backward-compatible wrapper returning planned execution groups."""
+    plan = plan_notebook_agent_turn(
         course_name=course_name,
+        full_brief=full_brief,
+        latest_message=full_brief,
+        chat_history=None,
+        ds_ctx=ds_ctx,
+        existing_digest=existing_digest,
+        max_steps=max_steps,
+        model_name=model_name,
+        req_id=req_id,
+        used_models=used_models,
+        env_ctx=env_ctx,
     )
-    groups = _parse_llm_json_dict(raw).get("groups")
-    if isinstance(groups, list) and groups:
-        valid = [g for g in groups[:cap] if isinstance(g, dict) and (g.get("goal") or g.get("title"))]
-        if valid:
-            return valid
-    return [{"id": "step_1", "title": "Execute Request", "parts": [], "goal": full_brief[:2000], "needs_written_explanation": False}]
+    return plan["groups"] or [{"id": "step_1", "title": "Execute Request", "parts": [], "goal": full_brief[:2000], "needs_written_explanation": False}]
 
 
 def _parse_scaffolding_cells(raw_text: str) -> List[Dict[str, str]]:
@@ -341,6 +481,31 @@ def execute_and_verify_code_cell(
         exec_res = colab_kernel_manager.execute_cell(session_id, current_code, timeout_sec=AGENT_CELL_TIMEOUT_SEC)
         diag = _inspect_execution_failure(exec_res)
 
+    # Multimodal visual plot inspection: if the cell succeeded and produced PNG figure(s),
+    # run at most 1 visual-quality polish pass when a defect (blank axes, overlap, clipping) is detected.
+    if not diag:
+        png_list = _extract_png_outputs(exec_res)
+        if png_list:
+            visual_diag = _inspect_plot_visual_quality(png_list, current_code, course_name, req_id, used_models)
+            if visual_diag:
+                repaired_plot = repair_failed_code_cell(
+                    course_name=course_name,
+                    failed_code=current_code,
+                    failure_diag=visual_diag,
+                    full_brief=full_brief,
+                    ds_ctx=ds_ctx,
+                    notebook_digest=_format_notebook_digest(cells_so_far, max_cells=10),
+                    model_name=model_name,
+                    req_id=req_id,
+                    used_models=used_models,
+                    env_ctx=env_ctx,
+                )
+                if repaired_plot and repaired_plot != current_code:
+                    repairs_used += 1
+                    current_code = repaired_plot
+                    exec_res = colab_kernel_manager.execute_cell(session_id, current_code, timeout_sec=AGENT_CELL_TIMEOUT_SEC)
+                    diag = _inspect_execution_failure(exec_res)
+
     cell_obj = {
         "cell_type": "code",
         "execution_count": exec_res.get("execution_count"),
@@ -446,10 +611,15 @@ def _execute_planned_group(
     cells: List[Dict[str, Any]],
 ) -> Generator[str, None, Tuple[int, int, int]]:
     """Generate, run, repair, explain, and persist a single planned task group."""
+    from backend.ai_metadata import resolve_model_display_name
+
+    t_step = time.perf_counter()
     step_id = str(group.get("id") or f"step_{idx}")
     label = str(group.get("title") or f"Step {idx}")
-    yield _step_event(step_id, f"[{idx}/{total_groups}] {label}", "running", "Generating & executing code…")
+    pinned_label = resolve_model_display_name(ctx.get("pinned_model")) or ctx.get("pinned_model") or "Auto Router"
+    yield _step_event(step_id, f"[{idx}/{total_groups}] {label}", "running", f"Model: {pinned_label} · Generating & executing code…")
 
+    models_before = len(ctx["used_models"])
     draft_cells = generate_group_scaffolding(
         ctx["course_name"], group, ctx["full_brief"], ctx["ds_ctx"], ctx["course_ctx"],
         _format_notebook_digest(cells), ctx["pinned_model"], ctx["req_id"], ctx["used_models"],
@@ -464,8 +634,12 @@ def _execute_planned_group(
 
     nb_obj, synced_md = _persist_live_notebook(ctx["session_id"], cells)
     yield _sse_frame({"type": "notebook_update", "notebook_json": nb_obj, "draft_markdown": synced_md})
-    detail = f"Ran {code_ran} code cell(s)" + (f" ({repairs} auto-repaired)" if repairs else "")
-    yield _step_event(step_id, f"[{idx}/{total_groups}] {label}", "warning" if errs else "done", detail)
+    step_models = ctx["used_models"][models_before:]
+    step_model_raw = step_models[0] if step_models else ctx.get("pinned_model")
+    step_model_label = resolve_model_display_name(step_model_raw) or step_model_raw or pinned_label
+    step_ms = max(1, int(round((time.perf_counter() - t_step) * 1000)))
+    detail = f"Model: {step_model_label} · Ran {code_ran} code cell(s)" + (f" ({repairs} auto-repaired)" if repairs else "")
+    yield _step_event(step_id, f"[{idx}/{total_groups}] {label}", "warning" if errs else "done", detail, duration_ms=step_ms)
     return code_ran, repairs, errs
 
 
@@ -570,16 +744,86 @@ def stream_notebook_agent_run(
     used_models: List[str] = []
     cells = _normalize_existing_cells(initial_cells)
 
+    from backend.ai_metadata import resolve_model_display_name
+
+    pinned_label = resolve_model_display_name(pinned_model) or pinned_model or "Auto Router"
     logger.info(
         "[NotebookAgent] Start session_id=%s model=%s max_steps=%s req_id=%s",
         session_id, pinned_model, max_steps, req_id,
     )
-    yield _step_event("plan", "Decomposing brief & reading workspace files", "running")
-    groups = plan_notebook_task_groups(
-        course_name, full_brief, ds_ctx, _format_notebook_digest(cells), max_steps, pinned_model, req_id, used_models,
+    t_plan = time.perf_counter()
+    yield _step_event("plan", "Thinking & planning response with full context", "running", f"Model: {pinned_label}")
+    plan_result = plan_notebook_agent_turn(
+        course_name=course_name,
+        full_brief=full_brief,
+        latest_message=clean_msg or full_brief,
+        chat_history=chat_history,
+        ds_ctx=ds_ctx,
+        existing_digest=_format_notebook_digest(cells),
+        max_steps=max_steps,
+        model_name=pinned_model,
+        req_id=req_id,
+        used_models=used_models,
         env_ctx=env_ctx,
     )
-    yield _step_event("plan", f"Planned {len(groups)} execution group(s)", "done", ", ".join(str(g.get("title", "")) for g in groups))
+    plan_model_raw = used_models[-1] if used_models else pinned_model
+    plan_model_label = resolve_model_display_name(plan_model_raw) or plan_model_raw or pinned_label
+    plan_ms = max(1, int(round((time.perf_counter() - t_plan) * 1000)))
+
+    if plan_result["mode"] == "discuss":
+        discuss_reply = plan_result["reply"]
+        yield _step_event(
+            "plan",
+            "Formulated collaborative discussion",
+            "done",
+            f"Model: {plan_model_label} · mode=discuss · 0 cells modified",
+            duration_ms=plan_ms,
+        )
+        # Emit token deltas so UI renders progressive streaming text
+        for i in range(0, len(discuss_reply), 48):
+            yield _sse_frame({"type": "token", "delta": discuss_reply[i:i + 48]})
+        if should_pin and pinned_model and plan_model_raw == pinned_model:
+            _persist_session_pinned_model(session_id, plan_model_raw)
+        elapsed_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+        gen_at = utc_now_iso()
+        assistant_message_id = _new_message_id()
+        append_studio_chat_message(
+            session_id,
+            {
+                "message_id": assistant_message_id,
+                "role": "assistant",
+                "content": discuss_reply,
+                "response_time_ms": elapsed_ms,
+                "timestamp": gen_at,
+                "request_id": req_id,
+                "model_used": plan_model_raw,
+            },
+        )
+        yield _sse_frame({
+            "type": "done",
+            "status": "success",
+            "mode": "discuss",
+            "reply": discuss_reply,
+            "model": plan_model_label,
+            "model_used": plan_model_raw,
+            "pinned_model": pinned_model,
+            "response_time_ms": elapsed_ms,
+            "generated_at": gen_at,
+            "request_id": req_id,
+            "user_message_id": user_message_id,
+            "assistant_message_id": assistant_message_id,
+        })
+        return
+
+    groups = plan_result["groups"]
+    plan_titles = ", ".join(str(g.get("title", "")) for g in groups)
+    yield _step_event(
+        "plan",
+        f"Planned {len(groups)} execution group(s)",
+        "done",
+        f"Model: {plan_model_label} · mode=execute · {plan_titles}",
+        duration_ms=plan_ms,
+    )
 
     ctx = {
         "session_id": session_id, "course_name": course_name, "full_brief": full_brief,

@@ -1245,22 +1245,49 @@ def _is_scoping_placeholder_draft(draft_text: str) -> bool:
     return has_draft_prompt and not has_markdown_heading
 
 
-def _is_conceptual_question_only(message: str) -> bool:
-    """Return True if the user is asking a pure conceptual question rather than requesting a draft edit."""
-    lowered = (message or "").strip().lower()
-    if not lowered:
-        return False
-    edit_verbs = (
-        r"\b(change|revise|rewrite|update|edit|add|remove|delete|expand|shorten|fix|replace|"
-        r"polish|format|include|exclude|insert|reorganize|make\s+it|convert|turn\s+into|simplify|improve|refine)\b"
+def _classify_studio_turn_intent(
+    user_message: str,
+    has_existing_draft: bool,
+    course_name: str,
+    preferred_model: Optional[str] = None,
+    request_id: Optional[str] = None,
+) -> Tuple[str, Optional[str]]:
+    """Ask the LLM to classify a Studio chat turn without regex heuristics."""
+    sys_prompt = (
+        "You are an intent router for an academic Assignment Studio co-pilot.\n"
+        "Read the student's message literally (including negations like 'do not draft yet' or 'let's discuss first') "
+        "and return strict JSON: {\"intent\": \"discuss\" | \"conceptual_qa\" | \"generate_draft\" | \"regenerate_draft\" | \"refine_draft\"}.\n"
+        "- 'discuss': scoping, planning, brainstorming, or asking NOT to write/edit the draft yet.\n"
+        "- 'conceptual_qa': asking a clarifying/conceptual question about the existing draft without editing it.\n"
+        "- 'generate_draft': explicitly asking to generate/write the first draft now.\n"
+        "- 'regenerate_draft': explicitly asking to start over / regenerate the draft from scratch.\n"
+        "- 'refine_draft': asking to edit, expand, fix, or update the existing draft."
     )
-    if re.search(edit_verbs, lowered):
-        return False
-    question_starts = (
-        "why ", "what ", "how ", "explain ", "can you explain", "could you explain",
-        "clarify ", "tell me ", "walk me through", "is there ", "does ", "do we ",
-    )
-    return lowered.endswith("?") or lowered.startswith(question_starts)
+    used: List[str] = []
+    try:
+        raw = _call_studio_llm(
+            system_prompt=sys_prompt,
+            user_prompt=f"has_existing_draft={has_existing_draft}\nStudent message:\n{user_message}",
+            task_type=TaskType.ASSIGNMENT,
+            json_mode=True,
+            max_tokens=128,
+            preferred_model=preferred_model,
+            model_out=used,
+            timeout=15,
+            groq_timeout=12,
+            thinking_budget=256,
+            total_deadline_sec=20.0,
+            request_id=request_id,
+            course_name=course_name,
+        )
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip(), flags=re.MULTILINE)
+        parsed = json.loads(cleaned)
+        intent = str(parsed.get("intent") or "").strip().lower()
+        if intent in ("discuss", "conceptual_qa", "generate_draft", "regenerate_draft", "refine_draft"):
+            return intent, (used[-1] if used else preferred_model)
+    except Exception as exc:
+        logger.warning("[StudioChat] state=intent_classifier_fallback error=%s", exc)
+    return ("refine_draft" if has_existing_draft else "discuss"), (used[-1] if used else preferred_model)
 
 
 def studio_chat_turn(
@@ -1354,11 +1381,26 @@ def studio_chat_turn(
     }
     chat_history.append(user_msg_obj)
 
-    is_draft_request = (action == "generate_draft") or is_draft_generation_intent(clean_msg)
-    is_explicit_regenerate = bool(
-        re.search(r"\b(re-?generate|start over|from scratch|brand new draft)\b", clean_msg.lower())
-    )
+    from backend.llm_audit import new_request_id
+    from backend.ai_metadata import resolve_model_display_name, utc_now_iso
+    req_id = new_request_id()
     has_existing_draft = bool(current_draft and current_draft.strip()) and not _is_scoping_placeholder_draft(current_draft)
+
+    tracker.start("intent", "Understanding request intent with model")
+    if action == "generate_draft":
+        turn_intent = "generate_draft"
+        intent_model = active_model
+    else:
+        turn_intent, intent_model = _classify_studio_turn_intent(
+            user_message=clean_msg,
+            has_existing_draft=has_existing_draft,
+            course_name=cname,
+            preferred_model=active_model,
+            request_id=req_id,
+        )
+
+    is_draft_request = turn_intent in ("generate_draft", "regenerate_draft")
+    is_explicit_regenerate = turn_intent == "regenerate_draft"
 
     will_call_llm = True
     if is_draft_request and not is_explicit_regenerate and has_existing_draft:
@@ -1374,19 +1416,19 @@ def studio_chat_turn(
         selected_model=active_model
     )
 
-    from backend.llm_audit import new_request_id
-    from backend.ai_metadata import resolve_model_display_name, utc_now_iso
-    req_id = new_request_id()
-    model_hint = resolve_model_display_name(active_model) or active_model or "Auto Router"
-    if is_draft_request:
-        intent_label = "Reusing existing draft (no LLM call)" if (not is_explicit_regenerate and has_existing_draft) else "First draft generation (thinking_budget=2048)"
-    elif has_existing_draft and _is_conceptual_question_only(clean_msg):
-        intent_label = "Conceptual Q&A on current draft (preserving draft · budget=256)"
-    elif current_draft.strip():
-        intent_label = "Iterative draft refinement (thinking_budget=1024)"
-    else:
-        intent_label = "Assignment scoping & discussion (thinking_budget=256)"
-    tracker.finish("intent", "Planned co-pilot action", detail=f"{intent_label} · model={model_hint}")
+    model_hint = resolve_model_display_name(intent_model or active_model) or intent_model or active_model or "Auto Router"
+    intent_desc_map = {
+        "generate_draft": "Reusing existing draft (no LLM call)" if (not is_explicit_regenerate and has_existing_draft) else "First draft generation (thinking_budget=2048)",
+        "regenerate_draft": "Regenerating draft from scratch (thinking_budget=2048)",
+        "conceptual_qa": "Conceptual Q&A on current draft (preserving draft · budget=1024)",
+        "refine_draft": "Iterative draft refinement (thinking_budget=1024)",
+        "discuss": "Assignment scoping & discussion (thinking_budget=1024)",
+    }
+    tracker.finish(
+        "intent",
+        "Planned co-pilot action",
+        detail=f"{intent_desc_map.get(turn_intent, turn_intent)} · Model: {model_hint}",
+    )
 
     try:
         # Case A: User triggers First Draft Generation / Preview
@@ -1412,7 +1454,7 @@ def studio_chat_turn(
                     session_id=session_id,
                     request_id=req_id,
                 )
-                tracker.finish("llm", "First draft synthesized", detail=f"{len(new_draft):,} characters generated")
+                tracker.finish("llm", "First draft synthesized", detail=f"Model: {model_hint} · {len(new_draft):,} chars generated")
                 ai_reply = (
                     f"I have synthesized the **First Draft** of your document based on our discussion and grounded it in the "
                     f"course concepts from **{cname}**.\n\n"
@@ -1424,7 +1466,7 @@ def studio_chat_turn(
                 current_status = "drafting"
 
         # Case B1: Draft exists, user asks a pure conceptual/clarifying question -> answer in chat without rewriting draft
-        elif has_existing_draft and _is_conceptual_question_only(clean_msg):
+        elif has_existing_draft and turn_intent == "conceptual_qa":
             logger.info(f"[Studio Chat] Answering conceptual Q&A without rewriting draft for {session_id}")
             tracker.start("llm", "Formulating conceptual explanation", detail=f"Model: {model_hint}")
             qa_system = (
@@ -1444,10 +1486,10 @@ def studio_chat_turn(
                 ),
                 task_type=TaskType.ASSIGNMENT,
                 max_tokens=STUDIO_DISCUSSION_MAX_TOKENS,
-                timeout=30,
-                groq_timeout=25,
-                thinking_budget=256,
-                total_deadline_sec=45.0,
+                timeout=45,
+                groq_timeout=30,
+                thinking_budget=1024,
+                total_deadline_sec=60.0,
                 preferred_model=active_model,
                 request_id=req_id,
                 course_name=cname,
@@ -1456,11 +1498,11 @@ def studio_chat_turn(
                 ai_reply = "LLM providers are temporarily unavailable. Your draft was preserved—please try asking again shortly."
                 tracker.finish("llm", "Model temporarily unavailable", status="warning")
             else:
-                tracker.finish("llm", "Answer ready", detail="Existing draft preserved")
+                tracker.finish("llm", "Answer ready", detail=f"Model: {model_hint} · Existing draft preserved")
             current_status = current_status if current_status in ("drafting", "refining", "completed") else "drafting"
 
         # Case B2: Draft already exists -> User is refining it (Step 4)
-        elif current_draft.strip():
+        elif has_existing_draft and turn_intent == "refine_draft":
             logger.info(f"[Studio Chat] Refining existing draft for {session_id} using model {active_model}")
             tracker.start("llm", "Refining draft sections", detail=f"Model: {model_hint}")
             updated_draft, explanation = refine_existing_draft(
@@ -1475,17 +1517,17 @@ def studio_chat_turn(
             current_draft = updated_draft
             ai_reply = explanation
             current_status = "refining"
-            tracker.finish("llm", "Draft updated", detail=f"{len(current_draft):,} characters in draft")
+            tracker.finish("llm", "Draft updated", detail=f"Model: {model_hint} · {len(current_draft):,} chars in draft")
 
-        # Case C: Still in discussion/scoping phase (Step 2)
+        # Case C: Discussion / scoping phase (Step 2)
         else:
             logger.info(f"[Studio Chat] Continuing discussion for {session_id} using model {active_model}")
             tracker.start("llm", "Drafting scoping response", detail=f"Model: {model_hint}")
             system_prompt = (
                 f"You are the LectureScribe Assignment Studio Co-Pilot for {cname}. "
                 "You are discussing the problem statement, refining the outline, and answering questions before drafting.\n"
-                "Keep the discussion focused, collaborative, and grounded in course concepts. "
-                "Remind the user they can say 'Generate First Draft' at any time."
+                "Keep the discussion thorough, collaborative, and grounded in course concepts. "
+                "Do not generate or overwrite the draft when the student wants to discuss first."
             )
             recent_history = _format_working_memory_dialogue(chat_history, recent_window=6)
             ai_reply = _call_studio_llm(
@@ -1493,10 +1535,10 @@ def studio_chat_turn(
                 user_prompt=f"Working Memory:\n{recent_history}\n\nCourse Context:\n{course_context}\n\nRespond to the user's latest message:",
                 task_type=TaskType.ASSIGNMENT,
                 max_tokens=STUDIO_DISCUSSION_MAX_TOKENS,
-                timeout=30,
-                groq_timeout=25,
-                thinking_budget=256,
-                total_deadline_sec=45.0,
+                timeout=45,
+                groq_timeout=30,
+                thinking_budget=1024,
+                total_deadline_sec=60.0,
                 preferred_model=active_model,
                 request_id=req_id,
                 course_name=cname,
@@ -1506,7 +1548,7 @@ def studio_chat_turn(
                 tracker.finish("llm", "Model temporarily unavailable", status="warning")
             else:
                 tracker.finish("llm", "Response formulated", detail=f"Model: {model_hint}")
-            current_status = "discussing"
+            current_status = current_status if has_existing_draft else "discussing"
     except Exception as llm_err:
         logger.exception("[Studio Chat] state=llm_failed session_id=%s req_id=%s error=%s", session_id, req_id, llm_err)
         tracker.finish("llm", "Co-pilot generation interrupted", status="error", detail=str(llm_err)[:160])
@@ -3655,13 +3697,9 @@ def colab_notebook_chat(
             valid_active_idx = None
 
     pinned_brief = _extract_pinned_assignment_brief(session_id, clean_msg, chat_history)
-    doc_marker = "#### Workspace Document Content:"
-    ws_doc_brief = ds_ctx[ds_ctx.find(doc_marker):] if (ds_ctx and doc_marker in ds_ctx) else ""
-    wants_doc_solve = bool(ws_doc_brief) and _is_workspace_doc_solve_intent(clean_msg)
-    effective_brief = pinned_brief or (f"{ws_doc_brief}\n\n{clean_msg}" if wants_doc_solve else clean_msg)
-    is_complex_brief = _is_complex_multipart_notebook_prompt(effective_brief)
-    rubric_spec = parse_assignment_rubric_spec(session_id, effective_brief, has_gpu=has_gpu)
-    rubric_spec_block = format_rubric_spec_for_prompt(rubric_spec) if (pinned_brief or wants_doc_solve or is_complex_brief) else ""
+    effective_brief = pinned_brief or clean_msg
+    rubric_spec = parse_assignment_rubric_spec(session_id, effective_brief, has_gpu=has_gpu) if pinned_brief else None
+    rubric_spec_block = format_rubric_spec_for_prompt(rubric_spec) if rubric_spec else ""
     nb_parts = [f"{len(safe_cells)} cell(s) ({code_cell_count} code, {md_cell_count} md)"]
     if err_cell_count:
         nb_parts.append(f"{err_cell_count} error output(s)")
@@ -3669,8 +3707,6 @@ def colab_notebook_chat(
         nb_parts.append(f"focused Cell #{valid_active_idx + 1}")
     if rubric_spec_block:
         nb_parts.append("rubric spec active")
-    if is_complex_brief:
-        nb_parts.append("complex multi-part brief")
     tracker.finish("notebook", "Notebook context analyzed", detail=" · ".join(nb_parts))
 
     for idx, c in enumerate(safe_cells[:40]):
@@ -3703,9 +3739,9 @@ def colab_notebook_chat(
     system_prompt = (
         f"You are the LectureScribe Colab AI Assistant for the course '{course_name}', working inside an interactive Jupyter notebook.\n"
         "Behave like an expert Jupyter Notebook Co-Pilot:\n"
-        "1. Answer conceptual questions, explain existing cells/outputs/errors, and debug tracebacks conversationally using the full notebook context and conversation history.\n"
-        "2. When the user ONLY asks a question or explanation, return an empty 'actions' list and give a clear Markdown answer in 'reply'.\n"
-        "3. When the user asks to write code, add analysis/plots, add notes, or fix/modify an existing cell, include one or more structured items in 'actions':\n"
+        "1. FOLLOW THE USER'S EXPLICIT INTENT LITERALLY (including negations): If the user asks to discuss, plan, brainstorm, compare approaches, clarify requirements, or explicitly asks NOT to generate code/cells yet, you MUST set 'mode' to 'discuss', return an empty 'actions' list ([]), and give a thorough, thoughtful Markdown discussion (architecture, trade-offs, dataset/model design, clarifying questions) WITHOUT generating any code cells.\n"
+        "2. When the user asks a conceptual question or explanation of existing cells/outputs/errors, set 'mode' to 'discuss', return 'actions': [], and answer clearly in 'reply'.\n"
+        "3. ONLY set 'mode' to 'edit_notebook' and populate 'actions' when the user actually asks you to write code, add analysis/plots, add notes, or fix/modify cells:\n"
         "   - type='insert_code': insert a new runnable Python code cell (plain Python, no ``` fences). Set 'insert_after' to place it logically: -1 for top of notebook (before Cell 0, e.g. imports), integer k (0-based) to insert immediately after original Cell k (e.g. after the cell that defines the DataFrame or after the CURRENTLY SELECTED cell), or null to append at the end.\n"
         "   - type='insert_markdown': insert a new Markdown explanation/heading cell. Supports the same 'insert_after' (-1, 0-based cell index k, or null).\n"
         "   - type='replace_cell': replace the source of an existing cell; MUST include integer 'cell_index' (0-based, matching 'Cell N' above).\n"
@@ -3725,8 +3761,9 @@ def colab_notebook_chat(
         "   - Clean code hygiene: never emit unused imports or redundant variable aliases (e.g. `a = b = expr`).\n"
         "   - Write clean, direct, idiomatic student-grade Python without meta-prompt commentary.\n\n"
         "Respond strictly as valid JSON with keys:\n"
-        '- "reply": Markdown string explaining your answer or the proposed cell changes.\n'
-        '- "actions": array of objects (empty [] if no cell edits are needed), each with keys:\n'
+        '- "mode": "discuss" (discussion/planning/Q&A with NO cell edits) or "edit_notebook" (when user asks to create/edit cells).\n'
+        '- "reply": Markdown string explaining your discussion, answer, or proposed cell changes.\n'
+        '- "actions": array of objects (MUST be [] when mode is "discuss"), each with keys:\n'
         '    {"type": "insert_code" | "insert_markdown" | "replace_cell", "cell_index": int or null, "insert_after": int or null, "title": "short action label", "content": "cell source"}'
     )
 
@@ -3742,13 +3779,13 @@ def colab_notebook_chat(
         + "Return valid JSON with 'reply' and 'actions'."
     )
 
-    # Session-sticky model pinning: keep all turns in a notebook on one consistent model (with failover)
+    # Session-sticky thinking-model routing (no regex/length heuristics)
     from backend.llm_audit import new_request_id
     req_id = new_request_id()
     est_tokens = (len(system_prompt) + len(user_prompt)) // 4
-    thinking_budget = None if is_complex_brief else 256
-    deadline_sec = 130.0 if is_complex_brief else 75.0
-    tracker.start("routing", "Selecting optimal model", detail=f"~{est_tokens:,} prompt tokens")
+    thinking_budget = 1024
+    deadline_sec = 90.0
+    tracker.start("routing", "Selecting thinking model", detail=f"~{est_tokens:,} prompt tokens")
     pinned_model, should_pin = _resolve_session_pinned_model(
         session_id,
         model_name,
@@ -3756,16 +3793,15 @@ def colab_notebook_chat(
     )
     used_models: List[str] = []
     pinned_label = resolve_model_display_name(pinned_model) or pinned_model or "Auto Router"
-    budget_note = "full reasoning" if thinking_budget is None else f"budget={thinking_budget}"
     tracker.finish(
         "routing",
-        "Model routing ready",
-        detail=f"Target: {pinned_label} · ~{est_tokens:,} tokens · {budget_note} · deadline={int(deadline_sec)}s",
+        "Thinking model selected",
+        detail=f"Target: {pinned_label} · ~{est_tokens:,} tokens · budget={thinking_budget} · deadline={int(deadline_sec)}s",
     )
     tracker.start(
         "llm",
-        "Generating notebook reply & cell actions",
-        detail=f"Model: {pinned_label} · {budget_note}",
+        "Thinking & formulating response",
+        detail=f"Model: {pinned_label} · budget={thinking_budget}",
     )
 
     raw = _call_studio_llm(
@@ -3776,8 +3812,8 @@ def colab_notebook_chat(
         max_tokens=16384,
         preferred_model=pinned_model,
         model_out=used_models,
-        timeout=120 if is_complex_brief else 60,
-        groq_timeout=60 if is_complex_brief else 45,
+        timeout=75,
+        groq_timeout=50,
         thinking_budget=thinking_budget,
         total_deadline_sec=deadline_sec,
         request_id=req_id,
@@ -3786,12 +3822,7 @@ def colab_notebook_chat(
     actual_model = used_models[-1] if used_models else pinned_model
     actual_label = resolve_model_display_name(actual_model) or actual_model or pinned_label
     failover_note = f" (failover from {pinned_label})" if (pinned_model and actual_model and actual_model != pinned_model) else ""
-    tracker.finish(
-        "llm",
-        "Model response received",
-        detail=f"Model: {actual_label}{failover_note} · {len(raw or ''):,} chars raw",
-    )
-    if actual_model and "flash-lite" in actual_model.lower() and is_complex_brief:
+    if actual_model and "flash-lite" in actual_model.lower():
         logger.warning(
             "[NotebookChat] state=lite_fallback session_id=%s course_name=%s request_id=%s pinned_model=%s actual_model=%s",
             session_id,
@@ -3829,9 +3860,16 @@ def colab_notebook_chat(
             else:
                 reply = cleaned[:2500] or "I reviewed your notebook. Let me know what you'd like to build or debug next."
 
+    response_mode = "discuss"
     if isinstance(parsed, dict):
         reply = str(parsed.get("reply") or parsed.get("explanation") or "").strip()
+        raw_mode = str(parsed.get("mode") or "").strip().lower()
         raw_actions = parsed.get("actions")
+        if raw_mode == "discuss":
+            response_mode = "discuss"
+            raw_actions = []
+        elif isinstance(raw_actions, list) and len(raw_actions) > 0:
+            response_mode = "edit_notebook"
         if isinstance(raw_actions, list):
             max_actions = 40
             if len(raw_actions) > max_actions:
@@ -3886,13 +3924,19 @@ def colab_notebook_chat(
                     "content": content,
                 })
 
+    tracker.finish(
+        "llm",
+        "Model response received",
+        detail=f"Model: {actual_label}{failover_note} · mode={response_mode} · {len(actions)} action(s) · {len(raw or ''):,} chars",
+    )
+
     fallback_used = bool(pinned_model and actual_model and actual_model != pinned_model)
     if actions:
         tracker.start("hygiene", "Checking code hygiene & cell placement", detail=f"{len(actions)} cell action(s)")
         from backend.notebook_hygiene import clean_generated_notebook_actions
         actions, _hygiene_report = clean_generated_notebook_actions(actions)
         audit_note = ""
-        if is_complex_brief and not fallback_used:
+        if rubric_spec_block and not fallback_used:
             actions, audit_gaps = _audit_and_repair_notebook_actions(
                 session_id=session_id,
                 course_name=course_name,

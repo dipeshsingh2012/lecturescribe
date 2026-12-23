@@ -2,21 +2,6 @@ import { useState, useRef, useCallback } from 'react';
 import { API_BASE } from '../utils/constants';
 import { getAuthHeaders } from '../utils/authHeaders';
 
-const MULTIPART_SUBPART_TOKENS = ['1a', '1b', '2a', '2b', '3a', '4a', '5a', '6a', '7a', 'task 1', 'task 2', 'task 3'];
-const DOC_SOLVE_INTENT_RE = /\b(solve|implement|code|build|complete|generate|write\s+(?:the\s+)?(?:code|solution|notebook|cells)|do\s+(?:all|the)\s+(?:tasks?|assignment|parts?)|run\s+(?:all|the)\s+(?:tests?|analysis))\b/i;
-const DOC_EXT_RE = /\.(pdf|docx|pptx)$/i;
-
-export function isMultiPartLabBrief(text, workspaceFiles = []) {
-  const clean = String(text || '').trim();
-  if (clean.length >= 900) return true;
-  const lower = clean.toLowerCase();
-  const hits = MULTIPART_SUBPART_TOKENS.filter((tok) => lower.includes(tok)).length;
-  if (hits >= 3) return true;
-  const hasUploadedDoc = Array.isArray(workspaceFiles)
-    && workspaceFiles.some((f) => DOC_EXT_RE.test(String(f?.filename || '')));
-  return hasUploadedDoc && DOC_SOLVE_INTENT_RE.test(clean);
-}
-
 function upsertStepList(prevSteps, nextStep) {
   if (!nextStep || !nextStep.id) return prevSteps;
   const existingIdx = prevSteps.findIndex((s) => s.id === nextStep.id);
@@ -25,10 +10,11 @@ function upsertStepList(prevSteps, nextStep) {
 }
 
 export function useNotebookAgentStream({ courseSlug, sessionId, onNotebookUpdate }) {
-  // 'auto' auto-engages Agent Run on multi-part assignment briefs while keeping short prompts fast;
-  // clicking the chip cycles explicitly to true ('ON') or false ('OFF').
-  const [agentPreference, setAgentPreference] = useState('auto');
+  // Agent Mode defaults to ON (Google Colab Data Science Agent style): multi-turn
+  // context-aware thinking model decides 'discuss' vs 'execute'; OFF = Chat Only.
+  const [agentPreference, setAgentPreference] = useState(true);
   const [agentSteps, setAgentSteps] = useState([]);
+  const [streamingReply, setStreamingReply] = useState('');
   const [isTraceExpanded, setIsTraceExpanded] = useState(true);
   const abortRef = useRef(null);
 
@@ -38,11 +24,7 @@ export function useNotebookAgentStream({ courseSlug, sessionId, onNotebookUpdate
   }, []);
 
   const shouldRunAgentForPrompt = useCallback(
-    (promptText, workspaceFiles = []) => {
-      if (agentPreference === true) return true;
-      if (agentPreference === false) return false;
-      return isMultiPartLabBrief(promptText, workspaceFiles);
-    },
+    () => agentPreference === true,
     [agentPreference]
   );
 
@@ -59,7 +41,9 @@ export function useNotebookAgentStream({ courseSlug, sessionId, onNotebookUpdate
       const controller = new AbortController();
       abortRef.current = controller;
       const liveSteps = [];
+      let streamedText = '';
       setAgentSteps([]);
+      setStreamingReply('');
       setIsTraceExpanded(true);
 
       const url = `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook/agent-stream`;
@@ -107,12 +91,16 @@ export function useNotebookAgentStream({ courseSlug, sessionId, onNotebookUpdate
               const updated = upsertStepList(liveSteps, evt.step);
               liveSteps.splice(0, liveSteps.length, ...updated);
               setAgentSteps([...liveSteps]);
+            } else if (evt.type === 'token' && typeof evt.delta === 'string') {
+              streamedText += evt.delta;
+              setStreamingReply(streamedText);
             } else if (evt.type === 'notebook_update' && evt.notebook_json) {
               if (onNotebookUpdate) {
                 onNotebookUpdate(evt.notebook_json, evt.draft_markdown);
               }
             } else if (evt.type === 'done') {
               donePayload = evt;
+              setStreamingReply('');
               if (evt.notebook_json && onNotebookUpdate) {
                 onNotebookUpdate(evt.notebook_json, evt.draft_markdown);
               }
@@ -133,6 +121,7 @@ export function useNotebookAgentStream({ courseSlug, sessionId, onNotebookUpdate
     toggleAgentMode,
     shouldRunAgentForPrompt,
     agentSteps,
+    streamingReply,
     isTraceExpanded,
     setIsTraceExpanded,
     runNotebookAgent,

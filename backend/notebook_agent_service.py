@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from backend.assignment_service import build_ipynb_structure
@@ -37,7 +38,7 @@ from backend.llm_router import TaskType
 logger = logging.getLogger("lecturescribe.notebook_agent")
 
 MAX_REPAIR_ATTEMPTS = 2
-MAX_AGENT_STEPS = 10
+MAX_AGENT_STEPS = 4
 AGENT_CELL_TIMEOUT_SEC = min(DEFAULT_CELL_TIMEOUT_SEC, 120)
 _SUSPICIOUS_NAN_TOKENS = ("loss: nan", "loss = nan", "mse: nan", "mse = nan", "ari: nan")
 
@@ -66,25 +67,34 @@ def _step_event(
     return _sse_frame({"type": "step", "step": step_obj})
 
 
-def _parse_llm_json_dict(raw_text: str) -> Dict[str, Any]:
-    """Parse JSON from an LLM response safely, stripping outer markdown fences if present."""
+def _parse_llm_json_dict(raw_text: str, repair_latex: bool = False) -> Dict[str, Any]:
+    """Parse JSON from an LLM response safely, preserving Python string escapes in code cells."""
     txt = (raw_text or "").strip()
     if txt.startswith("```"):
         first_nl = txt.find("\n")
         txt = txt[first_nl + 1:] if first_nl != -1 else txt[3:]
         if txt.endswith("```"):
             txt = txt[:-3].strip()
+    # Always try strict json.loads first so valid Python escape sequences (\n, \t, \r) inside code are never mangled.
+    try:
+        parsed = json.loads(txt)
+        if isinstance(parsed, dict):
+            if repair_latex:
+                from backend.latex_utils import repair_latex_in_structure
+                parsed = repair_latex_in_structure(parsed)
+            return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        pass
     try:
         from backend.latex_utils import repair_latex_in_structure, safe_json_loads_with_latex
 
-        parsed = repair_latex_in_structure(safe_json_loads_with_latex(txt))
+        parsed = safe_json_loads_with_latex(txt)
+        if repair_latex and isinstance(parsed, dict):
+            parsed = repair_latex_in_structure(parsed)
         return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        try:
-            parsed = json.loads(txt)
-            return parsed if isinstance(parsed, dict) else {}
-        except Exception:
-            return {}
+    except Exception as exc:
+        logger.warning("[NotebookAgent] state=json_parse_failed chars=%s error=%s", len(txt), exc)
+        return {}
 
 
 def _strip_code_fences(code_text: str) -> str:
@@ -201,8 +211,9 @@ def _inspect_plot_visual_quality(
             user_prompt=f"Inspect the attached rendered figure(s) produced by this Python cell:\n{code_src[:1800]}\nReturn strict JSON.",
             json_mode=True,
             max_tokens=300,
-            timeout=18,
-            total_deadline_sec=22.0,
+            thinking_budget=0,
+            timeout=12,
+            total_deadline_sec=15.0,
             multimodal=True,
             gemini_extra_parts_fn=lambda _spec: parts,
             request_id=req_id,
@@ -257,11 +268,17 @@ def plan_notebook_agent_turn(
         "1. mode='discuss': Use when the user is asking a conceptual question, brainstorming, comparing approaches, "
         "reviewing a plan, asking for clarification, or explicitly asking NOT to generate/run code yet.\n"
         "   - Put a thorough, insightful, collaborative Markdown response in 'reply' and set 'groups': [].\n"
+        "   - If the user ONLY asks to clear/reset the notebook with no new code, set 'clear_existing_cells': true, 'restart_kernel': true, 'mode': 'discuss', and confirm in 'reply'.\n"
         "2. mode='execute': Use when the user wants you to write, modify, fix, plot, or execute code/analysis in the notebook.\n"
-        f"   - Split the work into at most {cap} sequential execution groups in 'groups' (preserving exact part labels, "
-        "respecting KERNEL SANDBOX & INSTALLED PACKAGES, and honoring any plan agreed in CONVERSATION HISTORY).\n"
-        'Return strict JSON: {"mode": "discuss" | "execute", "reply": "Markdown reply when mode=discuss else empty string", '
-        '"groups": [{"id": "step_1", "title": "Task 1 (1a, 1b)", "parts": ["1a", "1b"], "goal": "exact requirements", "needs_written_explanation": true}]}'
+        f"   - Use the MINIMUM number of cohesive execution groups (typically 1–3, strictly at most {cap}).\n"
+        "   - Set 'clear_existing_cells': true and 'restart_kernel': true ONLY when the user explicitly asks to clear/wipe/start over/redo from scratch; otherwise keep both false.\n"
+        "   - Specify 'depends_on': list of prior group IDs this group depends on (e.g. ['step_1'] after data loading). Independent groups sharing the same satisfied dependencies will be generated in parallel.\n"
+        "   - Keep plots and tables inside their parent task group; NEVER create separate standalone groups for 'Summary', 'Visualization', 'Boxplot Overview', or 'Final Remarks'.\n"
+        "   - Set 'needs_written_explanation': true ONLY if a task explicitly asks for written interpretation/proof (keep false for setup/loading/plotting steps to stay fast).\n"
+        "   - Preserve exact part labels, respect KERNEL SANDBOX & INSTALLED PACKAGES, and honor any plan agreed in CONVERSATION HISTORY.\n"
+        'Return strict JSON: {"mode": "discuss" | "execute", "clear_existing_cells": false, "restart_kernel": false, '
+        '"reply": "Markdown reply when mode=discuss else empty string", '
+        '"groups": [{"id": "step_1", "title": "Task 1 (1a, 1b)", "parts": ["1a", "1b"], "depends_on": [], "goal": "exact requirements", "needs_written_explanation": false}]}'
     )
     history_str = _format_agent_chat_history(chat_history)
     usr_prompt = (
@@ -281,30 +298,60 @@ def plan_notebook_agent_turn(
         max_tokens=4096,
         preferred_model=model_name,
         model_out=used_models,
-        timeout=60,
-        thinking_budget=1024,
-        total_deadline_sec=75.0,
+        timeout=25,
+        groq_timeout=20,
+        thinking_budget=512,
+        total_deadline_sec=45.0,
         request_id=req_id,
         course_name=course_name,
     )
     parsed = _parse_llm_json_dict(raw)
     raw_mode = str(parsed.get("mode") or "").strip().lower()
+    clear_existing = bool(parsed.get("clear_existing_cells"))
+    restart_kern = bool(parsed.get("restart_kernel")) or clear_existing
     reply_txt = str(parsed.get("reply") or "").strip()
     groups = parsed.get("groups")
-    valid_groups = (
-        [g for g in groups[:cap] if isinstance(g, dict) and (g.get("goal") or g.get("title"))]
-        if isinstance(groups, list)
-        else []
-    )
-    if raw_mode == "discuss" or (not valid_groups and reply_txt):
+    valid_groups = []
+    if isinstance(groups, list):
+        for g_idx, g in enumerate(groups[:cap], 1):
+            if isinstance(g, dict) and (g.get("goal") or g.get("title")):
+                gid = str(g.get("id") or f"step_{g_idx}").strip()
+                deps = g.get("depends_on")
+                clean_deps = [str(d).strip() for d in deps if str(d or "").strip()] if isinstance(deps, list) else []
+                valid_groups.append({**g, "id": gid, "depends_on": clean_deps})
+
+    if raw_mode == "execute" and valid_groups:
         return {
-            "mode": "discuss",
-            "reply": reply_txt or "Let's discuss the approach before writing code—what part would you like to focus on first?",
-            "groups": [],
+            "mode": "execute",
+            "clear_existing_cells": clear_existing,
+            "restart_kernel": restart_kern,
+            "reply": "",
+            "groups": valid_groups,
         }
-    if not valid_groups:
-        valid_groups = [{"id": "step_1", "title": "Execute Request", "parts": [], "goal": latest_message[:2000], "needs_written_explanation": False}]
-    return {"mode": "execute", "reply": "", "groups": valid_groups}
+    if valid_groups and raw_mode != "discuss":
+        return {
+            "mode": "execute",
+            "clear_existing_cells": clear_existing,
+            "restart_kernel": restart_kern,
+            "reply": "",
+            "groups": valid_groups,
+        }
+    # Safe default: never blindly mutate/execute notebook cells when the planner returned
+    # mode='discuss', plain conversational prose, or no explicit execution groups.
+    fallback_reply = reply_txt
+    if not fallback_reply and raw and not raw.lstrip().startswith("{"):
+        fallback_reply = raw.strip()
+    return {
+        "mode": "discuss",
+        "clear_existing_cells": clear_existing,
+        "restart_kernel": restart_kern,
+        "reply": fallback_reply or (
+            "Cleared all notebook cells and restarted the kernel."
+            if clear_existing
+            else "I reviewed your notebook—could you clarify whether you'd like me to just discuss this or add/run code cells?"
+        ),
+        "groups": [],
+    }
 
 
 def plan_notebook_task_groups(
@@ -371,6 +418,7 @@ def generate_group_scaffolding(
         "4. Never leak test-set labels when choosing thresholds or degrees (use training CV / out-of-fold predictions).\n"
         "5. Do NOT write post-execution prose conclusions yet if they depend on numbers not yet computed—print clear tables/metrics in Python first.\n"
         "6. Strictly obey KERNEL SANDBOX & INSTALLED PACKAGES: never emit arbitrary shell commands (`!ls`, `%%bash`) when disabled, and install any required missing PyPI package via `%pip install -q <pkg>` only when enabled (otherwise use preinstalled libraries).\n"
+        "7. Write clean modern Python (pandas/seaborn/scipy): drop NaNs before statistical tests, pass `hue=` when using `palette=` in seaborn, and call `warnings.filterwarnings('ignore')` in setup so harmless library deprecation warnings do not clutter cell output.\n"
         'Return strict JSON: {"cells": [{"cell_type": "markdown" | "code", "source": "..."}]}'
     )
     usr_prompt = (
@@ -385,7 +433,7 @@ def generate_group_scaffolding(
     raw = _call_studio_llm(
         system_prompt=sys_prompt, user_prompt=usr_prompt, task_type=TaskType.ASSIGNMENT,
         json_mode=True, max_tokens=8192, preferred_model=model_name, model_out=used_models,
-        timeout=90, request_id=req_id, course_name=course_name,
+        timeout=45, thinking_budget=512, total_deadline_sec=55.0, request_id=req_id, course_name=course_name,
     )
     return _parse_scaffolding_cells(raw)
 
@@ -427,7 +475,9 @@ def repair_failed_code_cell(
         max_tokens=4096,
         preferred_model=model_name,
         model_out=used_models,
-        timeout=60,
+        timeout=35,
+        thinking_budget=512,
+        total_deadline_sec=45.0,
         request_id=req_id,
         course_name=course_name,
     )
@@ -481,9 +531,9 @@ def execute_and_verify_code_cell(
         exec_res = colab_kernel_manager.execute_cell(session_id, current_code, timeout_sec=AGENT_CELL_TIMEOUT_SEC)
         diag = _inspect_execution_failure(exec_res)
 
-    # Multimodal visual plot inspection: if the cell succeeded and produced PNG figure(s),
+    # Multimodal visual plot inspection: if the cell succeeded cleanly on first run and produced PNG figure(s),
     # run at most 1 visual-quality polish pass when a defect (blank axes, overlap, clipping) is detected.
-    if not diag:
+    if not diag and repairs_used == 0:
         png_list = _extract_png_outputs(exec_res)
         if png_list:
             visual_diag = _inspect_plot_visual_quality(png_list, current_code, course_name, req_id, used_models)
@@ -551,11 +601,13 @@ def synthesize_grounded_explanations(
         max_tokens=2048,
         preferred_model=model_name,
         model_out=used_models,
-        timeout=45,
+        timeout=30,
+        thinking_budget=256,
+        total_deadline_sec=35.0,
         request_id=req_id,
         course_name=course_name,
     )
-    md_list = _parse_llm_json_dict(raw).get("markdown_cells")
+    md_list = _parse_llm_json_dict(raw, repair_latex=True).get("markdown_cells")
     if not isinstance(md_list, list):
         return []
     return [str(m).strip() for m in md_list if str(m or "").strip()]
@@ -580,10 +632,11 @@ def _run_draft_cells(
     draft_cells: List[Dict[str, str]],
     ctx: Dict[str, Any],
     cells: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], int, int, int]:
+) -> Tuple[List[Dict[str, Any]], int, int, int, str]:
     """Append markdown cells and execute/repair code cells for a planned group."""
     step_added: List[Dict[str, Any]] = []
     code_ran = repairs = errs = 0
+    last_diag = ""
     for item in draft_cells:
         if item["cell_type"] == "markdown":
             md_cell = {"cell_type": "markdown", "metadata": {}, "source": _str_to_source_lines(item["source"])}
@@ -599,8 +652,31 @@ def _run_draft_cells(
             step_added.append(c_obj)
             code_ran += 1
             repairs += rep_cnt
-            errs += int(bool(diag))
-    return step_added, code_ran, repairs, errs
+            if diag:
+                errs += 1
+                last_diag = str(diag).strip().splitlines()[-1][:110]
+    return step_added, code_ran, repairs, errs, last_diag
+
+
+def _partition_execution_waves(groups: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """Group planned steps into topological waves based on depends_on for safe parallel scaffolding."""
+    remaining = list(groups)
+    known_ids = {str(g.get("id") or "") for g in groups}
+    completed: set[str] = set()
+    waves: List[List[Dict[str, Any]]] = []
+    while remaining:
+        ready = [
+            g for g in remaining
+            if all((d not in known_ids) or (d in completed) for d in (g.get("depends_on") or []))
+        ]
+        if not ready:
+            # Break any cycle by running the next remaining group sequentially
+            ready = [remaining[0]]
+        waves.append(ready)
+        for g in ready:
+            completed.add(str(g.get("id") or ""))
+            remaining.remove(g)
+    return waves
 
 
 def _execute_planned_group(
@@ -609,8 +685,9 @@ def _execute_planned_group(
     group: Dict[str, Any],
     ctx: Dict[str, Any],
     cells: List[Dict[str, Any]],
+    prefetched_draft_cells: Optional[List[Dict[str, str]]] = None,
 ) -> Generator[str, None, Tuple[int, int, int]]:
-    """Generate, run, repair, explain, and persist a single planned task group."""
+    """Generate (or use prefetched parallel scaffolding), run, repair, explain, and persist one task group."""
     from backend.ai_metadata import resolve_model_display_name
 
     t_step = time.perf_counter()
@@ -620,12 +697,17 @@ def _execute_planned_group(
     yield _step_event(step_id, f"[{idx}/{total_groups}] {label}", "running", f"Model: {pinned_label} · Generating & executing code…")
 
     models_before = len(ctx["used_models"])
-    draft_cells = generate_group_scaffolding(
-        ctx["course_name"], group, ctx["full_brief"], ctx["ds_ctx"], ctx["course_ctx"],
-        _format_notebook_digest(cells), ctx["pinned_model"], ctx["req_id"], ctx["used_models"],
-        env_ctx=ctx.get("env_ctx", ""),
+    cells_before = len(cells)
+    draft_cells = (
+        prefetched_draft_cells
+        if prefetched_draft_cells is not None
+        else generate_group_scaffolding(
+            ctx["course_name"], group, ctx["full_brief"], ctx["ds_ctx"], ctx["course_ctx"],
+            _format_notebook_digest(cells), ctx["pinned_model"], ctx["req_id"], ctx["used_models"],
+            env_ctx=ctx.get("env_ctx", ""),
+        )
     )
-    step_added, code_ran, repairs, errs = _run_draft_cells(draft_cells, ctx, cells)
+    step_added, code_ran, repairs, errs, last_diag = _run_draft_cells(draft_cells, ctx, cells)
     for md_txt in synthesize_grounded_explanations(
         ctx["course_name"], group, ctx["full_brief"], step_added,
         ctx["pinned_model"], ctx["req_id"], ctx["used_models"],
@@ -638,9 +720,65 @@ def _execute_planned_group(
     step_model_raw = step_models[0] if step_models else ctx.get("pinned_model")
     step_model_label = resolve_model_display_name(step_model_raw) or step_model_raw or pinned_label
     step_ms = max(1, int(round((time.perf_counter() - t_step) * 1000)))
-    detail = f"Model: {step_model_label} · Ran {code_ran} code cell(s)" + (f" ({repairs} auto-repaired)" if repairs else "")
-    yield _step_event(step_id, f"[{idx}/{total_groups}] {label}", "warning" if errs else "done", detail, duration_ms=step_ms)
+    added_range = ""
+    if len(cells) > cells_before:
+        first_num = cells_before + 1
+        last_num = len(cells)
+        added_range = f" · Added Cell #{first_num}" if first_num == last_num else f" · Added Cells #{first_num}–#{last_num}"
+    no_output_warn = (code_ran == 0 and len(cells) == cells_before)
+    detail = f"Model: {step_model_label} · Ran {code_ran} code cell(s){added_range}" + (f" ({repairs} auto-repaired)" if repairs else "")
+    if errs and last_diag:
+        detail += f" · Warning: {last_diag}"
+    elif no_output_warn:
+        detail += " · Warning: model returned no runnable cells (truncated or rate-limited)"
+    yield _step_event(step_id, f"[{idx}/{total_groups}] {label}", "warning" if (errs or no_output_warn) else "done", detail, duration_ms=step_ms)
     return code_ran, repairs, errs
+
+
+def _synthesize_agent_chat_reply(
+    course_name: str,
+    user_message: str,
+    added_cells: List[Dict[str, Any]],
+    model_name: str,
+    req_id: str,
+    used_models: List[str],
+) -> str:
+    """Synthesize a direct, grounded Markdown chat reply answering the user's query from live cell outputs."""
+    if not added_cells:
+        return ""
+    digest = _format_notebook_digest(added_cells, max_cells=12)
+    sys_prompt = (
+        f"You are the LectureScribe Notebook Co-Pilot for '{course_name}'.\n"
+        "The notebook cells below were just generated and executed in the live kernel.\n"
+        "Write a clear, direct, concise Markdown reply in chat that actually ANSWERS the user's query, "
+        "quoting the concrete numbers, metrics, p-values, or findings observed in the real cell outputs. "
+        "Mention what was added to the notebook in 1 short sentence if helpful. Do not repeat full code blocks."
+    )
+    usr_prompt = (
+        f"USER QUERY:\n{user_message[:2000]}\n\n"
+        f"NEWLY EXECUTED CELLS & REAL OUTPUTS:\n{digest[:6000]}\n\n"
+        "Write the direct Markdown chat reply answering the user."
+    )
+    try:
+        raw = _call_studio_llm(
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+            task_type=TaskType.ASSIGNMENT,
+            json_mode=False,
+            max_tokens=1024,
+            preferred_model=model_name,
+            model_out=used_models,
+            timeout=20,
+            groq_timeout=15,
+            thinking_budget=0,
+            total_deadline_sec=25.0,
+            request_id=req_id,
+            course_name=course_name,
+        )
+        return (raw or "").strip()
+    except Exception as exc:
+        logger.warning("[NotebookAgent] state=final_reply_fallback req_id=%s error=%s", req_id, exc)
+        return ""
 
 
 def _build_done_event(
@@ -654,6 +792,7 @@ def _build_done_event(
     t0: float,
     req_id: str,
     user_message_id: str = "",
+    chat_reply: str = "",
 ) -> str:
     """Persist final state and format the terminal SSE done frame."""
     from backend.ai_metadata import resolve_model_display_name, utc_now_iso
@@ -667,12 +806,13 @@ def _build_done_event(
     elapsed_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
     gen_at = utc_now_iso()
     assistant_message_id = _new_message_id()
-    summary = (
+    fallback_summary = (
         f"Executed **{n_groups}** step group(s) (**{tot_code}** Python cell(s) run"
         + (f", **{tot_repairs}** auto-repaired" if tot_repairs else "")
         + (f", **{tot_errs}** needing review" if tot_errs else ", **0** errors")
         + ") with outputs grounded in the live kernel."
     )
+    summary = (chat_reply or "").strip() or fallback_summary
     append_studio_chat_message(
         session_id,
         {
@@ -731,7 +871,6 @@ def stream_notebook_agent_run(
         logger.warning("[NotebookAgent] state=rehydrate_failed session_id=%s error=%s", session_id, rehyd_err)
     ds_ctx = get_dataset_schema_context(session_id)
     env_ctx = get_kernel_environment_context()
-    course_ctx = _get_cached_notebook_course_context(course_name, clean_msg)
     pinned = _extract_pinned_assignment_brief(session_id, clean_msg, chat_history) or clean_msg
     doc_marker = "#### Workspace Document Content:"
     ws_doc_brief = ds_ctx[ds_ctx.find(doc_marker):] if (ds_ctx and doc_marker in ds_ctx) else ""
@@ -770,13 +909,21 @@ def stream_notebook_agent_run(
     plan_model_label = resolve_model_display_name(plan_model_raw) or plan_model_raw or pinned_label
     plan_ms = max(1, int(round((time.perf_counter() - t_plan) * 1000)))
 
+    if plan_result.get("clear_existing_cells"):
+        cells.clear()
+        if plan_result.get("restart_kernel") and not restart_kernel_first:
+            colab_kernel_manager.restart_kernel(session_id)
+        nb_cleared, md_cleared = _persist_live_notebook(session_id, cells)
+        yield _sse_frame({"type": "notebook_update", "notebook_json": nb_cleared, "draft_markdown": md_cleared})
+
     if plan_result["mode"] == "discuss":
         discuss_reply = plan_result["reply"]
+        clear_note = " · cleared cells & restarted kernel" if plan_result.get("clear_existing_cells") else " · 0 cells modified"
         yield _step_event(
             "plan",
-            "Formulated collaborative discussion",
+            "Cleared notebook & restarted kernel" if plan_result.get("clear_existing_cells") else "Formulated collaborative discussion",
             "done",
-            f"Model: {plan_model_label} · mode=discuss · 0 cells modified",
+            f"Model: {plan_model_label} · mode=discuss{clear_note}",
             duration_ms=plan_ms,
         )
         # Emit token deltas so UI renders progressive streaming text
@@ -825,19 +972,71 @@ def stream_notebook_agent_run(
         duration_ms=plan_ms,
     )
 
+    course_ctx = _get_cached_notebook_course_context(course_name, clean_msg)
     ctx = {
         "session_id": session_id, "course_name": course_name, "full_brief": full_brief,
         "ds_ctx": ds_ctx, "env_ctx": env_ctx, "course_ctx": course_ctx,
         "pinned_model": pinned_model, "req_id": req_id, "used_models": used_models,
     }
+    initial_cell_count = len(cells)
     tot_code = tot_repairs = tot_errs = 0
-    for idx, grp in enumerate(groups, 1):
-        c_cnt, r_cnt, e_cnt = yield from _execute_planned_group(idx, len(groups), grp, ctx, cells)
-        tot_code += c_cnt
-        tot_repairs += r_cnt
-        tot_errs += e_cnt
+    waves = _partition_execution_waves(groups)
+    step_counter = 0
+    for wave in waves:
+        prefetched: Dict[str, List[Dict[str, str]]] = {}
+        if len(wave) > 1:
+            wave_digest = _format_notebook_digest(cells)
+            with ThreadPoolExecutor(max_workers=min(3, len(wave))) as pool:
+                futs = {
+                    str(g.get("id") or i): pool.submit(
+                        generate_group_scaffolding,
+                        ctx["course_name"], g, ctx["full_brief"], ctx["ds_ctx"], ctx["course_ctx"],
+                        wave_digest, ctx["pinned_model"], ctx["req_id"], ctx["used_models"],
+                        ctx.get("env_ctx", ""),
+                    )
+                    for i, g in enumerate(wave)
+                }
+                for key, fut in futs.items():
+                    try:
+                        prefetched[key] = fut.result()
+                    except Exception as exc:
+                        logger.warning("[NotebookAgent] state=parallel_scaffold_failed key=%s error=%s", key, exc)
+        for grp in wave:
+            step_counter += 1
+            gid = str(grp.get("id") or "")
+            c_cnt, r_cnt, e_cnt = yield from _execute_planned_group(
+                step_counter, len(groups), grp, ctx, cells,
+                prefetched_draft_cells=prefetched.get(gid),
+            )
+            tot_code += c_cnt
+            tot_repairs += r_cnt
+            tot_errs += e_cnt
+
+    added_cells = cells[initial_cell_count:]
+    t_sum = time.perf_counter()
+    yield _step_event("answer", "Summarizing findings from live outputs", "running", f"Model: {pinned_label}")
+    final_chat_reply = _synthesize_agent_chat_reply(
+        course_name=course_name,
+        user_message=clean_msg or full_brief,
+        added_cells=added_cells,
+        model_name=pinned_model,
+        req_id=req_id,
+        used_models=used_models,
+    )
+    ans_model_raw = used_models[-1] if used_models else pinned_model
+    ans_model_label = resolve_model_display_name(ans_model_raw) or ans_model_raw or pinned_label
+    yield _step_event(
+        "answer",
+        "Answer ready",
+        "done",
+        f"Model: {ans_model_label} · {len(final_chat_reply):,} chars",
+        duration_ms=max(1, int(round((time.perf_counter() - t_sum) * 1000))),
+    )
+    for i in range(0, len(final_chat_reply), 48):
+        yield _sse_frame({"type": "token", "delta": final_chat_reply[i:i + 48]})
 
     yield _build_done_event(
         session_id, cells, len(groups), (tot_code, tot_repairs, tot_errs),
-        pinned_model, should_pin, used_models, t0, req_id, user_message_id=user_message_id,
+        pinned_model, should_pin, used_models, t0, req_id,
+        user_message_id=user_message_id, chat_reply=final_chat_reply,
     )

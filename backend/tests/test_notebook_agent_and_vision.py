@@ -97,3 +97,112 @@ def test_execute_and_verify_code_cell_runs_multimodal_plot_vision_repair(monkeyp
     assert repairs_used == 1
     assert diag is None
     assert "plt.tight_layout()" in "".join(cell_obj["source"])
+
+
+def test_parse_llm_json_dict_preserves_python_escape_sequences_in_code():
+    import ast
+
+    raw_json = json.dumps({
+        "cells": [
+            {
+                "cell_type": "code",
+                "source": 'print("\\n=== Summary ===\\nMean:\\t", 1.5)\nmsg = "line1\\nline2"\n',
+            }
+        ]
+    })
+    parsed = agent_svc._parse_llm_json_dict(raw_json)
+    code_src = parsed["cells"][0]["source"]
+    # Must compile cleanly as valid Python with no unterminated string literal
+    ast.parse(code_src)
+    assert '\\n=== Summary ===\\n' in code_src
+
+
+def test_planner_defaults_safely_to_discuss_when_json_fails_or_no_groups(monkeypatch):
+    monkeypatch.setattr(agent_svc, "_call_studio_llm", lambda **kw: "Here is a plain conversational answer.")
+    plan = agent_svc.plan_notebook_agent_turn(
+        course_name="ML101",
+        full_brief="What does p-value mean?",
+        latest_message="What does p-value mean?",
+        chat_history=[],
+        ds_ctx="",
+        existing_digest="",
+        max_steps=4,
+        model_name="gemini-helium",
+        req_id="req_safe_discuss",
+        used_models=[],
+    )
+    assert plan["mode"] == "discuss"
+    assert plan["groups"] == []
+    assert "plain conversational answer" in plan["reply"]
+
+
+def test_agent_handles_clear_all_cells_and_redo_with_parallel_dag_waves(monkeypatch):
+    restarted = []
+    executed_order = []
+    scaffolded_groups = []
+
+    monkeypatch.setattr(agent_svc, "rehydrate_session_files_from_gcs", lambda *a, **kw: 0)
+    monkeypatch.setattr(agent_svc, "get_dataset_schema_context", lambda sid: "Excel Workbook (3 sheet(s))")
+    monkeypatch.setattr(agent_svc, "get_kernel_environment_context", lambda: "Hardware: GPU")
+    monkeypatch.setattr(agent_svc, "_get_cached_notebook_course_context", lambda c, q: "")
+    monkeypatch.setattr(agent_svc, "_resolve_session_pinned_model", lambda sid, m, prompt_hint="": ("gemini-4-hydrogen", False))
+    monkeypatch.setattr(agent_svc.colab_kernel_manager, "restart_kernel", lambda sid: restarted.append(sid))
+    monkeypatch.setattr(agent_svc, "_persist_live_notebook", lambda sid, c: ({"cells": list(c)}, ""))
+    import backend.assignment_studio_service as studio_svc
+    monkeypatch.setattr(studio_svc, "append_studio_chat_message", lambda *a, **kw: None)
+
+    def fake_plan(**kwargs):
+        return {
+            "mode": "execute",
+            "clear_existing_cells": True,
+            "restart_kernel": True,
+            "reply": "",
+            "groups": [
+                {"id": "step_1", "title": "Load 3 Excel Sheets", "depends_on": [], "goal": "Load sheets", "needs_written_explanation": False},
+                {"id": "step_2", "title": "Normality Test", "depends_on": ["step_1"], "goal": "Shapiro", "needs_written_explanation": False},
+                {"id": "step_3", "title": "One-way ANOVA", "depends_on": ["step_1"], "goal": "ANOVA", "needs_written_explanation": False},
+            ],
+        }
+
+    def fake_scaffold(cname, group, *a, **kw):
+        scaffolded_groups.append(group["id"])
+        return [{"cell_type": "code", "source": f"print('{group['id']}')"}]
+
+    def fake_exec(sid, code, timeout_sec=120):
+        executed_order.append(code.strip())
+        return {"status": "ok", "execution_count": len(executed_order), "outputs": [{"output_type": "stream", "text": code}]}
+
+    monkeypatch.setattr(agent_svc, "plan_notebook_agent_turn", fake_plan)
+    monkeypatch.setattr(agent_svc, "generate_group_scaffolding", fake_scaffold)
+    monkeypatch.setattr(agent_svc.colab_kernel_manager, "execute_cell", fake_exec)
+    monkeypatch.setattr(agent_svc, "_synthesize_agent_chat_reply", lambda **kw: "Redid all 3 tasks cleanly from Cell #1.")
+
+    events = _parse_frames(
+        agent_svc.stream_notebook_agent_run(
+            session_id="nb_redo_1",
+            course_name="DS101",
+            message="clear all cells and redo the assignment from scratch",
+            initial_cells=[{"cell_type": "code", "source": "old_junk = 1"}],
+        )
+    )
+
+    assert restarted == ["nb_redo_1"]
+    assert executed_order[0] == "print('step_1')"
+    assert set(executed_order[1:]) == {"print('step_2')", "print('step_3')"}
+    assert set(scaffolded_groups) == {"step_1", "step_2", "step_3"}
+    done_evt = [e for e in events if e["type"] == "done"][-1]
+    assert len(done_evt["notebook_json"]["cells"]) == 3
+    assert "Redid all 3 tasks" in done_evt["reply"]
+
+
+def test_partition_execution_waves_handles_linear_parallel_and_cycles():
+    waves = agent_svc._partition_execution_waves([
+        {"id": "s1", "depends_on": []},
+        {"id": "s2", "depends_on": ["s1"]},
+        {"id": "s3", "depends_on": ["s1"]},
+        {"id": "s4", "depends_on": ["s2", "s3"]},
+    ])
+    assert [[g["id"] for g in w] for w in waves] == [["s1"], ["s2", "s3"], ["s4"]]
+
+
+

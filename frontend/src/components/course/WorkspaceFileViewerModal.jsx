@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   Box,
@@ -19,9 +19,10 @@ import {
   TextField,
   ToggleButton,
   ToggleButtonGroup,
+  Tooltip,
   Typography,
 } from '@mui/material';
-import { Check, Copy, Download, ExternalLink, FileCode, FileSpreadsheet, FileText, Image as ImageIcon, X } from 'lucide-react';
+import { Check, Copy, Download, ExternalLink, FileCode, FileSpreadsheet, FileText, Image as ImageIcon, Maximize2, Minus, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -31,8 +32,13 @@ import { downloadWorkspaceFile, useWorkspaceFilePreview } from '../../hooks/useW
 
 function DatasetTablePreview({ preview, colabDark }) {
   const [filterText, setFilterText] = useState('');
-  const columns = preview?.columns || [];
-  const rows = preview?.rows || [];
+  const [activeSheetIdx, setActiveSheetIdx] = useState(0);
+  const sheets = Array.isArray(preview?.sheets) && preview.sheets.length > 0 ? preview.sheets : null;
+  const currentSheet = sheets ? (sheets[activeSheetIdx] || sheets[0]) : preview;
+  const columns = currentSheet?.columns || [];
+  const rows = currentSheet?.rows || [];
+  const totalRows = currentSheet?.total_rows ?? rows.length;
+  const isTruncated = Boolean(currentSheet?.truncated);
   const filteredRows = useMemo(() => {
     const q = filterText.trim().toLowerCase();
     if (!q) return rows;
@@ -41,12 +47,37 @@ function DatasetTablePreview({ preview, colabDark }) {
 
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.25, height: '100%' }}>
+      {sheets && sheets.length > 1 && (
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }} role="tablist" aria-label="Workbook sheets">
+          {sheets.map((sh, idx) => (
+            <Chip
+              key={`${sh.name}-${idx}`}
+              role="tab"
+              aria-selected={activeSheetIdx === idx}
+              size="small"
+              clickable
+              label={`${sh.name} (${sh.total_rows})`}
+              onClick={() => {
+                setActiveSheetIdx(idx);
+                setFilterText('');
+              }}
+              sx={{
+                fontWeight: 700,
+                fontSize: '0.73rem',
+                bgcolor: activeSheetIdx === idx ? (colabDark ? '#1a73e8' : '#2563eb') : (colabDark ? '#282a2c' : '#f1f5f9'),
+                color: activeSheetIdx === idx ? '#ffffff' : (colabDark ? '#e8eaed' : '#334155'),
+                border: `1px solid ${activeSheetIdx === idx ? 'transparent' : (colabDark ? '#3c4043' : '#cbd5e1')}`
+              }}
+            />
+          ))}
+        </Box>
+      )}
       <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
           <Chip size="small" label={`${columns.length} columns`} />
           <Chip
             size="small"
-            label={preview.truncated ? `Showing ${rows.length} of ${preview.total_rows} rows` : `${preview.total_rows} rows`}
+            label={isTruncated ? `Showing ${rows.length} of ${totalRows} rows` : `${totalRows} rows`}
           />
         </Box>
         <TextField
@@ -91,6 +122,11 @@ export default function WorkspaceFileViewerModal({ open, filename, baseStudioUrl
   const { preview, blobUrl, loading, error } = useWorkspaceFilePreview(open ? baseStudioUrl : '', open ? filename : '');
   const [pdfTab, setPdfTab] = useState('pdf');
   const [copied, setCopied] = useState(false);
+  const [minimized, setMinimized] = useState(false);
+
+  useEffect(() => {
+    setMinimized(false);
+  }, [open, filename]);
 
   const kind = preview?.kind || '';
   const icon = kind === 'table' ? <FileSpreadsheet size={16} /> : kind === 'image' ? <ImageIcon size={16} /> : kind === 'text' ? <FileCode size={16} /> : <FileText size={16} />;
@@ -104,9 +140,68 @@ export default function WorkspaceFileViewerModal({ open, filename, baseStudioUrl
     } catch {}
   };
 
+  if (open && filename && minimized) {
+    return (
+      <Paper
+        elevation={6}
+        data-testid="workspace-file-viewer-minimized"
+        sx={{
+          position: 'fixed',
+          bottom: 18,
+          left: 64,
+          zIndex: 1300,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 1,
+          px: 1.5,
+          py: 0.75,
+          borderRadius: '999px',
+          bgcolor: colabDark ? '#282a2c' : '#ffffff',
+          color: colabDark ? '#e8eaed' : '#0f172a',
+          border: `1px solid ${colabDark ? '#5f6368' : '#cbd5e1'}`,
+          boxShadow: '0 8px 24px rgba(0,0,0,0.35)',
+          maxWidth: 340
+        }}
+      >
+        <Box
+          component="button"
+          type="button"
+          onClick={() => setMinimized(false)}
+          aria-label={`Restore ${filename}`}
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 0.85,
+            border: 'none',
+            bgcolor: 'transparent',
+            color: 'inherit',
+            cursor: 'pointer',
+            p: 0,
+            minWidth: 0
+          }}
+        >
+          {icon}
+          <Typography variant="caption" noWrap sx={{ fontWeight: 700, fontSize: '0.78rem', maxWidth: 200 }}>
+            {filename}
+          </Typography>
+        </Box>
+        <Tooltip title="Restore preview">
+          <IconButton size="small" onClick={() => setMinimized(false)} aria-label="Restore file viewer" sx={{ color: colabDark ? '#8ab4f8' : '#2563eb', p: 0.35 }}>
+            <Maximize2 size={14} />
+          </IconButton>
+        </Tooltip>
+        <Tooltip title="Close preview">
+          <IconButton size="small" onClick={onClose} aria-label="Close minimized file viewer" sx={{ color: colabDark ? '#9aa0a6' : '#64748b', p: 0.35 }}>
+            <X size={14} />
+          </IconButton>
+        </Tooltip>
+      </Paper>
+    );
+  }
+
   return (
     <Dialog
-      open={Boolean(open && filename)}
+      open={Boolean(open && filename && !minimized)}
       onClose={onClose}
       maxWidth="lg"
       fullWidth
@@ -149,7 +244,12 @@ export default function WorkspaceFileViewerModal({ open, filename, baseStudioUrl
           <Button size="small" variant="contained" startIcon={<Download size={13} />} onClick={() => downloadWorkspaceFile(baseStudioUrl, filename)} sx={{ textTransform: 'none' }}>
             Download
           </Button>
-          <IconButton size="small" onClick={onClose} aria-label="Close file viewer">
+          <Tooltip title="Minimize preview">
+            <IconButton size="small" onClick={() => setMinimized(true)} aria-label="Minimize file viewer" sx={{ color: colabDark ? '#e8eaed' : 'inherit' }}>
+              <Minus size={16} />
+            </IconButton>
+          </Tooltip>
+          <IconButton size="small" onClick={onClose} aria-label="Close file viewer" sx={{ color: colabDark ? '#e8eaed' : 'inherit' }}>
             <X size={16} />
           </IconButton>
         </Box>

@@ -58,6 +58,7 @@ import { useNotebookAgentStream } from '../../hooks/useNotebookAgentStream';
 import { useNotebookStyleCheck } from '../../hooks/useNotebookStyleCheck';
 import { useCopilotChatStream } from '../../hooks/useCopilotChatStream';
 import { useKernelResources } from '../../hooks/useKernelResources';
+import { usePromptEnhancer } from '../../hooks/usePromptEnhancer';
 import { downloadAuthenticatedUrl } from '../../hooks/useWorkspaceFilePreview';
 import { useNotebookChromeStore } from '../../store/notebookChromeStore';
 
@@ -267,6 +268,14 @@ export default function LectureScribeNotebook({
     sessionId,
     enabled: Boolean(sessionId && courseSlug)
   });
+
+  const {
+    enhancing: enhancingPrompt,
+    canUndoEnhance,
+    enhancePrompt,
+    consumeUndo,
+    clearUndo
+  } = usePromptEnhancer({ courseSlug, sessionId, mode: 'notebook' });
 
   // Colab-style menu anchors
   const [fileMenuAnchor, setFileMenuAnchor] = useState(null);
@@ -759,7 +768,10 @@ export default function LectureScribeNotebook({
 
     const priorHistory = Array.isArray(options.baseHistory) ? options.baseHistory : aiMessagesRef.current;
     const replaceHistory = Boolean(options.replaceHistory);
-    if (overridePrompt === null) setAiInput('');
+    if (overridePrompt === null) {
+      setAiInput('');
+      clearUndo();
+    }
     setAiSending(true);
     setErrorMsg(null);
     const localUserMsgId = makeLocalMessageId();
@@ -2143,6 +2155,12 @@ export default function LectureScribeNotebook({
                 value={aiInput}
                 onChange={(e) => setAiInput(e.target.value)}
                 onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && canUndoEnhance) {
+                    e.preventDefault();
+                    const prev = consumeUndo();
+                    if (prev !== null) setAiInput(prev);
+                    return;
+                  }
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     handleSendAiPrompt();
@@ -2206,15 +2224,57 @@ export default function LectureScribeNotebook({
                     />
                   )}
                 </Box>
-                <IconButton
-                  type="submit"
-                  size="small"
-                  disabled={aiSending || !aiInput.trim()}
-                  aria-label="Send AI prompt"
-                  sx={{ color: aiInput.trim() ? '#8ab4f8' : '#5f6368', p: 0.4 }}
-                >
-                  <Send size={16} />
-                </IconButton>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.4 }}>
+                  {canUndoEnhance && (
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        const prev = consumeUndo();
+                        if (prev !== null) setAiInput(prev);
+                      }}
+                      aria-label="Undo prompt enhancement"
+                      sx={{ textTransform: 'none', fontSize: '0.68rem', fontWeight: 600, minWidth: 0, px: 0.65, py: 0.15, color: '#9aa0a6' }}
+                    >
+                      Undo
+                    </Button>
+                  )}
+                  <Tooltip title="Structure your prompt into Goal, Constraints & Expected Output before sending">
+                    <span>
+                      <Button
+                        size="small"
+                        disabled={aiSending || enhancingPrompt || !aiInput.trim()}
+                        startIcon={enhancingPrompt ? <CircularProgress size={11} sx={{ color: '#c084fc' }} /> : <Sparkles size={12} />}
+                        onClick={async () => {
+                          const next = await enhancePrompt(aiInput, selectedModel || null);
+                          if (next) setAiInput(next);
+                        }}
+                        aria-label="Enhance AI prompt"
+                        sx={{
+                          textTransform: 'none',
+                          fontSize: '0.69rem',
+                          fontWeight: 700,
+                          minWidth: 0,
+                          px: 0.85,
+                          py: 0.2,
+                          color: '#c084fc',
+                          '&:hover': { bgcolor: 'rgba(192, 132, 252, 0.12)' },
+                          '&.Mui-disabled': { color: '#5f6368' }
+                        }}
+                      >
+                        {enhancingPrompt ? 'Enhancing…' : 'Enhance'}
+                      </Button>
+                    </span>
+                  </Tooltip>
+                  <IconButton
+                    type="submit"
+                    size="small"
+                    disabled={aiSending || enhancingPrompt || !aiInput.trim()}
+                    aria-label="Send AI prompt"
+                    sx={{ color: aiInput.trim() ? '#8ab4f8' : '#5f6368', p: 0.4 }}
+                  >
+                    <Send size={16} />
+                  </IconButton>
+                </Box>
               </Box>
             </Box>
           </Box>

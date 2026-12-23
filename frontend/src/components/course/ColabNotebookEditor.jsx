@@ -220,6 +220,8 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   baseStudioUrlRef.current = baseStudioUrl;
   const autoSaveTimerRef = useRef(null);
   const pendingSavePayloadRef = useRef(null);
+  const cellUndoStackRef = useRef([]);
+  const cellRedoStackRef = useRef([]);
 
   const flushPendingSave = (keepalive = false) => {
     if (autoSaveTimerRef.current) {
@@ -265,6 +267,31 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     };
   }, []);
 
+  useEffect(() => {
+    const handleGlobalUndoRedo = (e) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const tag = String(document.activeElement?.tagName || '').toLowerCase();
+      const isEditable = tag === 'input' || tag === 'textarea' || Boolean(document.activeElement?.isContentEditable);
+      if (isEditable) return;
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        if (cellUndoStackRef.current.length === 0) return;
+        e.preventDefault();
+        const prev = cellUndoStackRef.current.pop();
+        cellRedoStackRef.current = [...cellRedoStackRef.current.slice(-29), cellsRef.current];
+        commitCells(prev, true, false, true);
+      } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+        if (cellRedoStackRef.current.length === 0) return;
+        e.preventDefault();
+        const next = cellRedoStackRef.current.pop();
+        cellUndoStackRef.current = [...cellUndoStackRef.current.slice(-29), cellsRef.current];
+        commitCells(next, true, false, true);
+      }
+    };
+    window.addEventListener('keydown', handleGlobalUndoRedo);
+    return () => window.removeEventListener('keydown', handleGlobalUndoRedo);
+  }, [baseStudioUrl]);
+
   // Fetch workspace files when Files drawer opens or session changes
   const refreshFiles = async () => {
     if (!baseStudioUrl) return;
@@ -283,7 +310,11 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
     if (filesOpen) refreshFiles();
   }, [filesOpen, baseStudioUrl]);
 
-  const commitCells = (nextCells, persistToBackend = false, debouncePersist = false) => {
+  const commitCells = (nextCells, persistToBackend = false, debouncePersist = false, skipUndoPush = false) => {
+    if (!skipUndoPush && Array.isArray(cellsRef.current) && cellsRef.current !== nextCells) {
+      cellUndoStackRef.current = [...cellUndoStackRef.current.slice(-29), cellsRef.current];
+      cellRedoStackRef.current = [];
+    }
     cellsRef.current = nextCells;
     setCells(nextCells);
     const nbObj = buildNbPayload(nextCells);

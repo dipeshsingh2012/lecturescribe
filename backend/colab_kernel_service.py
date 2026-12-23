@@ -1842,6 +1842,141 @@ def _preview_workspace_text_file(filepath: str, max_chars: int = MAX_WORKSPACE_F
         return None
 
 
+def _col_ref_to_index(cell_ref: str) -> int:
+    """Convert an Excel cell reference like 'C5' or 'AA2' to a 0-based column index."""
+    idx = 0
+    for ch in cell_ref:
+        if "A" <= ch <= "Z":
+            idx = idx * 26 + (ord(ch) - ord("A") + 1)
+        elif "a" <= ch <= "z":
+            idx = idx * 26 + (ord(ch) - ord("a") + 1)
+        else:
+            break
+    return max(0, idx - 1)
+
+
+def _resolve_xlsx_sheets(zf) -> List[Tuple[str, str]]:
+    """Return ordered list of (sheet_name, archive_path) from xl/workbook.xml + rels."""
+    import xml.etree.ElementTree as ET
+
+    names_in_zip = set(zf.namelist())
+    rel_map: Dict[str, str] = {}
+    if "xl/_rels/workbook.xml.rels" in names_in_zip:
+        try:
+            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for rel in rels_root.iter():
+                if rel.tag.endswith("}Relationship") or rel.tag == "Relationship":
+                    rid = rel.attrib.get("Id", "")
+                    target = rel.attrib.get("Target", "").lstrip("/")
+                    if rid and target:
+                        full_target = target if target.startswith("xl/") else f"xl/{target}"
+                        rel_map[rid] = full_target
+        except Exception:
+            pass
+
+    ordered: List[Tuple[str, str]] = []
+    if "xl/workbook.xml" in names_in_zip:
+        try:
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            for idx, sh in enumerate(wb_root.iter()):
+                if not (sh.tag.endswith("}sheet") or sh.tag == "sheet"):
+                    continue
+                sname = sh.attrib.get("name") or f"Sheet {idx + 1}"
+                rid = next((v for k, v in sh.attrib.items() if k.endswith("}id") or k == "r:id"), "")
+                target = rel_map.get(rid, "")
+                if target in names_in_zip:
+                    ordered.append((sname, target))
+        except Exception:
+            pass
+
+    if ordered:
+        return ordered
+    fallback_paths = sorted(
+        n for n in names_in_zip
+        if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+    )
+    return [(f"Sheet {i + 1}", p) for i, p in enumerate(fallback_paths)]
+
+
+def _parse_xlsx_sheet_xml(sheet_bytes: bytes, shared_strings: List[str], max_rows: int) -> Dict[str, Any]:
+    """Parse one worksheet XML into {columns, rows, total_rows, truncated}."""
+    import xml.etree.ElementTree as ET
+
+    sheet_root = ET.fromstring(sheet_bytes)
+    raw_rows: List[List[str]] = []
+    for row_el in sheet_root.iter():
+        if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+            continue
+        row_vals: Dict[int, str] = {}
+        max_col = -1
+        for c_el in row_el:
+            if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                continue
+            ref = c_el.attrib.get("r", "")
+            col_i = _col_ref_to_index(ref) if ref else (max_col + 1)
+            max_col = max(max_col, col_i)
+            ctype = c_el.attrib.get("t", "")
+            val_txt = ""
+            if ctype == "inlineStr":
+                val_txt = "".join(el.text or "" for el in c_el.iter() if el.tag.endswith("}t") or el.tag == "t")
+            else:
+                v_el = next((el for el in c_el if el.tag.endswith("}v") or el.tag == "v"), None)
+                if v_el is not None and v_el.text is not None:
+                    if ctype == "s":
+                        try:
+                            val_txt = shared_strings[int(v_el.text)]
+                        except (ValueError, IndexError):
+                            val_txt = v_el.text
+                    else:
+                        val_txt = v_el.text
+            if col_i < 40:
+                row_vals[col_i] = val_txt
+        if max_col >= 0:
+            width = min(max_col + 1, 40)
+            raw_rows.append([row_vals.get(i, "") for i in range(width)])
+
+    if not raw_rows:
+        return {"columns": [], "rows": [], "total_rows": 0, "truncated": False}
+    headers = [str(h or f"Column {i + 1}") for i, h in enumerate(raw_rows[0][:40])]
+    data_rows = raw_rows[1:]
+    total_rows = len(data_rows)
+    padded = [r[:len(headers)] + [""] * max(0, len(headers) - len(r)) for r in data_rows[:max_rows]]
+    return {"columns": headers, "rows": padded, "total_rows": total_rows, "truncated": total_rows > len(padded)}
+
+
+def _read_xlsx_stdlib(filepath: str, max_rows: int = 100) -> Dict[str, Any]:
+    """Zero-dependency stdlib .xlsx multi-sheet reader (zipfile + ElementTree) for inline dataset preview."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    with zipfile.ZipFile(filepath, "r") as zf:
+        shared_strings: List[str] = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root.iter():
+                if si.tag.endswith("}si") or si.tag == "si":
+                    parts = [el.text or "" for el in si.iter() if el.tag.endswith("}t") or el.tag == "t"]
+                    shared_strings.append("".join(parts))
+
+        sheet_entries = _resolve_xlsx_sheets(zf)
+        if not sheet_entries:
+            return {"columns": [], "rows": [], "total_rows": 0, "truncated": False, "sheets": []}
+
+        sheets: List[Dict[str, Any]] = []
+        for sname, spath in sheet_entries[:20]:
+            parsed = _parse_xlsx_sheet_xml(zf.read(spath), shared_strings, max_rows=max_rows)
+            sheets.append({"name": sname, **parsed})
+
+    first = sheets[0]
+    return {
+        "columns": first["columns"],
+        "rows": first["rows"],
+        "total_rows": first["total_rows"],
+        "truncated": first["truncated"],
+        "sheets": sheets,
+    }
+
+
 def _preview_table_file_for_viewer(filepath: str, max_rows: int = 100) -> Dict[str, Any]:
     """Read tabular preview (columns, bounded rows, total_rows) for CSV/TSV/Excel workspace files."""
     ext = os.path.splitext(filepath)[1].lower()
@@ -1858,6 +1993,12 @@ def _preview_table_file_for_viewer(filepath: str, max_rows: int = 100) -> Dict[s
                 if len(rows) < cap_rows:
                     rows.append([str(c) for c in row[:40]])
         return {"columns": headers, "rows": rows, "total_rows": total_rows, "truncated": total_rows > len(rows)}
+
+    if ext == ".xlsx":
+        try:
+            return _read_xlsx_stdlib(filepath, max_rows=cap_rows)
+        except Exception as std_err:
+            logger.debug("[NotebookContext] state=stdlib_xlsx_fallback error=%s", std_err)
 
     import pandas as pd
     df = pd.read_excel(filepath)
@@ -1914,12 +2055,60 @@ def get_workspace_file_preview(
     return {**base, "kind": "binary"}
 
 
+_DATASET_CTX_CACHE_LOCK = threading.Lock()
+_DATASET_CTX_CACHE: Dict[str, Tuple[Tuple[Any, ...], str]] = {}
+
+
+def _workspace_files_fingerprint(work_dir: str, files: List[Dict[str, Any]]) -> Tuple[Any, ...]:
+    """Build a fast mtime+size fingerprint for workspace files to safely cache parsed context."""
+    fp: List[Tuple[str, int, int]] = []
+    for f in files:
+        fname = str(f.get("filename") or "")
+        size_b = int(f.get("size_bytes") or 0)
+        mtime_ns = 0
+        try:
+            _, full_path = _resolve_contained_workspace_path(work_dir, fname)
+            mtime_ns = int(os.stat(full_path).st_mtime_ns)
+        except OSError:
+            pass
+        fp.append((fname, size_b, mtime_ns))
+    fp.sort()
+    return tuple(fp)
+
+
+def warm_session_context_async(session_id: str, course_name: str = "") -> None:
+    """Pre-warm GCS workspace rehydration and parsed PDF/DOCX/CSV schema context on session open."""
+    clean_sid = (session_id or "").strip()
+    clean_course = (course_name or "").strip()
+    if not clean_sid:
+        return
+
+    def _worker() -> None:
+        try:
+            if clean_course:
+                rehydrate_session_files_from_gcs(clean_sid, clean_course)
+            get_dataset_schema_context(clean_sid)
+            logger.info("[NotebookContext] state=session_warmed session_id=%s course_name=%s", clean_sid, clean_course)
+        except Exception as exc:
+            logger.debug("[NotebookContext] state=warm_skipped session_id=%s error=%s", clean_sid, exc)
+
+    threading.Thread(target=_worker, daemon=True, name=f"warm-ctx-{clean_sid[:12]}").start()
+
+
 def get_dataset_schema_context(session_id: str) -> str:
     """Format uploaded workspace files, CSV schemas, helper code, and PDF/DOCX/PPTX documents for Co-Pilot grounding."""
     files = list_session_files(session_id)
     if not files:
+        with _DATASET_CTX_CACHE_LOCK:
+            _DATASET_CTX_CACHE.pop(session_id, None)
         return ""
     work_dir = get_session_work_dir(session_id)
+    fingerprint = _workspace_files_fingerprint(work_dir, files)
+    with _DATASET_CTX_CACHE_LOCK:
+        cached = _DATASET_CTX_CACHE.get(session_id)
+        if cached is not None and cached[0] == fingerprint:
+            return cached[1]
+
     lines = ["Workspace Files, Datasets & Documents Available in Current Working Directory (load/import directly by filename):"]
     content_blocks: List[str] = []
     used_preview_chars = 0
@@ -1935,7 +2124,19 @@ def get_dataset_schema_context(session_id: str) -> str:
             continue
         try:
             _, full_path = _resolve_contained_workspace_path(work_dir, fname)
-            if ext in _PREVIEWABLE_DOC_EXTENSIONS:
+            if ext == ".xlsx":
+                xlsx_info = _read_xlsx_stdlib(full_path, max_rows=3)
+                sheets = xlsx_info.get("sheets") or []
+                if sheets:
+                    sheet_lines = [
+                        f"  - Sheet `{sh['name']}` ({sh['total_rows']} rows): Columns: {', '.join(sh['columns'])}"
+                        for sh in sheets
+                    ]
+                    lines.append(
+                        f"  Excel Workbook ({len(sheets)} sheet(s) — load all with `pd.read_excel({fname!r}, sheet_name=None)`):\n"
+                        + "\n".join(sheet_lines)
+                    )
+            elif ext in _PREVIEWABLE_DOC_EXTENSIONS:
                 doc_text = _preview_workspace_document_file(
                     full_path, max_chars=min(MAX_WORKSPACE_DOC_PREVIEW_CHARS, remaining)
                 )
@@ -1959,7 +2160,12 @@ def get_dataset_schema_context(session_id: str) -> str:
             session_id, len(content_blocks), used_preview_chars,
         )
         lines.append("\n" + "\n\n".join(content_blocks))
-    return "\n".join(lines)
+    assembled = "\n".join(lines)
+    with _DATASET_CTX_CACHE_LOCK:
+        if len(_DATASET_CTX_CACHE) > 200:
+            _DATASET_CTX_CACHE.clear()
+        _DATASET_CTX_CACHE[session_id] = (fingerprint, assembled)
+    return assembled
 
 
 _PROBE_KERNEL_MODULES = (

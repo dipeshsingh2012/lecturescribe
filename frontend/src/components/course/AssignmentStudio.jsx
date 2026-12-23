@@ -70,6 +70,7 @@ import { useNotebookChromeStore } from '../../store/notebookChromeStore';
 import { useFullPageWorkspaceHeight } from '../../hooks/useFullPageWorkspaceHeight';
 import { useNotebookStyleCheck } from '../../hooks/useNotebookStyleCheck';
 import { useCopilotChatStream } from '../../hooks/useCopilotChatStream';
+import { usePromptEnhancer } from '../../hooks/usePromptEnhancer';
 import { downloadAuthenticatedUrl } from '../../hooks/useWorkspaceFilePreview';
 
 export default function AssignmentStudio({
@@ -164,6 +165,13 @@ export default function AssignmentStudio({
     streamTurn: streamStudioChatTurn,
     cancelStream: cancelStudioChatStream
   } = useCopilotChatStream();
+  const {
+    enhancing: enhancingStudioPrompt,
+    canUndoEnhance: canUndoStudioEnhance,
+    enhancePrompt: enhanceStudioPrompt,
+    consumeUndo: consumeStudioUndo,
+    clearUndo: clearStudioUndo
+  } = usePromptEnhancer({ courseSlug, sessionId, mode: 'studio' });
   const [isExecutingApproved, setIsExecutingApproved] = useState(false);
   const [pdfDownloadUrl, setPdfDownloadUrl] = useState(null);
   const [ipynbDownloadUrl, setIpynbDownloadUrl] = useState(null);
@@ -1905,19 +1913,64 @@ export default function AssignmentStudio({
                 value={messageInput}
                 onChange={(e) => handleMessageInputChange(e.target.value)}
                 onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && canUndoStudioEnhance) {
+                    e.preventDefault();
+                    const prev = consumeStudioUndo();
+                    if (prev !== null) handleMessageInputChange(prev);
+                    return;
+                  }
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     if (!sendingMessage && messageInput.trim()) {
+                      clearStudioUndo();
                       handleSendMessage();
                     }
                   }
                 }}
               />
+              <Tooltip title="Structure your prompt into Goal, Constraints & Expected Output before sending">
+                <span>
+                  <IconButton
+                    size="small"
+                    aria-label="Enhance Studio prompt"
+                    disabled={sendingMessage || enhancingStudioPrompt || !messageInput.trim()}
+                    onClick={async () => {
+                      const next = await enhanceStudioPrompt(messageInput, selectedModel || null);
+                      if (next) handleMessageInputChange(next);
+                    }}
+                    sx={{
+                      color: '#7e22ce',
+                      border: `1px solid ${palette.cardBorder}`,
+                      borderRadius: 2,
+                      px: 1,
+                      '&:hover': { bgcolor: 'rgba(126, 34, 206, 0.08)' }
+                    }}
+                  >
+                    {enhancingStudioPrompt ? <CircularProgress size={15} sx={{ color: '#7e22ce' }} /> : <Sparkles size={16} />}
+                  </IconButton>
+                </span>
+              </Tooltip>
+              {canUndoStudioEnhance && (
+                <Button
+                  size="small"
+                  onClick={() => {
+                    const prev = consumeStudioUndo();
+                    if (prev !== null) handleMessageInputChange(prev);
+                  }}
+                  aria-label="Undo Studio prompt enhancement"
+                  sx={{ textTransform: 'none', fontSize: '0.72rem', fontWeight: 700, minWidth: 0, px: 1 }}
+                >
+                  Undo
+                </Button>
+              )}
               <IconButton
                 color="primary"
                 aria-label="Send message to Studio Co-Pilot"
-                disabled={sendingMessage || !messageInput.trim()}
-                onClick={() => handleSendMessage()}
+                disabled={sendingMessage || enhancingStudioPrompt || !messageInput.trim()}
+                onClick={() => {
+                  clearStudioUndo();
+                  handleSendMessage();
+                }}
                 sx={{
                   bgcolor: palette.primary,
                   color: '#fff',

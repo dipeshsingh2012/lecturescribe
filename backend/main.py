@@ -8646,6 +8646,38 @@ def colab_notebook_agent_stream_endpoint(
     )
 
 
+class EnhancePromptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prompt: str = Field(..., min_length=1, max_length=12000)
+    mode: str = Field(default="notebook", pattern="^(notebook|studio)$")
+    model_name: Optional[str] = Field(default=None, max_length=120)
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/enhance-prompt")
+def enhance_copilot_prompt_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: EnhancePromptRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Expand casual natural-language text into a structured co-pilot prompt while preserving constraints."""
+    from backend.assignment_studio_service import enhance_copilot_prompt
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    clean_sid = session_id.strip()
+    if isinstance(current_user, dict):
+        _require_studio_session_access(clean_course, clean_sid, current_user, allow_missing=True)
+    try:
+        return enhance_copilot_prompt(
+            session_id=clean_sid,
+            course_name=clean_course,
+            prompt=payload.prompt,
+            mode=payload.mode,
+            model_name=payload.model_name,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
 class ColabStyleCheckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     cells: List[Dict[str, Any]] = Field(default_factory=list, max_length=200)
@@ -8843,7 +8875,10 @@ def get_studio_session_endpoint(
 
     try:
         from backend.assignment_studio_service import warm_notebook_course_context
-        warm_notebook_course_context(record.get("course_name") or course_name.strip())
+        from backend.colab_kernel_service import warm_session_context_async
+        target_course = record.get("course_name") or course_name.strip()
+        warm_notebook_course_context(target_course)
+        warm_session_context_async(clean_id, target_course)
     except Exception:
         pass
 

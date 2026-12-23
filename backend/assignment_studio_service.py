@@ -4000,6 +4000,79 @@ def colab_notebook_chat(
     }
 
 
+def enhance_copilot_prompt(
+    session_id: str,
+    course_name: str,
+    prompt: str,
+    mode: str = "notebook",
+    model_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Expand casual user text into a clean structured prompt (Goal, Context, Constraints, Expected Output)."""
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        raise ValueError("Prompt cannot be empty.")
+
+    t0 = time.perf_counter()
+    from backend.ai_metadata import resolve_model_display_name
+    from backend.colab_kernel_service import list_session_files
+    from backend.llm_audit import new_request_id
+
+    req_id = new_request_id()
+    try:
+        ws_files = [f.get("filename") for f in (list_session_files(session_id) or []) if isinstance(f, dict) and f.get("filename")]
+    except Exception:
+        ws_files = []
+    ws_note = f"Attached workspace files: {', '.join(ws_files[:10])}" if ws_files else "No attached workspace files."
+    env_label = "Jupyter Notebook Co-Pilot" if mode == "notebook" else "Assignment Studio Co-Pilot"
+
+    sys_prompt = (
+        f"You refine casual student prompts for the LectureScribe {env_label} in '{course_name}'.\n"
+        "Rewrite the user's raw text into a crisp, editable structured prompt with short Markdown sections:\n"
+        "- **Goal**: what the user wants to accomplish\n"
+        "- **Constraints**: preserve EVERY explicit constraint and negation literally (e.g. 'do not generate code yet', 'discuss first', 'use PyTorch', 'no extra libraries')—NEVER drop or invert a negation\n"
+        "- **Expected Output**: clear, concrete deliverable format\n"
+        "Keep it concise (under 140 words), faithful to the user's exact intent, and do NOT answer the prompt itself.\n"
+        'Return strict JSON: {"enhanced_prompt": "the refined prompt text"}'
+    )
+    used_models: List[str] = []
+    logger.info("[PromptEnhance] state=started session_id=%s course_name=%s mode=%s req_id=%s", session_id, course_name, mode, req_id)
+    raw = _call_studio_llm(
+        system_prompt=sys_prompt,
+        user_prompt=f"{ws_note}\n\nRaw user prompt:\n{clean_prompt}\n\nReturn JSON with 'enhanced_prompt'.",
+        task_type=TaskType.ASSIGNMENT,
+        json_mode=True,
+        max_tokens=768,
+        preferred_model=model_name,
+        model_out=used_models,
+        timeout=20,
+        groq_timeout=15,
+        thinking_budget=0,
+        total_deadline_sec=25.0,
+        request_id=req_id,
+        course_name=course_name,
+    )
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip(), flags=re.MULTILINE)
+    enhanced = ""
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            enhanced = str(parsed.get("enhanced_prompt") or "").strip()
+    except Exception as exc:
+        logger.warning("[PromptEnhance] state=parse_fallback session_id=%s req_id=%s error=%s", session_id, req_id, exc)
+    if not enhanced:
+        enhanced = clean_prompt
+    elapsed_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+    actual_model = used_models[-1] if used_models else model_name
+    logger.info("[PromptEnhance] state=completed session_id=%s req_id=%s elapsed_ms=%s", session_id, req_id, elapsed_ms)
+    return {
+        "status": "success",
+        "enhanced_prompt": enhanced,
+        "model": resolve_model_display_name(actual_model) or actual_model,
+        "response_time_ms": elapsed_ms,
+        "request_id": req_id,
+    }
+
+
 def submit_studio_notebook_to_lms(
     session_id: str,
     course_name: str,

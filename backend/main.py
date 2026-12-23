@@ -4633,7 +4633,7 @@ def stream_course_summary(
                 continue
             if item is None:
                 break
-            yield f"data: {json.dumps(item)}\n\n"
+            yield f"data: {json.dumps(item, default=str)}\n\n"
 
     return StreamingResponse(
         event_stream(),
@@ -7922,6 +7922,66 @@ def start_assignment_studio_with_files_endpoint(
     )
 
 
+def _build_copilot_sse_response(
+    worker_fn,
+    log_tag: str,
+    session_id: str,
+    course_name: str,
+    value_error_status: int = 404,
+) -> StreamingResponse:
+    """Wrap a synchronous co-pilot turn with progress_callback into an SSE StreamingResponse."""
+    import queue
+
+    def event_stream():
+        q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
+
+        def _on_step(step: Dict[str, Any]) -> None:
+            q.put({"type": "step", "step": step})
+
+        def _worker() -> None:
+            try:
+                logger.info("[%s] state=stream_started session_id=%s course_name=%s", log_tag, session_id, course_name)
+                result = worker_fn(_on_step)
+                q.put({"type": "result", "data": result})
+                logger.info(
+                    "[%s] state=stream_completed session_id=%s course_name=%s steps=%s",
+                    log_tag,
+                    session_id,
+                    course_name,
+                    len(result.get("thinking_steps") or []) if isinstance(result, dict) else 0,
+                )
+            except ValueError as ve:
+                logger.warning("[%s] state=validation_error session_id=%s error=%s", log_tag, session_id, ve)
+                q.put({"type": "error", "status_code": value_error_status, "error": str(ve)})
+            except Exception as exc:
+                logger.exception("[%s] state=stream_failed session_id=%s course_name=%s error=%s", log_tag, session_id, course_name, exc)
+                q.put({"type": "error", "status_code": 500, "error": str(exc)})
+            finally:
+                q.put(None)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        while True:
+            try:
+                item = q.get(timeout=12)
+            except queue.Empty:
+                yield ": keepalive\n\n"
+                continue
+            if item is None:
+                break
+            try:
+                serialized = json.dumps(item, default=str)
+            except Exception as ser_err:
+                logger.exception("[%s] state=serialize_failed session_id=%s error=%s", log_tag, session_id, ser_err)
+                serialized = json.dumps({"type": "error", "status_code": 500, "error": "Failed to serialize co-pilot response."})
+            yield f"data: {serialized}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/chat")
 def studio_chat_turn_endpoint(
     course_name: str,
@@ -7954,6 +8014,40 @@ def studio_chat_turn_endpoint(
     except Exception as e:
         logger.error(f"[Studio Chat Endpoint Error]: {e}\n{traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=f"Studio co-pilot error: {str(e)}")
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/chat/stream")
+def studio_chat_turn_stream_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: StudioChatRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Stream real-time Co-Pilot thinking steps and final reply for an Assignment Studio chat turn."""
+    from backend.assignment_studio_service import studio_chat_turn
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    clean_sid = session_id.strip()
+    _require_studio_session_access(clean_course, clean_sid, current_user)
+    if not payload.message or not payload.message.strip():
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    caller_email = (current_user.get("email") or "").strip().lower()
+    return _build_copilot_sse_response(
+        worker_fn=lambda on_step: studio_chat_turn(
+            session_id=clean_sid,
+            course_name=clean_course,
+            user_message=payload.message,
+            user_email=caller_email,
+            model_name=payload.model_name,
+            action=payload.action,
+            rewind_to_index=payload.rewind_to_index,
+            progress_callback=on_step,
+        ),
+        log_tag="StudioChatStream",
+        session_id=clean_sid,
+        course_name=clean_course,
+        value_error_status=404,
+    )
 
 
 @app.put("/api/course/{course_name}/assignments/studio/{session_id}/draft")
@@ -8248,18 +8342,22 @@ def colab_kernel_interrupt_endpoint(
     return colab_kernel_manager.interrupt_kernel(session_id.strip())
 
 
-# TODO(cleanup): @deprecated-unused [Audit: 2026-12-07] [Confidence: High] - Scheduled for removal. Reason: Orphaned HTTP endpoint with zero callers in ColabNotebookEditor.jsx or elsewhere.
 @app.get("/api/course/{course_name}/assignments/studio/{session_id}/notebook/kernel/status")
 def colab_kernel_status_endpoint(
     course_name: str,
     session_id: str,
     current_user: Dict[str, Any] = Depends(_get_current_user),
 ):
-    logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of colab_kernel_status_endpoint in backend/main.py")
-    from backend.colab_kernel_service import colab_kernel_manager
+    """Return live Colab-style kernel status and host CPU/RAM/Disk/GPU telemetry."""
+    from backend.colab_kernel_service import colab_kernel_manager, get_runtime_resources_snapshot
     clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
-    _require_studio_session_access(clean_course, session_id.strip(), current_user)
-    return {"status": "success", "kernel": colab_kernel_manager.get_status(session_id.strip())}
+    clean_sid = session_id.strip()
+    _require_studio_session_access(clean_course, clean_sid, current_user, allow_missing=True)
+    return {
+        "status": "success",
+        "kernel": colab_kernel_manager.get_status(clean_sid),
+        "resources": get_runtime_resources_snapshot(session_id=clean_sid),
+    }
 
 
 @app.put("/api/course/{course_name}/assignments/studio/{session_id}/notebook/state")
@@ -8483,6 +8581,41 @@ def colab_notebook_chat_endpoint(
         )
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/chat/stream")
+def colab_notebook_chat_stream_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: ColabNotebookChatRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Stream real-time Co-Pilot thinking steps and final reply/actions for Notebook chat."""
+    from backend.assignment_studio_service import colab_notebook_chat
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    clean_sid = session_id.strip()
+    if isinstance(current_user, dict):
+        _require_studio_session_access(clean_course, clean_sid, current_user, allow_missing=True)
+    if not payload.message or not payload.message.strip():
+        raise HTTPException(status_code=400, detail="Chat message cannot be empty.")
+
+    return _build_copilot_sse_response(
+        worker_fn=lambda on_step: colab_notebook_chat(
+            session_id=clean_sid,
+            course_name=clean_course,
+            message=payload.message,
+            chat_history=payload.chat_history,
+            cells=payload.cells,
+            model_name=payload.model_name,
+            active_cell_index=payload.active_cell_index,
+            replace_history=payload.replace_history,
+            progress_callback=on_step,
+        ),
+        log_tag="NotebookChatStream",
+        session_id=clean_sid,
+        course_name=clean_course,
+        value_error_status=400,
+    )
 
 
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/agent-stream")

@@ -261,7 +261,7 @@ def test_kernel_environment_context_reports_cpu_and_gpu_hardware(monkeypatch):
     import os
     import backend.colab_kernel_service as kernel_svc
 
-    monkeypatch.setattr(os.path, "exists", lambda p: False if p == "/dev/nvidia0" else True)
+    monkeypatch.setattr(os.path, "exists", lambda p: False if p in ("/dev/nvidia0", "/dev/dxg") else True)
     cpu_ctx = kernel_svc.get_kernel_environment_context()
     assert "Hardware: CPU-only" in cpu_ctx
     assert "freeze early layers" in cpu_ctx

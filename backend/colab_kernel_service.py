@@ -1486,6 +1486,16 @@ class ColabKernelManager:
             }
         return ks.status_dict()
 
+    def get_session_process_info(self, session_id: str) -> Tuple[Optional[int], str]:
+        """Return (alive_kernel_pid, work_dir) for per-notebook resource accounting."""
+        with self._guard:
+            ks = self._sessions.get(session_id)
+        if ks is not None:
+            proc = ks._proc
+            pid = proc.pid if (proc is not None and proc.poll() is None) else None
+            return pid, ks.work_dir
+        return None, get_session_work_dir(session_id)
+
 
 colab_kernel_manager = ColabKernelManager()
 
@@ -1978,21 +1988,334 @@ _PROBE_KERNEL_MODULES = (
 )
 
 
+_RESOURCE_CACHE_LOCK = threading.Lock()
+_RESOURCE_CACHE_BY_KEY: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_RESOURCE_CACHE_TTL_SEC = 2.0
+_TORCH_CUDA_PROBE_CACHE: Optional[Dict[str, Any]] = None
+_PROC_CPU_CACHE: Dict[Tuple[int, float], Any] = {}
+
+
+def _shorten_gpu_name(raw_name: str) -> str:
+    """Shorten verbose NVIDIA GPU names for compact toolbar badges (e.g. 'RTX 4050')."""
+    cleaned = re.sub(r"\b(?:NVIDIA|GeForce|Laptop\s+GPU|GPU)\b", "", raw_name or "", flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:24] or "GPU"
+
+
+def _probe_nvidia_smi() -> Optional[Dict[str, Any]]:
+    """Query live NVIDIA GPU stats via nvidia-smi with a short timeout (works on Linux & WSL2)."""
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        first_line = proc.stdout.strip().splitlines()[0]
+        parts = [p.strip() for p in first_line.split(",")]
+        if len(parts) < 5:
+            return None
+        name = parts[0]
+        vram_used = float(parts[1])
+        vram_total = max(1.0, float(parts[2]))
+        util_pct = float(parts[3]) if parts[3].replace(".", "", 1).isdigit() else 0.0
+        temp_c = float(parts[4]) if parts[4].replace(".", "", 1).isdigit() else None
+        return {
+            "name": name,
+            "short_name": _shorten_gpu_name(name),
+            "vram_used_mb": round(vram_used, 1),
+            "vram_total_mb": round(vram_total, 1),
+            "vram_percent": round((vram_used / vram_total) * 100.0, 1),
+            "util_percent": round(util_pct, 1),
+            "temperature_c": int(round(temp_c)) if temp_c is not None else None,
+        }
+    except (FileNotFoundError, subprocess.TimeoutExpired, ValueError, OSError) as exc:
+        logger.debug("[KernelResources] state=nvidia_smi_unavailable error=%s", exc)
+        return None
+
+
+def _probe_nvidia_pid_vram(target_pids: set[int]) -> Optional[float]:
+    """Return total GPU VRAM (MB) consumed by target_pids via nvidia-smi compute apps."""
+    if not target_pids:
+        return 0.0
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        total_mb = 0.0
+        for line in (proc.stdout or "").splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 2:
+                continue
+            try:
+                pid = int(parts[0])
+                mem_mb = float(parts[1])
+            except ValueError:
+                continue
+            if pid in target_pids:
+                total_mb += mem_mb
+        return round(total_mb, 1)
+    except (FileNotFoundError, subprocess.TimeoutExpired, ValueError, OSError):
+        return None
+
+
+def _measure_dir_bytes(path: str, max_entries: int = 5000) -> int:
+    """Safely sum file sizes inside a notebook's workspace directory."""
+    if not path or not os.path.isdir(path):
+        return 0
+    total = 0
+    seen = 0
+    stack = [path]
+    while stack and seen < max_entries:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    seen += 1
+                    if seen >= max_entries:
+                        break
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _measure_kernel_process_usage(pid: Optional[int], logical_cores: int) -> Tuple[float, float, set[int]]:
+    """Return (notebook_cpu_pct, notebook_ram_bytes, process_tree_pids) for a kernel PID."""
+    if not pid:
+        return 0.0, 0.0, set()
+    try:
+        import psutil
+        root = psutil.Process(pid)
+        key = (root.pid, root.create_time())
+        cached_root = _PROC_CPU_CACHE.get(key)
+        if cached_root is None:
+            root.cpu_percent(interval=None)
+            _PROC_CPU_CACHE[key] = root
+            cached_root = root
+        procs = [cached_root]
+        try:
+            procs.extend(cached_root.children(recursive=True))
+        except psutil.Error:
+            pass
+        pids: set[int] = set()
+        rss_bytes = 0
+        raw_cpu = 0.0
+        for p in procs:
+            try:
+                pids.add(p.pid)
+                rss_bytes += int(p.memory_info().rss)
+                raw_cpu += float(p.cpu_percent(interval=None))
+            except psutil.Error:
+                continue
+        norm_cpu = round(min(100.0, raw_cpu / max(1, logical_cores)), 1)
+        return norm_cpu, float(rss_bytes), pids
+    except Exception as exc:
+        logger.debug("[KernelResources] state=proc_probe_failed pid=%s error=%s", pid, exc)
+        return 0.0, 0.0, set()
+
+
+def _probe_torch_cuda(force_refresh: bool = False) -> Dict[str, Any]:
+    """Return cached PyTorch version and CUDA availability without failing if torch is absent."""
+    global _TORCH_CUDA_PROBE_CACHE
+    if _TORCH_CUDA_PROBE_CACHE is not None and not force_refresh:
+        return dict(_TORCH_CUDA_PROBE_CACHE)
+    info: Dict[str, Any] = {"torch_version": None, "cuda_version": None, "cuda_ready": False}
+    try:
+        import importlib.util
+        if importlib.util.find_spec("torch") is not None:
+            import torch
+            info["torch_version"] = str(getattr(torch, "__version__", "") or "")
+            info["cuda_version"] = str(getattr(getattr(torch, "version", None), "cuda", "") or "") or None
+            info["cuda_ready"] = bool(torch.cuda.is_available())
+    except Exception as exc:
+        logger.warning("[KernelResources] state=torch_probe_failed error=%s", exc)
+    _TORCH_CUDA_PROBE_CACHE = dict(info)
+    return info
+
+
 def _detect_kernel_hardware() -> tuple[bool, str]:
-    """Fast zero-import check for NVIDIA GPU availability to guide DL code generation."""
-    cuda_vis = os.getenv("CUDA_VISIBLE_DEVICES", "").strip()
-    has_gpu = bool(os.path.exists("/dev/nvidia0")) and cuda_vis not in ("", "-1", "none") if cuda_vis else os.path.exists("/dev/nvidia0")
-    if has_gpu:
+    """Detect NVIDIA GPU & CUDA availability across native Linux (/dev/nvidia0) and WSL2 (/dev/dxg)."""
+    cuda_vis = os.getenv("CUDA_VISIBLE_DEVICES", "").strip().lower()
+    if cuda_vis in ("-1", "none"):
+        return False, (
+            "Hardware: CPU-only (CUDA disabled via CUDA_VISIBLE_DEVICES). Write device-adaptive deep-learning code "
+            "using `device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')`."
+        )
+
+    has_dev_node = os.path.exists("/dev/nvidia0") or os.path.exists("/dev/dxg")
+    smi = _probe_nvidia_smi() if has_dev_node else None
+    torch_info = _probe_torch_cuda() if (has_dev_node or smi) else {"torch_version": None, "cuda_ready": False}
+
+    if torch_info.get("cuda_ready"):
+        gpu_suffix = f" ({smi['name']}, {round(smi['vram_total_mb'] / 1024.0, 1)} GB VRAM — CUDA available)" if smi else " (CUDA available)"
         return True, (
-            "Hardware: NVIDIA GPU detected (CUDA available). "
+            f"Hardware: NVIDIA GPU detected{gpu_suffix}. "
             "Use `device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')`."
         )
+
+    if smi and torch_info.get("torch_version"):
+        return False, (
+            f"Hardware: {smi['name']} present, but PyTorch ({torch_info['torch_version']}) is CPU-only. "
+            "Write device-adaptive deep-learning code so notebooks run cleanly on CPU and scale up when CUDA is enabled: "
+            "use `device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')`, "
+            "scale epochs cleanly (`epochs = 10 if torch.cuda.is_available() else 5`), and freeze early pretrained CNN layers on CPU."
+        )
+
     return False, (
         "Hardware: CPU-only (no NVIDIA GPU detected). Write device-adaptive deep-learning code so notebooks run fast "
         "both here (CPU) and on GPU (e.g. Google Colab T4): use `device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')`, "
         "scale epochs cleanly (`epochs = 10 if torch.cuda.is_available() else 5`), and for pretrained CNN backbones (e.g. ResNet18) "
         "freeze early layers on CPU (fine-tune final block + classifier head) and avoid removing stride/maxpool downsampling on CPU."
     )
+
+
+def get_runtime_resources_snapshot(
+    session_id: Optional[str] = None,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """Return a Colab-style live snapshot of per-notebook CPU, RAM, Disk, and GPU telemetry (cached 2s)."""
+    cache_key = (session_id or "__host__").strip() or "__host__"
+    now = time.monotonic()
+    with _RESOURCE_CACHE_LOCK:
+        cached_entry = _RESOURCE_CACHE_BY_KEY.get(cache_key)
+        if not force_refresh and cached_entry is not None and (now - cached_entry[0]) < _RESOURCE_CACHE_TTL_SEC:
+            return dict(cached_entry[1])
+
+    kernel_pid: Optional[int] = None
+    work_dir: Optional[str] = None
+    if session_id:
+        kernel_pid, work_dir = colab_kernel_manager.get_session_process_info(session_id)
+
+    logical_cores = os.cpu_count() or 1
+    physical_cores = None
+    host_cpu_pct = 0.0
+    host_ram_used_gb = 0.0
+    host_ram_total_gb = 0.0
+    host_ram_pct = 0.0
+    host_disk_free_gb = 0.0
+    host_disk_total_gb = 0.0
+    host_disk_used_gb = 0.0
+    host_disk_pct = 0.0
+
+    try:
+        import psutil
+        host_cpu_pct = round(float(psutil.cpu_percent(interval=None)), 1)
+        logical_cores = int(psutil.cpu_count(logical=True) or logical_cores)
+        physical_cores = psutil.cpu_count(logical=False)
+        vm = psutil.virtual_memory()
+        host_ram_used_gb = round(vm.used / (1024 ** 3), 2)
+        host_ram_total_gb = round(vm.total / (1024 ** 3), 2)
+        host_ram_pct = round(float(vm.percent), 1)
+        disk_target = work_dir if (work_dir and os.path.exists(work_dir)) else os.getcwd()
+        du = psutil.disk_usage(disk_target)
+        host_disk_used_gb = round(du.used / (1024 ** 3), 1)
+        host_disk_free_gb = round(du.free / (1024 ** 3), 1)
+        host_disk_total_gb = round(du.total / (1024 ** 3), 1)
+        host_disk_pct = round(float(du.percent), 1)
+    except Exception as exc:
+        logger.warning("[KernelResources] state=psutil_failed error=%s", exc)
+
+    nb_cpu_pct, nb_ram_bytes, proc_pids = _measure_kernel_process_usage(kernel_pid, logical_cores)
+    nb_ram_gb = round(nb_ram_bytes / (1024 ** 3), 2)
+    nb_ram_mb = round(nb_ram_bytes / (1024 ** 2), 1)
+    nb_ram_pct = round((nb_ram_gb / host_ram_total_gb) * 100.0, 1) if host_ram_total_gb > 0 else 0.0
+
+    nb_disk_bytes = _measure_dir_bytes(work_dir) if work_dir else 0
+    nb_disk_mb = round(nb_disk_bytes / (1024 ** 2), 1)
+    nb_disk_gb = round(nb_disk_bytes / (1024 ** 3), 3)
+    nb_disk_pct = round((nb_disk_gb / host_disk_total_gb) * 100.0, 2) if host_disk_total_gb > 0 else 0.0
+
+    is_notebook_scoped = bool(session_id)
+    cpu_info: Dict[str, Any] = {
+        "percent": nb_cpu_pct if is_notebook_scoped else host_cpu_pct,
+        "host_percent": host_cpu_pct,
+        "cores_logical": logical_cores,
+        "cores_physical": physical_cores,
+    }
+    ram_info: Dict[str, Any] = {
+        "used_gb": nb_ram_gb if is_notebook_scoped else host_ram_used_gb,
+        "used_mb": nb_ram_mb if is_notebook_scoped else round(host_ram_used_gb * 1024, 1),
+        "total_gb": host_ram_total_gb,
+        "percent": nb_ram_pct if is_notebook_scoped else host_ram_pct,
+        "host_used_gb": host_ram_used_gb,
+        "host_percent": host_ram_pct,
+    }
+    disk_info: Dict[str, Any] = {
+        "used_gb": nb_disk_gb if is_notebook_scoped else host_disk_used_gb,
+        "used_mb": nb_disk_mb if is_notebook_scoped else round(host_disk_used_gb * 1024, 1),
+        "free_gb": host_disk_free_gb,
+        "total_gb": host_disk_total_gb,
+        "percent": nb_disk_pct if is_notebook_scoped else host_disk_pct,
+        "host_used_gb": host_disk_used_gb,
+        "host_percent": host_disk_pct,
+    }
+
+    smi = _probe_nvidia_smi()
+    torch_info = _probe_torch_cuda(force_refresh=force_refresh)
+    gpu_available = smi is not None
+    cuda_ready = bool(torch_info.get("cuda_ready"))
+    nb_vram_mb = _probe_nvidia_pid_vram(proc_pids) if (gpu_available and is_notebook_scoped) else None
+    effective_vram_mb = (nb_vram_mb if nb_vram_mb is not None else 0.0) if is_notebook_scoped else (smi["vram_used_mb"] if smi else 0.0)
+    vram_total_mb = smi["vram_total_mb"] if smi else 0.0
+    effective_vram_pct = round((effective_vram_mb / vram_total_mb) * 100.0, 1) if vram_total_mb > 0 else 0.0
+
+    gpu_info: Dict[str, Any] = {
+        "available": gpu_available,
+        "cuda_ready": cuda_ready,
+        "name": smi["name"] if smi else None,
+        "short_name": smi["short_name"] if smi else None,
+        "vram_used_mb": effective_vram_mb,
+        "host_vram_used_mb": smi["vram_used_mb"] if smi else 0.0,
+        "vram_total_mb": vram_total_mb,
+        "vram_percent": effective_vram_pct,
+        "util_percent": smi["util_percent"] if smi else 0.0,
+        "temperature_c": smi["temperature_c"] if smi else None,
+        "torch_version": torch_info.get("torch_version"),
+        "cuda_version": torch_info.get("cuda_version"),
+    }
+
+    if gpu_available and cuda_ready:
+        accel_label = f"{gpu_info['short_name']} · CUDA"
+    elif gpu_available:
+        accel_label = f"{gpu_info['short_name']} (CPU torch)"
+    else:
+        accel_label = "CPU"
+
+    snapshot: Dict[str, Any] = {
+        "scope": "notebook" if is_notebook_scoped else "host",
+        "kernel_pid": kernel_pid,
+        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "accelerator_label": accel_label,
+        "cpu": cpu_info,
+        "ram": ram_info,
+        "disk": disk_info,
+        "gpu": gpu_info,
+    }
+    with _RESOURCE_CACHE_LOCK:
+        _RESOURCE_CACHE_BY_KEY[cache_key] = (time.monotonic(), dict(snapshot))
+    return snapshot
 
 
 def get_kernel_environment_context() -> str:

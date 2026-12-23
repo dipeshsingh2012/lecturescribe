@@ -46,13 +46,17 @@ import { API_BASE } from '../../utils/constants';
 import { normalizeCourseSlug } from '../../utils/routing';
 import { downloadDraftAsIpynb, downloadIpynbObject } from '../../utils/notebookUtils';
 import ColabNotebookEditor from './ColabNotebookEditor';
+import ColabResourceMonitor from './ColabResourceMonitor';
 import NotebookReportModal from './NotebookReportModal';
 import NotebookStyleCheckModal from './NotebookStyleCheckModal';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
+import ThinkingStepsTrace from '../common/ThinkingStepsTrace';
 import { getAuthHeaders } from '../../utils/authHeaders';
 import { sanitizeMarkdownMath } from '../common/MarkdownWithTimestamps';
 import { useNotebookAgentStream } from '../../hooks/useNotebookAgentStream';
 import { useNotebookStyleCheck } from '../../hooks/useNotebookStyleCheck';
+import { useCopilotChatStream } from '../../hooks/useCopilotChatStream';
+import { useKernelResources } from '../../hooks/useKernelResources';
 import { downloadAuthenticatedUrl } from '../../hooks/useWorkspaceFilePreview';
 import { useNotebookChromeStore } from '../../store/notebookChromeStore';
 
@@ -233,9 +237,8 @@ export default function LectureScribeNotebook({
     toggleAgentMode,
     shouldRunAgentForPrompt,
     agentSteps,
-    isTraceExpanded,
-    setIsTraceExpanded,
-    runNotebookAgent
+    runNotebookAgent,
+    cancelAgentRun
   } = useNotebookAgentStream({
     courseSlug,
     sessionId,
@@ -243,6 +246,23 @@ export default function LectureScribeNotebook({
       setNotebookJson(nextNb);
       if (typeof nextMd === 'string') setDraftMarkdown(nextMd);
     }
+  });
+
+  const {
+    liveSteps: notebookThinkingSteps,
+    streamTurn: streamNotebookChatTurn,
+    cancelStream: cancelNotebookChatStream
+  } = useCopilotChatStream();
+
+  const {
+    kernel: kernelStatus,
+    resources: runtimeResources,
+    loading: resourcesLoading,
+    refresh: refreshKernelResources
+  } = useKernelResources({
+    courseSlug,
+    sessionId,
+    enabled: Boolean(sessionId && courseSlug)
   });
 
   // Colab-style menu anchors
@@ -787,24 +807,28 @@ export default function LectureScribeNotebook({
         return;
       }
 
-      const res = await fetch(
-        `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook/chat`,
-        {
-          method: 'POST',
-          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            message: promptText,
-            chat_history: priorHistory.slice(-12),
-            cells: allCells,
-            model_name: selectedModel || undefined,
-            active_cell_index: editorRef.current?.getActiveCellIndex?.() ?? null,
-            replace_history: replaceHistory
-          })
-        }
-      );
+      const baseNotebookChatUrl = `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/notebook/chat`;
+      const { data: streamData, steps: completedSteps } = await streamNotebookChatTurn({
+        streamUrl: `${baseNotebookChatUrl}/stream`,
+        fallbackUrl: baseNotebookChatUrl,
+        body: {
+          message: promptText,
+          chat_history: priorHistory.slice(-12),
+          cells: allCells,
+          model_name: selectedModel || undefined,
+          active_cell_index: editorRef.current?.getActiveCellIndex?.() ?? null,
+          replace_history: replaceHistory
+        },
+        initialStep: {
+          id: 'init',
+          label: 'Inspecting notebook & workspace context…',
+          status: 'running',
+          detail: 'Connecting to Notebook Co-Pilot'
+        },
+        errorPrefix: 'AI Assistant request failed'
+      });
 
-      if (!res.ok) throw new Error(`AI Assistant request failed (${res.status})`);
-      const data = await res.json();
+      const data = streamData || {};
       const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
       if (data.pinned_model || data.model_used) {
         setSelectedModel((prev) => prev || data.pinned_model || data.model_used);
@@ -812,6 +836,9 @@ export default function LectureScribeNotebook({
       setLastFallbackUsed(Boolean(data.fallback_used));
       const replyText = data.reply || data.explanation || 'Here are my suggestions for your notebook:';
       const actions = Array.isArray(data.actions) ? data.actions : [];
+      const thinkingSteps = Array.isArray(data.thinking_steps) && data.thinking_steps.length > 0
+        ? data.thinking_steps
+        : completedSteps;
       const resolvedUserEntry = data.user_message_id
         ? { ...userMsgEntry, message_id: data.user_message_id }
         : userMsgEntry;
@@ -820,6 +847,7 @@ export default function LectureScribeNotebook({
         role: 'assistant',
         content: replyText,
         response_time_ms: elapsedMs,
+        ...(thinkingSteps.length > 0 ? { thinking_steps: thinkingSteps } : {}),
         ...(data.request_id ? { request_id: data.request_id } : {}),
         ...(data.model_used ? { model_used: data.model_used } : {}),
         ...(actions.length > 0 ? { actions } : {})
@@ -829,6 +857,12 @@ export default function LectureScribeNotebook({
       setAiMessages(nextWithReply);
       await persistNotebookState({ chat_history: nextWithReply });
     } catch (err) {
+      if (err?.name === 'AbortError') {
+        aiMessagesRef.current = priorHistory;
+        setAiMessages(priorHistory);
+        if (overridePrompt === null) setAiInput(promptText);
+        return;
+      }
       const errMsg = {
         message_id: makeLocalMessageId(),
         role: 'assistant',
@@ -1350,18 +1384,14 @@ export default function LectureScribeNotebook({
           </Button>
         </Box>
 
-        <Chip
-          size="small"
-          icon={runAllState.active ? <CircularProgress size={12} sx={{ color: '#fbbf24' }} /> : <CheckCircle2 size={13} color="#81c995" />}
-          label={runAllState.active ? `Python 3 • Running ${runAllState.currentStep}/${runAllState.totalSteps}` : 'Python 3 • Connected'}
-          sx={{
-            height: 24,
-            bgcolor: runAllState.active ? 'rgba(245,158,11,0.16)' : '#282a2c',
-            color: '#e8eaed',
-            fontWeight: 600,
-            fontSize: '0.72rem',
-            border: '1px solid #3c4043'
-          }}
+        <ColabResourceMonitor
+          kernel={kernelStatus}
+          resources={runtimeResources}
+          runAllState={runAllState}
+          loading={resourcesLoading}
+          onRefresh={refreshKernelResources}
+          onInterruptKernel={() => editorRef.current?.interruptKernel?.()}
+          onRestartKernel={() => editorRef.current?.restartKernel?.()}
         />
       </Box>
       </Box>
@@ -1731,6 +1761,19 @@ export default function LectureScribeNotebook({
                         />
                       </Box>
                     )}
+                    {msg.role !== 'user' && (() => {
+                      const persistedSteps = (Array.isArray(msg.thinking_steps) && msg.thinking_steps.length > 0)
+                        ? msg.thinking_steps
+                        : (Array.isArray(msg.agent_steps) && msg.agent_steps.length > 0 ? msg.agent_steps : []);
+                      return persistedSteps.length > 0 ? (
+                        <ThinkingStepsTrace
+                          steps={persistedSteps}
+                          totalDurationMs={msg.response_time_ms || msg.responseTimeMs}
+                          variant="dark"
+                          testId={`notebook-thinking-steps-${idx}`}
+                        />
+                      ) : null;
+                    })()}
                     <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
                       {sanitizeMarkdownMath(msg.content)}
                     </ReactMarkdown>
@@ -2018,39 +2061,21 @@ export default function LectureScribeNotebook({
               })}
 
               {aiSending && (
-                <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, color: '#9aa0a6', fontSize: '0.76rem' }}>
-                    <CircularProgress size={14} sx={{ color: '#8ab4f8' }} />
-                    <span>{isAgentStreaming ? 'Executing & verifying steps in live kernel…' : 'Thinking with notebook context…'}</span>
-                  </Box>
-                  {isAgentStreaming && agentSteps.length > 0 && (
-                    <Box
-                      data-testid="notebook-agent-step-trace"
-                      sx={{ p: 1, borderRadius: '10px', bgcolor: '#18191b', border: '1px solid #3c4043', fontSize: '0.73rem' }}
-                    >
-                      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: isTraceExpanded ? 0.5 : 0 }}>
-                        <Typography variant="caption" sx={{ fontWeight: 700, color: '#8ab4f8', fontSize: '0.71rem' }}>
-                          Live Execution Trace ({agentSteps.length})
-                        </Typography>
-                        <IconButton
-                          size="small"
-                          aria-label={isTraceExpanded ? 'Collapse execution trace' : 'Expand execution trace'}
-                          onClick={() => setIsTraceExpanded((p) => !p)}
-                          sx={{ p: 0.2, color: '#9aa0a6' }}
-                        >
-                          {isTraceExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                        </IconButton>
-                      </Box>
-                      {isTraceExpanded &&
-                        agentSteps.map((st) => (
-                          <Box key={st.id} sx={{ py: 0.3, color: st.status === 'warning' ? '#fbbf24' : '#e2e8f0' }}>
-                            <strong>{st.status === 'done' ? '✓' : st.status === 'warning' ? '⚠' : '•'} {st.label}</strong>
-                            {st.detail ? <span style={{ color: '#9aa0a6' }}> — {st.detail}</span> : null}
-                          </Box>
-                        ))}
-                    </Box>
-                  )}
-                </Box>
+                <ThinkingStepsTrace
+                  steps={
+                    isAgentStreaming
+                      ? (agentSteps.length > 0
+                          ? agentSteps
+                          : [{ id: 'init', label: 'Executing & verifying steps in live kernel…', status: 'running' }])
+                      : (notebookThinkingSteps.length > 0
+                          ? notebookThinkingSteps
+                          : [{ id: 'init', label: 'Thinking with notebook context…', status: 'running' }])
+                  }
+                  isStreaming
+                  variant="dark"
+                  onCancel={isAgentStreaming ? cancelAgentRun : cancelNotebookChatStream}
+                  testId={isAgentStreaming ? 'notebook-agent-step-trace' : 'notebook-live-thinking-steps'}
+                />
               )}
               <div ref={aiChatBottomRef} />
             </Box>

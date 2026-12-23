@@ -64,10 +64,12 @@ import StudioWorkspaceFilesBar from './StudioWorkspaceFilesBar';
 import NotebookStyleCheckModal from './NotebookStyleCheckModal';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
 import ChatMessageActionsBar from '../common/ChatMessageActionsBar';
+import ThinkingStepsTrace from '../common/ThinkingStepsTrace';
 import { getAuthHeaders, isSafeExternalUrl } from '../../utils/authHeaders';
 import { useNotebookChromeStore } from '../../store/notebookChromeStore';
 import { useFullPageWorkspaceHeight } from '../../hooks/useFullPageWorkspaceHeight';
 import { useNotebookStyleCheck } from '../../hooks/useNotebookStyleCheck';
+import { useCopilotChatStream } from '../../hooks/useCopilotChatStream';
 import { downloadAuthenticatedUrl } from '../../hooks/useWorkspaceFilePreview';
 
 export default function AssignmentStudio({
@@ -157,6 +159,11 @@ export default function AssignmentStudio({
     runNaturalizeCell,
     runFixAll
   } = useNotebookStyleCheck({ courseSlug, sessionId });
+  const {
+    liveSteps: studioThinkingSteps,
+    streamTurn: streamStudioChatTurn,
+    cancelStream: cancelStudioChatStream
+  } = useCopilotChatStream();
   const [isExecutingApproved, setIsExecutingApproved] = useState(false);
   const [pdfDownloadUrl, setPdfDownloadUrl] = useState(null);
   const [ipynbDownloadUrl, setIpynbDownloadUrl] = useState(null);
@@ -599,47 +606,56 @@ export default function AssignmentStudio({
 
     const t0 = performance.now();
     try {
-      const res = await fetch(`${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/chat`, {
-        method: 'POST',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
+      const baseChatUrl = `${API_BASE}/api/course/${encodeURIComponent(courseSlug)}/assignments/studio/${encodeURIComponent(sessionId)}/chat`;
+      const { data: streamData, steps: completedSteps } = await streamStudioChatTurn({
+        streamUrl: `${baseChatUrl}/stream`,
+        fallbackUrl: baseChatUrl,
+        body: {
           message: textToSend,
           model_name: selectedModel || undefined,
           action: action || undefined,
           rewind_to_index: rewindToIndex !== null ? rewindToIndex : undefined
-        })
+        },
+        initialStep: {
+          id: 'init',
+          label: 'Gathering course context…',
+          status: 'running',
+          detail: 'Co-Pilot is researching course materials and formulating response…'
+        },
+        errorPrefix: 'Co-pilot reply failed'
       });
 
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || 'Co-pilot reply failed.');
-      }
-
-      const data = await res.json();
+      const data = streamData || {};
       const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
+      const attachSteps = (msg) => (
+        msg && msg.role === 'assistant' && !msg.thinking_steps && completedSteps.length > 0
+          ? { ...msg, thinking_steps: completedSteps }
+          : msg
+      );
       if (rewindToIndex !== null && Array.isArray(data.chat_history)) {
-        const historyWithTime = data.chat_history.map((m, i, arr) =>
-          i === arr.length - 1 && m.role === 'assistant' && !m.response_time_ms
-            ? { ...m, response_time_ms: elapsedMs }
-            : m
-        );
+        const historyWithTime = data.chat_history.map((m, i, arr) => {
+          if (i !== arr.length - 1 || m.role !== 'assistant') return m;
+          const withSteps = attachSteps(m);
+          return !withSteps.response_time_ms ? { ...withSteps, response_time_ms: elapsedMs } : withSteps;
+        });
         setChatHistory(historyWithTime);
       } else if (data.assistant_message) {
         const finalizedUserMsg = data.user_message || optimisticMessage;
-        const finalizedAiMsg = data.assistant_message.response_time_ms
-          ? data.assistant_message
-          : { ...data.assistant_message, response_time_ms: elapsedMs };
+        const withSteps = attachSteps(data.assistant_message);
+        const finalizedAiMsg = withSteps.response_time_ms
+          ? withSteps
+          : { ...withSteps, response_time_ms: elapsedMs };
         setChatHistory((prev) => [
           ...prev.filter((m) => m !== optimisticMessage),
           finalizedUserMsg,
           finalizedAiMsg
         ]);
       } else if (Array.isArray(data.chat_history)) {
-        const historyWithTime = data.chat_history.map((m, i, arr) =>
-          i === arr.length - 1 && m.role === 'assistant' && !m.response_time_ms
-            ? { ...m, response_time_ms: elapsedMs }
-            : m
-        );
+        const historyWithTime = data.chat_history.map((m, i, arr) => {
+          if (i !== arr.length - 1 || m.role !== 'assistant') return m;
+          const withSteps = attachSteps(m);
+          return !withSteps.response_time_ms ? { ...withSteps, response_time_ms: elapsedMs } : withSteps;
+        });
         setChatHistory(historyWithTime);
       }
       if (data.draft_markdown) {
@@ -668,14 +684,16 @@ export default function AssignmentStudio({
       }
       if (onAssignmentUpdated) onAssignmentUpdated();
     } catch (err) {
-      console.error('Studio chat turn error:', err);
       if (rewindToIndex !== null) {
         setChatHistory(prevHistorySnapshot);
       } else {
         setChatHistory((prev) => prev.filter((m) => m !== optimisticMessage));
       }
       if (!customText) setMessageInput(textToSend);
-      setErrorMsg(err.message || 'Co-pilot communication error.');
+      if (err?.name !== 'AbortError') {
+        console.error('Studio chat turn error:', err);
+        setErrorMsg(err.message || 'Co-pilot communication error.');
+      }
     } finally {
       sendingMessageRef.current = false;
       setSendingMessage(false);
@@ -1792,6 +1810,15 @@ export default function AssignmentStudio({
                       )
                     ) : (
                       <Box sx={{ '& p': { m: 0, mb: 1 }, '& p:last-child': { mb: 0 }, '& ul, & ol': { pl: 2, m: 0 } }}>
+                        {Array.isArray(msg.thinking_steps) && msg.thinking_steps.length > 0 && (
+                          <ThinkingStepsTrace
+                            steps={msg.thinking_steps}
+                            totalDurationMs={msg.response_time_ms || msg.responseTimeMs}
+                            variant="light"
+                            palette={palette}
+                            testId={`studio-thinking-steps-${idx}`}
+                          />
+                        )}
                         <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
                           {msg.content}
                         </ReactMarkdown>
@@ -1819,11 +1846,23 @@ export default function AssignmentStudio({
             })}
 
             {sendingMessage && (
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, p: 1.5 }}>
-                <CircularProgress size={16} />
-                <Typography variant="caption" sx={{ color: palette.textSecondary }}>
-                  Co-Pilot is researching course materials and formulating response...
-                </Typography>
+              <Box sx={{ maxWidth: '90%' }}>
+                <ThinkingStepsTrace
+                  steps={
+                    studioThinkingSteps.length > 0
+                      ? studioThinkingSteps
+                      : [{
+                          id: 'init',
+                          label: 'Researching course materials & formulating response…',
+                          status: 'running'
+                        }]
+                  }
+                  isStreaming
+                  variant="light"
+                  palette={palette}
+                  onCancel={cancelStudioChatStream}
+                  testId="studio-live-thinking-steps"
+                />
               </Box>
             )}
 

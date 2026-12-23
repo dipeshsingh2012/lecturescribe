@@ -11,6 +11,7 @@ import {
 } from '@mui/material';
 import { FileText, Plus, Trash2 } from 'lucide-react';
 import { formatRelativeTime } from '../../utils/formatters';
+import { filterCourseNotes } from '../../utils/resourceSearch';
 import MathRenderer from '../common/MathRenderer';
 
 export default function CourseNotesTab({
@@ -19,9 +20,13 @@ export default function CourseNotesTab({
   onCreateNewNote,
   onOpenNote,
   onDeleteNote,
+  searchQuery = '',
+  onClearSearch = null,
   googleUser,
   currentTheme
 }) {
+  const activeQuery = String(searchQuery || '').trim();
+  const visibleNotes = filterCourseNotes(courseNotes, activeQuery);
   return (
     <Box
       data-testid="course-notes-tab"
@@ -50,7 +55,7 @@ export default function CourseNotesTab({
             My Notes & Scratchpads
           </Typography>
           <Chip
-            label={courseNotes.length}
+            label={activeQuery ? `${visibleNotes.length} / ${courseNotes.length}` : courseNotes.length}
             size="small"
             sx={{
               height: 20,
@@ -129,9 +134,29 @@ export default function CourseNotesTab({
             </Button>
           )}
         </Paper>
+      ) : visibleNotes.length === 0 && activeQuery ? (
+        <Paper
+          elevation={0}
+          sx={{
+            p: 3.5,
+            textAlign: 'center',
+            bgcolor: currentTheme.palette.cardBg,
+            border: `1px dashed ${currentTheme.palette.cardBorder}`,
+            borderRadius: 3
+          }}
+        >
+          <Typography variant="subtitle2" sx={{ color: currentTheme.palette.textPrimary, fontWeight: 700, mb: 0.5 }}>
+            No notes match &ldquo;{activeQuery}&rdquo;
+          </Typography>
+          {typeof onClearSearch === 'function' && (
+            <Button size="small" onClick={onClearSearch} sx={{ mt: 1, textTransform: 'none', fontWeight: 700 }}>
+              Clear search
+            </Button>
+          )}
+        </Paper>
       ) : (
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr', md: '1fr 1fr 1fr' }, gap: 2 }}>
-          {courseNotes.map((note) => (
+          {visibleNotes.map((note) => (
             <Paper
               key={note.note_id}
               elevation={0}

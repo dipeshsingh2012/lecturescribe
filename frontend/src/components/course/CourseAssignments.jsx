@@ -54,6 +54,7 @@ import { getUserDisplayName } from '../../utils/formatters';
 import AssignmentStudio from './AssignmentStudio';
 import LectureScribeNotebook from './LectureScribeNotebook';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
+import { filterCourseAssignments, isNotebookAssignment } from '../../utils/resourceSearch';
 
 export default function CourseAssignments({
   courseName = 'Active Course',
@@ -70,12 +71,15 @@ export default function CourseAssignments({
   onRegenerateAssignment,
   onDeleteAssignment,
   onRefreshAssignments,
+  searchQuery = '',
+  onClearSearch = null,
   currentTheme,
   isTutor = false,
   userEmail = '',
   userName = '',
   resetSignal = 0
 }) {
+  const [assignmentTypeFilter, setAssignmentTypeFilter] = useState('all'); // 'all' | 'notebook' | 'studio'
   const [expandedDetails, setExpandedDetails] = useState({});
   const [pendingDatasetFiles, setPendingDatasetFiles] = useState({});
   const [uploadingDataset, setUploadingDataset] = useState({});
@@ -572,6 +576,12 @@ export default function CourseAssignments({
     );
   }
 
+  const activeQuery = String(searchQuery || '').trim();
+  const notebookCount = assignments.filter(isNotebookAssignment).length;
+  const studioCount = assignments.length - notebookCount;
+  const visibleAssignments = filterCourseAssignments(assignments, activeQuery, assignmentTypeFilter);
+  const isFiltered = Boolean(activeQuery || assignmentTypeFilter !== 'all');
+
   return (
     <Box sx={{ width: '100%', maxWidth: 1100, mx: 'auto', pb: 8 }}>
       {/* HEADER BANNER */}
@@ -670,11 +680,39 @@ export default function CourseAssignments({
       )}
 
       {/* ASSIGNMENTS LIST */}
-      <Box sx={{ mb: 2, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+      <Box sx={{ mb: 2, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
         <Typography variant="h6" sx={{ fontWeight: 800, color: palette.textPrimary, display: 'flex', alignItems: 'center', gap: 1 }}>
           <FileCode size={20} color="#3b82f6" />
-          Assignment Solutions ({assignments.length})
+          Assignment Solutions ({isFiltered ? `${visibleAssignments.length} / ${assignments.length}` : assignments.length})
         </Typography>
+        {assignments.length > 0 && (
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+            {[
+              { id: 'all', label: `All (${assignments.length})` },
+              { id: 'notebook', label: `Notebooks (${notebookCount})` },
+              { id: 'studio', label: `Studio (${studioCount})` }
+            ].map((opt) => (
+              <Chip
+                key={opt.id}
+                size="small"
+                label={opt.label}
+                onClick={() => setAssignmentTypeFilter(opt.id)}
+                variant={assignmentTypeFilter === opt.id ? 'filled' : 'outlined'}
+                sx={{
+                  fontWeight: 700,
+                  fontSize: '0.72rem',
+                  cursor: 'pointer',
+                  bgcolor: assignmentTypeFilter === opt.id ? palette.primary : 'transparent',
+                  color: assignmentTypeFilter === opt.id ? '#ffffff' : palette.textSecondary,
+                  borderColor: assignmentTypeFilter === opt.id ? palette.primary : palette.cardBorder,
+                  '&:hover': {
+                    bgcolor: assignmentTypeFilter === opt.id ? palette.primary : 'rgba(59, 130, 246, 0.08)'
+                  }
+                }}
+              />
+            ))}
+          </Box>
+        )}
       </Box>
 
       {loading && assignments.length === 0 ? (
@@ -738,9 +776,35 @@ export default function CourseAssignments({
             </Button>
           </Box>
         </Paper>
+      ) : visibleAssignments.length === 0 ? (
+        <Paper
+          elevation={0}
+          sx={{
+            textAlign: 'center',
+            py: 5,
+            px: 3,
+            borderRadius: 3,
+            border: `1px dashed ${palette.cardBorder}`,
+            bgcolor: palette.cardBg
+          }}
+        >
+          <Typography variant="subtitle2" sx={{ fontWeight: 700, color: palette.textPrimary, mb: 0.5 }}>
+            No matching assignments or notebooks{activeQuery ? ` for "${activeQuery}"` : ''}
+          </Typography>
+          <Button
+            size="small"
+            onClick={() => {
+              setAssignmentTypeFilter('all');
+              if (typeof onClearSearch === 'function') onClearSearch();
+            }}
+            sx={{ mt: 1, textTransform: 'none', fontWeight: 700 }}
+          >
+            Clear filters
+          </Button>
+        </Paper>
       ) : (
         <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
-          {assignments.map((asgn) => {
+          {visibleAssignments.map((asgn) => {
             const isAwaitingApproval = asgn.status === 'awaiting_approval';
             const isProcessing = asgn.status === 'pending' || asgn.status === 'processing' || asgn.status === 'generating';
             const isNeedsInput = asgn.status === 'needs_input';

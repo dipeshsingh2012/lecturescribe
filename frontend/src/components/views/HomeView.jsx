@@ -477,8 +477,14 @@ export default function HomeView({
           size="small"
           placeholder={
             selectedCourse
-              ? (isTutor ? `Search lectures or add video URL or ID to this course (${activeCourseData?.course_name || selectedCourse})...` : "Search lectures in this course...")
-              : "Search courses or lectures..."
+              ? ((courseViewTab === 'resources' || courseViewTab === 'library')
+                  ? 'Search slides, readings & links in this course...'
+                  : courseViewTab === 'assignments'
+                    ? 'Search assignments & notebooks in this course...'
+                    : courseViewTab === 'notes'
+                      ? 'Search notes in this course...'
+                      : (isTutor ? `Search lectures or add video URL or ID to this course (${activeCourseData?.course_name || selectedCourse})...` : 'Search lectures in this course...'))
+              : 'Search courses or lectures...'
           }
           value={omnibarValue}
           onChange={handleOmnibarChange}
@@ -1185,6 +1191,8 @@ export default function HomeView({
           onCreateNewNote={onCreateNewNote}
           onOpenNote={onOpenNote}
           onDeleteNote={onDeleteNote}
+          searchQuery={librarySearch}
+          onClearSearch={handleClearOmnibar}
           currentTheme={currentTheme}
         />
       ) : courseViewTab === 'assignments' ? (
@@ -1204,6 +1212,8 @@ export default function HomeView({
           onRegenerateAssignment={courseAssignments.regenerateAssignment}
           onDeleteAssignment={courseAssignments.deleteAssignment}
           onRefreshAssignments={courseAssignments.fetchAssignments}
+          searchQuery={librarySearch}
+          onClearSearch={handleClearOmnibar}
           currentTheme={currentTheme}
           isTutor={isTutor}
           userEmail={googleUser?.email || ''}
@@ -1218,6 +1228,8 @@ export default function HomeView({
           onCreateNewNote={onCreateNewNote}
           onOpenNote={onOpenNote}
           onDeleteNote={onDeleteNote}
+          searchQuery={librarySearch}
+          onClearSearch={handleClearOmnibar}
           googleUser={googleUser}
           currentTheme={currentTheme}
         />

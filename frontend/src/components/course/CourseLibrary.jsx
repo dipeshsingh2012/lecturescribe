@@ -59,6 +59,7 @@ import ResearchLiteratureModal from '../modals/ResearchLiteratureModal';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
 import MathRenderer from '../common/MathRenderer';
 import useResourceRename from '../../hooks/useResourceRename';
+import { filterCourseResources, filterCourseReadings } from '../../utils/resourceSearch';
 
 const DEFAULT_SECTION_ORDER = ['slides', 'books', 'links'];
 
@@ -87,6 +88,8 @@ export default function CourseLibrary({
   handleDeleteResource,
   handleRenameResource,
   openPreviewModal,
+  searchQuery = '',
+  onClearSearch = null,
   currentTheme
 }) {
   const {
@@ -281,10 +284,18 @@ export default function CourseLibrary({
     }
   };
 
+  const lectureTitleByVideoId = new Map(
+    (userLibrary || []).map((l) => [l?.video_id, l?.video_title || '']).filter(([k]) => Boolean(k))
+  );
+  const activeResourceSearch = String(searchQuery || '').trim();
+  const visibleResources = filterCourseResources(courseResources, activeResourceSearch, lectureTitleByVideoId);
+  const searchedReadings = filterCourseReadings(courseReadings, activeResourceSearch);
+  const effectiveLinkSearch = linkSearchQuery.trim() ? linkSearchQuery : activeResourceSearch;
+
   const linkCategoryCounts = countLinksByCategory(mentionedLinks);
   const groupedMentionedLinks = filterAndGroupLinks(mentionedLinks, {
     categoryFilter: linkCategoryFilter,
-    searchQuery: linkSearchQuery,
+    searchQuery: effectiveLinkSearch,
     groupBy: linkGroupBy
   });
   const totalVisibleLinks = groupedMentionedLinks.reduce((sum, g) => sum + g.items.length, 0);
@@ -362,13 +373,13 @@ export default function CourseLibrary({
     return rt === 'journal' || rt === 'paper' || cat.includes('journal') || cat.includes('paper');
   };
 
-  const filteredReadings = courseReadings.filter((item) => {
+  const filteredReadings = searchedReadings.filter((item) => {
     if (readingFilter === 'journals') return isJournalReading(item);
     if (readingFilter === 'books') return !isJournalReading(item);
     return true;
   });
-  const journalReadingsCount = courseReadings.filter(isJournalReading).length;
-  const bookReadingsCount = courseReadings.length - journalReadingsCount;
+  const journalReadingsCount = searchedReadings.filter(isJournalReading).length;
+  const bookReadingsCount = searchedReadings.length - journalReadingsCount;
 
   const getReadingCategoryBadge = (cat, readingType = '') => {
     const c = (cat || 'recommended').toLowerCase();
@@ -542,9 +553,29 @@ export default function CourseLibrary({
               </Button>
             )}
           </Paper>
+        ) : visibleResources.length === 0 && activeResourceSearch ? (
+          <Paper
+            elevation={0}
+            sx={{
+              p: 3.5,
+              textAlign: 'center',
+              bgcolor: currentTheme.palette.cardBg,
+              border: `1px dashed ${currentTheme.palette.cardBorder}`,
+              borderRadius: 3
+            }}
+          >
+            <Typography variant="subtitle2" sx={{ color: currentTheme.palette.textPrimary, fontWeight: 700, mb: 0.5 }}>
+              No slides or files match &ldquo;{activeResourceSearch}&rdquo;
+            </Typography>
+            {typeof onClearSearch === 'function' && (
+              <Button size="small" onClick={onClearSearch} sx={{ mt: 1, textTransform: 'none', fontWeight: 700 }}>
+                Clear search
+              </Button>
+            )}
+          </Paper>
         ) : (
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
-            {courseResources.map((res) => {
+            {visibleResources.map((res) => {
               const badge = getFileTypeBadge(res.file_type, res.filename);
               const isOwner = googleUser?.email && res.user_email?.toLowerCase() === googleUser.email.toLowerCase();
               const associatedLecture = res.video_id

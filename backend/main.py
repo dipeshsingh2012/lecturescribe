@@ -8695,6 +8695,125 @@ class ColabStyleFixRequest(BaseModel):
     model_name: Optional[str] = Field(default=None, max_length=120)
 
 
+class NotebookSecondOpinionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cells: List[Dict[str, Any]] = Field(default_factory=list, max_length=200)
+    fresh_kernel_rerun: bool = Field(default=False)
+    reviewer_model: Optional[str] = Field(default=None, max_length=120)
+    author_model: Optional[str] = Field(default=None, max_length=120)
+    focus_notes: Optional[str] = Field(default=None, max_length=2000)
+
+
+class CreateNotebookRevisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cells: List[Dict[str, Any]] = Field(default_factory=list, max_length=200)
+    label: Optional[str] = Field(default="Manual Checkpoint", max_length=160)
+    source: str = Field(default="manual", pattern="^(manual|agent_auto|pre_restore)$")
+
+
+class RestoreNotebookRevisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    current_cells: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=200)
+
+
+@app.get("/api/course/{course_name}/assignments/studio/{session_id}/notebook/revisions")
+def notebook_revisions_list_endpoint(
+    course_name: str,
+    session_id: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """List persisted versioned notebook revisions for a studio session."""
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    clean_sid = session_id.strip()
+    _require_studio_session_access(clean_course, clean_sid, current_user)
+    revisions = db_manager.get_notebook_revisions(clean_sid)
+    return {"revisions": revisions, "total_revisions": len(revisions)}
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/revisions")
+def notebook_revisions_create_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: CreateNotebookRevisionRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Save a manual or automatic notebook revision checkpoint."""
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    clean_sid = session_id.strip()
+    _require_studio_session_access(clean_course, clean_sid, current_user)
+    rev, revisions = db_manager.append_notebook_revision(
+        assignment_id=clean_sid,
+        cells=payload.cells,
+        label=payload.label or "Manual Checkpoint",
+        source=payload.source,
+    )
+    return {"revision": rev, "revisions": revisions, "total_revisions": len(revisions)}
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/revisions/{revision_id}/restore")
+def notebook_revisions_restore_endpoint(
+    course_name: str,
+    session_id: str,
+    revision_id: str,
+    payload: RestoreNotebookRevisionRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Restore a persisted notebook revision after auto-saving a pre-restore safety checkpoint."""
+    from backend.notebook_agent_service import restore_notebook_revision
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    clean_sid = session_id.strip()
+    _require_studio_session_access(clean_course, clean_sid, current_user)
+    try:
+        return restore_notebook_revision(
+            session_id=clean_sid,
+            revision_id=revision_id.strip(),
+            current_cells=payload.current_cells,
+        )
+    except KeyError as ke:
+        raise HTTPException(status_code=404, detail=str(ke))
+
+
+@app.get("/api/course/{course_name}/assignments/studio/{session_id}/notebook/second-opinion/history")
+def notebook_second_opinion_history_endpoint(
+    course_name: str,
+    session_id: str,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Fetch persisted versioned Second Opinion audit history for a notebook studio session."""
+    from backend.notebook_second_opinion_service import get_notebook_second_opinion_history
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    clean_sid = session_id.strip()
+    _require_studio_session_access(clean_course, clean_sid, current_user)
+    return get_notebook_second_opinion_history(clean_sid)
+
+
+@app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/second-opinion/stream")
+def notebook_second_opinion_stream_endpoint(
+    course_name: str,
+    session_id: str,
+    payload: NotebookSecondOpinionRequest,
+    current_user: Dict[str, Any] = Depends(_get_current_user),
+):
+    """Stream an independent cross-model Second Opinion audit (with optional clean-room kernel re-run)."""
+    from backend.notebook_second_opinion_service import stream_notebook_second_opinion
+    clean_course = db_manager.resolve_course_canonical_name(course_name.strip())
+    clean_sid = session_id.strip()
+    _require_studio_session_access(clean_course, clean_sid, current_user)
+    return StreamingResponse(
+        stream_notebook_second_opinion(
+            session_id=clean_sid,
+            course_name=clean_course,
+            cells=payload.cells,
+            fresh_kernel_rerun=payload.fresh_kernel_rerun,
+            reviewer_model=payload.reviewer_model,
+            author_model=payload.author_model,
+            focus_notes=payload.focus_notes,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.post("/api/course/{course_name}/assignments/studio/{session_id}/notebook/style-check")
 def colab_style_check_endpoint(
     course_name: str,

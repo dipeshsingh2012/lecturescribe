@@ -33,6 +33,8 @@ import {
   Upload,
   Sparkles,
   ShieldCheck,
+  Scale,
+  History,
   Send,
   X,
   ChevronDown,
@@ -45,17 +47,25 @@ import rehypeKatex from 'rehype-katex';
 import { API_BASE } from '../../utils/constants';
 import { normalizeCourseSlug } from '../../utils/routing';
 import { downloadDraftAsIpynb, downloadIpynbObject } from '../../utils/notebookUtils';
+import { computeNotebookCellDiff } from '../../utils/notebookDiff';
 import ColabNotebookEditor from './ColabNotebookEditor';
 import ColabResourceMonitor from './ColabResourceMonitor';
 import InlineCellDiffView from './InlineCellDiffView';
 import NotebookReportModal from './NotebookReportModal';
 import NotebookStyleCheckModal from './NotebookStyleCheckModal';
+import NotebookSecondOpinionModal from './NotebookSecondOpinionModal';
+import NotebookRevisionsModal from './NotebookRevisionsModal';
 import ResponseTimeBadge from '../common/ResponseTimeBadge';
 import ThinkingStepsTrace from '../common/ThinkingStepsTrace';
 import { getAuthHeaders } from '../../utils/authHeaders';
 import { sanitizeMarkdownMath } from '../common/MarkdownWithTimestamps';
 import { useNotebookAgentStream } from '../../hooks/useNotebookAgentStream';
 import { useNotebookStyleCheck } from '../../hooks/useNotebookStyleCheck';
+import {
+  useNotebookSecondOpinion,
+  buildSecondOpinionFixPrompt
+} from '../../hooks/useNotebookSecondOpinion';
+import { useNotebookRevisions } from '../../hooks/useNotebookRevisions';
 import { useCopilotChatStream } from '../../hooks/useCopilotChatStream';
 import { useKernelResources } from '../../hooks/useKernelResources';
 import { usePromptEnhancer } from '../../hooks/usePromptEnhancer';
@@ -104,6 +114,10 @@ export default function LectureScribeNotebook({
   const [exportingPdf, setExportingPdf] = useState(false);
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [styleModalOpen, setStyleModalOpen] = useState(false);
+  const [secondOpinionOpen, setSecondOpinionOpen] = useState(false);
+  const [revisionsOpen, setRevisionsOpen] = useState(false);
+  const [pendingDiffState, setPendingDiffState] = useState(null);
+  const preAgentCellsRef = useRef(null);
   const styleSnapshotRef = useRef(null);
   const [canRevertStyleFix, setCanRevertStyleFix] = useState(false);
   const [generatingReport, setGeneratingReport] = useState(false);
@@ -151,6 +165,132 @@ export default function LectureScribeNotebook({
     runNaturalizeCell,
     runFixAll
   } = useNotebookStyleCheck({ courseSlug, sessionId });
+
+  const {
+    loading: secondOpinionLoading,
+    steps: secondOpinionSteps,
+    history: secondOpinionHistory,
+    selectedVersion: secondOpinionVersion,
+    selectVersion: setSecondOpinionVersion,
+    loadHistory: loadSecondOpinionHistory,
+    report: secondOpinionReport,
+    error: secondOpinionError,
+    runSecondOpinion,
+    stopSecondOpinion
+  } = useNotebookSecondOpinion({
+    courseSlug,
+    sessionId,
+    onNotebookUpdate: (nbObj, syncedMd) => {
+      if (nbObj) setNotebookJson(nbObj);
+      if (typeof syncedMd === 'string') setDraftMarkdown(syncedMd);
+    }
+  });
+
+  const handleOpenSecondOpinion = () => {
+    setSecondOpinionOpen(true);
+    loadSecondOpinionHistory();
+  };
+
+  const {
+    revisions: notebookRevisions,
+    loading: revisionsLoading,
+    saving: revisionsSaving,
+    restoringId: restoringRevisionId,
+    error: revisionsError,
+    loadRevisions: loadNotebookRevisions,
+    saveCheckpoint: saveNotebookCheckpoint,
+    restoreRevision: restoreNotebookRevision
+  } = useNotebookRevisions({
+    courseSlug,
+    sessionId,
+    onRestored: (nbObj, syncedMd, restoredRev) => {
+      if (nbObj) setNotebookJson(nbObj);
+      if (typeof syncedMd === 'string') setDraftMarkdown(syncedMd);
+      setPendingDiffState(null);
+      setRevisionsOpen(false);
+      setStatusNotice(`Restored notebook to v${restoredRev?.version ?? '?'} (${restoredRev?.label || 'Checkpoint'}).`);
+    }
+  });
+
+  const handleOpenRevisions = () => {
+    setRevisionsOpen(true);
+    loadNotebookRevisions();
+  };
+
+  const handleRunSecondOpinion = ({ freshKernelRerun = false, reviewerModel = null, focusNotes = '' } = {}) => {
+    runSecondOpinion({
+      cells: editorRef.current?.getCells() || [],
+      freshKernelRerun,
+      reviewerModel,
+      authorModel: selectedModel || null,
+      focusNotes
+    });
+  };
+
+  const handleFixSecondOpinionIssues = (issuesToFix) => {
+    const prompt = buildSecondOpinionFixPrompt(secondOpinionReport, issuesToFix);
+    setSecondOpinionOpen(false);
+    setAiOpen(true);
+    handleSendAiPrompt(prompt);
+  };
+
+  const recalcPendingDiff = (nextMap, nextRemoved, showDiffs = true) => {
+    const entries = Object.values(nextMap);
+    const addedCount = entries.filter((e) => e.status === 'added').length;
+    const modifiedCount = entries.filter((e) => e.status === 'modified').length;
+    const removedCount = nextRemoved.length;
+    if (addedCount === 0 && modifiedCount === 0 && removedCount === 0) return null;
+    const totalAddedLines = entries.reduce((sum, e) => sum + (e.addedLines || 0), 0);
+    const totalRemovedLines =
+      entries.reduce((sum, e) => sum + (e.removedLines || 0), 0) +
+      nextRemoved.reduce((sum, r) => sum + (r.removedLines || 0), 0);
+    return {
+      cellChangesById: nextMap,
+      removedCells: nextRemoved,
+      showDiffs,
+      summary: { addedCount, modifiedCount, removedCount, totalAddedLines, totalRemovedLines, hasChanges: true }
+    };
+  };
+
+  const handleKeepAllDiffs = () => setPendingDiffState(null);
+
+  const handleRevertAllDiffs = () => {
+    if (Array.isArray(preAgentCellsRef.current)) {
+      editorRef.current?.replaceAllCells?.(preAgentCellsRef.current);
+    }
+    setPendingDiffState(null);
+  };
+
+  const handleKeepCellDiff = (cellId) => {
+    setPendingDiffState((prev) => {
+      if (!prev) return null;
+      const nextMap = { ...prev.cellChangesById };
+      delete nextMap[cellId];
+      return recalcPendingDiff(nextMap, prev.removedCells || [], prev.showDiffs);
+    });
+  };
+
+  const handleRevertCellDiff = (cellId, cellDiff) => {
+    const currentCells = editorRef.current?.getCells() || [];
+    const nextCells = cellDiff?.status === 'added'
+      ? currentCells.filter((c) => c.id !== cellId)
+      : currentCells.map((c) => (c.id === cellId ? { ...c, source: cellDiff?.oldSource ?? c.source } : c));
+    editorRef.current?.replaceAllCells?.(nextCells);
+    handleKeepCellDiff(cellId);
+  };
+
+  const handleRestoreRemovedCell = (rem) => {
+    const currentCells = editorRef.current?.getCells() || [];
+    const insertAt = Math.min(Math.max(0, rem.originalIndex || 0), currentCells.length);
+    const nextCells = [...currentCells];
+    nextCells.splice(insertAt, 0, rem.cell);
+    editorRef.current?.replaceAllCells?.(nextCells);
+    setPendingDiffState((prev) => {
+      if (!prev) return null;
+      const nextRemoved = (prev.removedCells || []).filter((r) => r.cellId !== rem.cellId);
+      return recalcPendingDiff(prev.cellChangesById || {}, nextRemoved, prev.showDiffs);
+    });
+  };
 
   const handleOpenStyleCheck = () => {
     setStyleModalOpen(true);
@@ -787,6 +927,7 @@ export default function LectureScribeNotebook({
     try {
       const allCells = editorRef.current?.getCells() || [];
       if (useAgentNow) {
+        preAgentCellsRef.current = allCells.map((c) => ({ ...c }));
         const { donePayload, steps } = await runNotebookAgent({
           message: promptText,
           chatHistory: priorHistory,
@@ -795,6 +936,10 @@ export default function LectureScribeNotebook({
           replaceHistory
         });
         const data = donePayload || {};
+        if (data.notebook_json?.cells) {
+          const computed = computeNotebookCellDiff(preAgentCellsRef.current, data.notebook_json.cells);
+          setPendingDiffState(computed.summary.hasChanges ? { ...computed, showDiffs: true } : null);
+        }
         const elapsedMs = data.response_time_ms ?? Math.max(1, Math.round(performance.now() - t0));
         if (data.pinned_model || data.model_used) {
           setSelectedModel((prev) => prev || data.pinned_model || data.model_used);
@@ -1225,8 +1370,48 @@ export default function LectureScribeNotebook({
           </Box>
         </Box>
 
-        {/* Right Header Controls: Download PDF + Download .ipynb + AI Toggle */}
+        {/* Right Header Controls: History + Second Opinion + Download PDF + Download .ipynb + AI Toggle */}
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+          <Button
+            variant="outlined"
+            size="small"
+            disabled={loading || !sessionId}
+            onClick={handleOpenRevisions}
+            startIcon={<History size={14} />}
+            aria-label="Revision History"
+            sx={{
+              textTransform: 'none',
+              fontWeight: 600,
+              fontSize: '0.75rem',
+              color: '#e8eaed',
+              borderColor: '#5f6368',
+              borderRadius: '18px',
+              px: 1.4,
+              '&:hover': { bgcolor: '#2d2f31', borderColor: '#9aa0a6' }
+            }}
+          >
+            History
+          </Button>
+          <Button
+            variant="outlined"
+            size="small"
+            disabled={loading || !sessionId}
+            onClick={handleOpenSecondOpinion}
+            startIcon={<Scale size={14} />}
+            aria-label="Second Opinion"
+            sx={{
+              textTransform: 'none',
+              fontWeight: 600,
+              fontSize: '0.75rem',
+              color: '#8ab4f8',
+              borderColor: '#5f6368',
+              borderRadius: '18px',
+              px: 1.5,
+              '&:hover': { bgcolor: '#2d2f31', borderColor: '#8ab4f8' }
+            }}
+          >
+            Second Opinion
+          </Button>
           <Button
             variant="outlined"
             size="small"
@@ -1604,6 +1789,20 @@ export default function LectureScribeNotebook({
               sessionId={sessionId}
               title={title}
               draftMarkdown={draftMarkdown}
+              pendingDiff={
+                pendingDiffState
+                  ? {
+                      ...pendingDiffState,
+                      onToggleShowDiffs: () =>
+                        setPendingDiffState((prev) => (prev ? { ...prev, showDiffs: !prev.showDiffs } : null)),
+                      onKeepAll: handleKeepAllDiffs,
+                      onRevertAll: handleRevertAllDiffs,
+                      onKeepCell: handleKeepCellDiff,
+                      onRevertCell: handleRevertCellDiff,
+                      onRestoreRemovedCell: handleRestoreRemovedCell
+                    }
+                  : null
+              }
               notebookJson={notebookJson}
               userEmail={userEmail}
               userName={userName}
@@ -1690,7 +1889,7 @@ export default function LectureScribeNotebook({
             {/* Chat Messages / Course-Grounded Welcome */}
             <Box
               ref={aiChatListRef}
-              sx={{ flex: 1, overflowY: 'auto', px: 2, py: 1.5, display: 'flex', flexDirection: 'column', gap: 1.5 }}
+              sx={{ flex: 1, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', px: 2, py: 1.5, display: 'flex', flexDirection: 'column', gap: 1.5 }}
             >
               {aiMessages.length === 0 && (
                 <Box sx={{ my: 'auto', display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: 1.25, py: 4 }}>
@@ -1737,25 +1936,38 @@ export default function LectureScribeNotebook({
               )}
 
               {aiMessages.map((msg, idx) => {
+                const isAgentTurn = Array.isArray(msg.agent_steps) && msg.agent_steps.length > 0;
                 const structuredActions = Array.isArray(msg.actions) && msg.actions.length > 0
                   ? msg.actions
                   : (msg.code
                       ? [{ type: 'insert_code', title: 'Insert Python Cell', content: msg.code }]
-                      : extractPythonBlocks(msg.content).map((c) => ({ type: 'insert_code', title: 'Insert Python Cell', content: c })));
+                      : (!isAgentTurn
+                          ? extractPythonBlocks(msg.content).map((c) => ({ type: 'insert_code', title: 'Insert Python Cell', content: c }))
+                          : []));
                 return (
                   <Box
                     key={idx}
                     sx={{
                       alignSelf: msg.role === 'user' ? 'flex-end' : 'stretch',
+                      flexShrink: 0,
                       maxWidth: msg.role === 'user' ? '88%' : '100%',
+                      minWidth: 0,
+                      overflowX: 'hidden',
+                      overflowWrap: 'anywhere',
+                      wordBreak: 'break-word',
                       bgcolor: msg.role === 'user' ? '#303134' : '#282a2c',
                       color: '#e8eaed',
                       border: '1px solid #3c4043',
                       borderRadius: '12px',
                       p: 1.25,
                       fontSize: '0.8rem',
+                      '& pre': { overflowX: 'auto', maxWidth: '100%', p: 1, borderRadius: 1, bgcolor: '#18191c' },
+                      '& code': { overflowWrap: 'anywhere', wordBreak: 'break-word' },
+                      '& table': { display: 'block', width: '100%', maxWidth: '100%', overflowX: 'auto', borderCollapse: 'collapse', my: 1 },
+                      '& th, & td': { border: '1px solid #3c4043', px: 1, py: 0.5, fontSize: '0.75rem', whiteSpace: 'nowrap' },
+                      '& th': { bgcolor: '#1e1f22', fontWeight: 700 },
                       '& .katex': { color: '#e8eaed', fontSize: '0.94em' },
-                      '& .katex-display': { overflowX: 'auto', overflowY: 'hidden', my: 0.75 }
+                      '& .katex-display': { overflowX: 'auto', overflowY: 'hidden', maxWidth: '100%', my: 0.75 }
                     }}
                   >
                     {msg.role !== 'user' && (msg.response_time_ms || msg.responseTimeMs || msg.model || msg.model_used || msg.request_id) && (
@@ -2319,6 +2531,39 @@ export default function LectureScribeNotebook({
           setStyleModalOpen(false);
           editorRef.current?.runAll?.();
         }}
+      />
+
+      <NotebookSecondOpinionModal
+        open={secondOpinionOpen}
+        loading={secondOpinionLoading}
+        steps={secondOpinionSteps}
+        history={secondOpinionHistory}
+        selectedVersion={secondOpinionVersion}
+        onSelectVersion={setSecondOpinionVersion}
+        report={secondOpinionReport}
+        error={secondOpinionError}
+        authorModel={selectedModel}
+        onClose={() => setSecondOpinionOpen(false)}
+        onRunAudit={handleRunSecondOpinion}
+        onStopAudit={stopSecondOpinion}
+        onJumpToCell={(cellId) => {
+          setSecondOpinionOpen(false);
+          editorRef.current?.scrollToCell?.(cellId);
+        }}
+        onFixIssues={handleFixSecondOpinionIssues}
+      />
+
+      <NotebookRevisionsModal
+        open={revisionsOpen}
+        revisions={notebookRevisions}
+        currentCells={editorRef.current?.getCells() || []}
+        loading={revisionsLoading}
+        saving={revisionsSaving}
+        restoringId={restoringRevisionId}
+        error={revisionsError}
+        onClose={() => setRevisionsOpen(false)}
+        onSaveCheckpoint={(label) => saveNotebookCheckpoint(editorRef.current?.getCells() || [], label)}
+        onRestoreRevision={(revId) => restoreNotebookRevision(revId, editorRef.current?.getCells() || [])}
       />
     </Box>
   );

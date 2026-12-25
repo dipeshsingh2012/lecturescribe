@@ -205,4 +205,97 @@ def test_partition_execution_waves_handles_linear_parallel_and_cycles():
     assert [[g["id"] for g in w] for w in waves] == [["s1"], ["s2", "s3"], ["s4"]]
 
 
+def test_synthesize_grounded_explanations_discards_heading_only_stubs(monkeypatch):
+    monkeypatch.setattr(
+        agent_svc,
+        "_call_studio_llm",
+        lambda **kw: json.dumps({
+            "markdown_cells": [
+                "### Task 2: Group Equality Testing",
+                "## Only Header\n### Subheader",
+                "### Task 2 Results\nKruskal-Wallis H = 24.1, p = 5.8e-6 across groups.",
+            ]
+        }),
+    )
+    cells = agent_svc.synthesize_grounded_explanations(
+        course_name="1.9 Data Science Lab",
+        group={"id": "g2", "title": "Task 2", "needs_written_explanation": True},
+        full_brief="Compare groups.",
+        step_executed_cells=[{"cell_type": "code", "source": ["print(24.1)"], "outputs": []}],
+        model_name="gemini-3-flash-preview",
+        req_id="req_stub_test",
+        used_models=[],
+    )
+    assert len(cells) == 1
+    assert "Kruskal-Wallis H = 24.1" in cells[0]
+
+
+def test_generate_group_scaffolding_retries_with_fast_model_on_truncated_json(monkeypatch):
+    calls = []
+
+    def _fake_llm(**kw):
+        calls.append({"preferred_model": kw.get("preferred_model"), "thinking_budget": kw.get("thinking_budget")})
+        if len(calls) == 1:
+            return '{"cells": [{"cell_type": "code", "source": "import pandas as pd'  # truncated JSON
+        return json.dumps({"cells": [{"cell_type": "code", "source": "import pandas as pd\nprint('ok')"}]})
+
+    monkeypatch.setattr(agent_svc, "_call_studio_llm", _fake_llm)
+    cells = agent_svc.generate_group_scaffolding(
+        course_name="1.9 Data Science Lab",
+        group={"id": "step_1", "title": "Task 1"},
+        full_brief="Load Excel and test normality.",
+        ds_ctx="",
+        course_ctx="",
+        notebook_digest="",
+        model_name="gemini-4-hydrogen",
+        req_id="req_retry_1",
+        used_models=[],
+    )
+    assert len(calls) == 2
+    assert calls[0]["thinking_budget"] == 128
+    assert calls[1]["preferred_model"] is None
+    assert calls[1]["thinking_budget"] == 0
+    assert len(cells) == 1
+    assert "print('ok')" in cells[0]["source"]
+
+
+def test_plan_notebook_agent_turn_retries_fast_when_primary_times_out(monkeypatch):
+    calls = []
+
+    def _fake_llm(**kw):
+        calls.append({"preferred_model": kw.get("preferred_model"), "thinking_budget": kw.get("thinking_budget")})
+        if len(calls) == 1:
+            return ""  # simulated timeout/empty response
+        return json.dumps({
+            "mode": "execute",
+            "clear_existing_cells": False,
+            "restart_kernel": False,
+            "reply": "",
+            "groups": [{"id": "step_1", "title": "Fix Task 2", "goal": "Print full table", "depends_on": []}],
+        })
+
+    monkeypatch.setattr(agent_svc, "_call_studio_llm", _fake_llm)
+    res = agent_svc.plan_notebook_agent_turn(
+        course_name="1.9 Data Science Lab",
+        full_brief="Fix Task 2",
+        latest_message="Fix Task 2",
+        chat_history=[],
+        ds_ctx="",
+        existing_digest="[Cell #0 | id=cell_1 (code)]\nprint(1)",
+        max_steps=4,
+        model_name="gemini-3-flash-preview",
+        req_id="req_plan_retry",
+        used_models=[],
+    )
+    assert len(calls) == 2
+    assert calls[0]["thinking_budget"] == 256
+    assert calls[1]["preferred_model"] is None
+    assert calls[1]["thinking_budget"] == 0
+    assert res["mode"] == "execute"
+    assert res["groups"][0]["title"] == "Fix Task 2"
+
+
+
+
+
 

@@ -116,27 +116,34 @@ def _normalize_existing_cells(raw_cells: Optional[List[Dict[str, Any]]]) -> List
             continue
         ctype = "code" if c.get("cell_type") == "code" else "markdown"
         src = _source_to_str(c.get("source"))
+        cid = str(c.get("id") or (c.get("metadata") or {}).get("id") or "").strip()
         if ctype == "code":
-            cleaned.append({
+            cell_item: Dict[str, Any] = {
                 "cell_type": "code",
                 "execution_count": c.get("execution_count"),
                 "metadata": c.get("metadata") if isinstance(c.get("metadata"), dict) else {},
                 "outputs": c.get("outputs") if isinstance(c.get("outputs"), list) else [],
                 "source": _str_to_source_lines(src),
-            })
+            }
+            if cid:
+                cell_item["id"] = cid
+            cleaned.append(cell_item)
         else:
-            cleaned.append({
+            cell_item = {
                 "cell_type": "markdown",
                 "metadata": c.get("metadata") if isinstance(c.get("metadata"), dict) else {},
                 "source": _str_to_source_lines(src),
-            })
+            }
+            if cid:
+                cell_item["id"] = cid
+            cleaned.append(cell_item)
     if len(cleaned) == 1 and cleaned[0]["cell_type"] == "code" and not _source_to_str(cleaned[0]["source"]).strip():
         return []
     return cleaned
 
 
-def _format_notebook_digest(cells: List[Dict[str, Any]], max_cells: int = 28) -> str:
-    """Summarize current executed notebook state so later steps reuse live variables and outputs."""
+def _format_notebook_digest(cells: List[Dict[str, Any]], max_cells: int = 28, output_max_chars: int = 1800) -> str:
+    """Summarize current executed notebook state with exact UI cell index & cell_id."""
     if not cells:
         return "Notebook is currently empty."
     blocks: List[str] = []
@@ -145,10 +152,12 @@ def _format_notebook_digest(cells: List[Dict[str, Any]], max_cells: int = 28) ->
     for i, cell in enumerate(tail):
         idx = offset + i
         ctype = cell.get("cell_type", "code")
-        src = _source_to_str(cell.get("source"))[:900]
-        block = f"[Cell {idx} ({ctype})]\n{src}"
+        cid = str(cell.get("id") or (cell.get("metadata") or {}).get("id") or "").strip()
+        id_tag = f" | id={cid}" if cid else ""
+        src = _source_to_str(cell.get("source"))[:1100]
+        block = f"[Cell #{idx}{id_tag} ({ctype})]\n{src}"
         if ctype == "code":
-            out = _summarize_cell_outputs(cell.get("outputs"), max_chars=650)
+            out = _summarize_cell_outputs(cell.get("outputs"), max_chars=output_max_chars)
             if out:
                 block += f"\n[Executed Output]\n{out}"
         blocks.append(block)
@@ -268,6 +277,8 @@ def plan_notebook_agent_turn(
         "1. mode='discuss': Use when the user is asking a conceptual question, brainstorming, comparing approaches, "
         "reviewing a plan, asking for clarification, or explicitly asking NOT to generate/run code yet.\n"
         "   - Put a thorough, insightful, collaborative Markdown response in 'reply' and set 'groups': [].\n"
+        "   - NEVER claim you edited/updated cells or write 'Since I cannot execute...' in mode='discuss'—if the user asked to make changes, you MUST use mode='execute'.\n"
+        "   - Always reference specific cells using BOTH index and ID from EXISTING NOTEBOOK (e.g. `Cell #8 (cell_98c93b19)`).\n"
         "   - If the user ONLY asks to clear/reset the notebook with no new code, set 'clear_existing_cells': true, 'restart_kernel': true, 'mode': 'discuss', and confirm in 'reply'.\n"
         "2. mode='execute': Use when the user wants you to write, modify, fix, plot, or execute code/analysis in the notebook.\n"
         f"   - Use the MINIMUM number of cohesive execution groups (typically 1–3, strictly at most {cap}).\n"
@@ -298,14 +309,45 @@ def plan_notebook_agent_turn(
         max_tokens=4096,
         preferred_model=model_name,
         model_out=used_models,
-        timeout=25,
-        groq_timeout=20,
-        thinking_budget=512,
+        timeout=20,
+        groq_timeout=18,
+        thinking_budget=256,
         total_deadline_sec=45.0,
         request_id=req_id,
         course_name=course_name,
+        role="planner",
     )
     parsed = _parse_llm_json_dict(raw)
+    if not parsed:
+        logger.warning(
+            "[NotebookAgent] state=planner_empty_retry req_id=%s raw_chars=%s",
+            req_id, len(raw or ""),
+        )
+        compact_prompt = (
+            f"EXISTING NOTEBOOK (compact):\n{existing_digest[:6000]}\n\n"
+            + f"CONVERSATION HISTORY:\n{history_str[:2500]}\n\n"
+            + f"LATEST USER MESSAGE:\n{latest_message}\n\n"
+            + "Return strict JSON with 'mode', 'reply', and 'groups'."
+        )
+        raw_retry = _call_studio_llm(
+            system_prompt=sys_prompt,
+            user_prompt=compact_prompt,
+            task_type=TaskType.ASSIGNMENT,
+            json_mode=True,
+            max_tokens=2048,
+            preferred_model=None,
+            model_out=used_models,
+            timeout=20,
+            groq_timeout=15,
+            thinking_budget=0,
+            total_deadline_sec=25.0,
+            request_id=req_id,
+            course_name=course_name,
+            role="planner",
+        )
+        parsed = _parse_llm_json_dict(raw_retry)
+        if parsed:
+            raw = raw_retry
     raw_mode = str(parsed.get("mode") or "").strip().lower()
     clear_existing = bool(parsed.get("clear_existing_cells"))
     restart_kern = bool(parsed.get("restart_kernel")) or clear_existing
@@ -348,7 +390,7 @@ def plan_notebook_agent_turn(
         "reply": fallback_reply or (
             "Cleared all notebook cells and restarted the kernel."
             if clear_existing
-            else "I reviewed your notebook—could you clarify whether you'd like me to just discuss this or add/run code cells?"
+            else "All available LLM models timed out or hit rate-limit/quota cooldowns — please wait a moment and retry (no cells were modified)."
         ),
         "groups": [],
     }
@@ -383,7 +425,7 @@ def plan_notebook_task_groups(
 
 
 def _parse_scaffolding_cells(raw_text: str) -> List[Dict[str, str]]:
-    """Normalize JSON cell entries emitted by generate_group_scaffolding."""
+    """Normalize JSON cell entries emitted by generate_group_scaffolding, with fenced-code salvage."""
     raw_cells = _parse_llm_json_dict(raw_text).get("cells")
     out: List[Dict[str, str]] = []
     for item in raw_cells if isinstance(raw_cells, list) else []:
@@ -393,6 +435,19 @@ def _parse_scaffolding_cells(raw_text: str) -> List[Dict[str, str]]:
         src = _strip_code_fences(str(item.get("source") or "")) if ctype == "code" else str(item.get("source") or "").strip()
         if src:
             out.append({"cell_type": ctype, "source": src})
+    if out:
+        return out
+    # Fallback: if the model ignored json_mode and emitted fenced ```python``` blocks, salvage them.
+    text = str(raw_text or "").strip()
+    if "```" in text:
+        parts = text.split("```")
+        for idx in range(1, len(parts), 2):
+            block = parts[idx]
+            nl = block.find("\n")
+            lang = block[:nl].strip().lower() if nl != -1 else ""
+            body = (block[nl + 1:] if nl != -1 else block).strip()
+            if body and lang in ("", "python", "py"):
+                out.append({"cell_type": "code", "source": body})
     return out
 
 
@@ -433,9 +488,27 @@ def generate_group_scaffolding(
     raw = _call_studio_llm(
         system_prompt=sys_prompt, user_prompt=usr_prompt, task_type=TaskType.ASSIGNMENT,
         json_mode=True, max_tokens=8192, preferred_model=model_name, model_out=used_models,
-        timeout=45, thinking_budget=512, total_deadline_sec=55.0, request_id=req_id, course_name=course_name,
+        timeout=40, thinking_budget=128, total_deadline_sec=50.0, request_id=req_id, course_name=course_name, role="coder",
     )
-    return _parse_scaffolding_cells(raw)
+    cells = _parse_scaffolding_cells(raw)
+    if cells:
+        return cells
+
+    logger.warning(
+        "[NotebookAgent] state=scaffolding_empty_retry req_id=%s step=%s raw_chars=%s",
+        req_id, group.get("id") or group.get("title"), len(raw or ""),
+    )
+    retry_prompt = (
+        usr_prompt
+        + "\n\nIMPORTANT: Keep the code concise and self-contained (1-2 clean Python cells max) "
+        'so the JSON fits comfortably without truncation. Return strict JSON: {"cells": [...]}.'
+    )
+    raw_retry = _call_studio_llm(
+        system_prompt=sys_prompt, user_prompt=retry_prompt, task_type=TaskType.ASSIGNMENT,
+        json_mode=True, max_tokens=6144, preferred_model=None, model_out=used_models,
+        timeout=30, thinking_budget=0, total_deadline_sec=38.0, request_id=req_id, course_name=course_name, role="coder",
+    )
+    return _parse_scaffolding_cells(raw_retry)
 
 
 def repair_failed_code_cell(
@@ -480,6 +553,7 @@ def repair_failed_code_cell(
         total_deadline_sec=45.0,
         request_id=req_id,
         course_name=course_name,
+        role="coder",
     )
     fixed = _strip_code_fences(str(_parse_llm_json_dict(raw).get("updated_source") or ""))
     return fixed or failed_code
@@ -606,11 +680,26 @@ def synthesize_grounded_explanations(
         total_deadline_sec=35.0,
         request_id=req_id,
         course_name=course_name,
+        role="writer",
     )
     md_list = _parse_llm_json_dict(raw, repair_latex=True).get("markdown_cells")
     if not isinstance(md_list, list):
         return []
-    return [str(m).strip() for m in md_list if str(m or "").strip()]
+    valid_cells: List[str] = []
+    for item in md_list:
+        txt = str(item or "").strip()
+        if not txt:
+            continue
+        non_empty_lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        if non_empty_lines and all(ln.startswith("#") for ln in non_empty_lines):
+            logger.warning(
+                "[NotebookAgent] state=explanation_stub_discarded req_id=%s preview=%r",
+                req_id,
+                txt[:80],
+            )
+            continue
+        valid_cells.append(txt)
+    return valid_cells
 
 
 def _persist_live_notebook(session_id: str, cells: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], str]:
@@ -700,7 +789,7 @@ def _execute_planned_group(
     cells_before = len(cells)
     draft_cells = (
         prefetched_draft_cells
-        if prefetched_draft_cells is not None
+        if prefetched_draft_cells
         else generate_group_scaffolding(
             ctx["course_name"], group, ctx["full_brief"], ctx["ds_ctx"], ctx["course_ctx"],
             _format_notebook_digest(cells), ctx["pinned_model"], ctx["req_id"], ctx["used_models"],
@@ -746,17 +835,19 @@ def _synthesize_agent_chat_reply(
     """Synthesize a direct, grounded Markdown chat reply answering the user's query from live cell outputs."""
     if not added_cells:
         return ""
-    digest = _format_notebook_digest(added_cells, max_cells=12)
+    digest = _format_notebook_digest(added_cells, max_cells=16, output_max_chars=2400)
     sys_prompt = (
         f"You are the LectureScribe Notebook Co-Pilot for '{course_name}'.\n"
         "The notebook cells below were just generated and executed in the live kernel.\n"
         "Write a clear, direct, concise Markdown reply in chat that actually ANSWERS the user's query, "
-        "quoting the concrete numbers, metrics, p-values, or findings observed in the real cell outputs. "
+        "quoting ALL concrete numbers, metrics, p-values, and every row/feature present in the real cell outputs "
+        "(never drop rows from a summary table, e.g., include all 6 features if 6 were computed). "
+        "If any requested task was not executed or had errors, state that explicitly. "
         "Mention what was added to the notebook in 1 short sentence if helpful. Do not repeat full code blocks."
     )
     usr_prompt = (
         f"USER QUERY:\n{user_message[:2000]}\n\n"
-        f"NEWLY EXECUTED CELLS & REAL OUTPUTS:\n{digest[:6000]}\n\n"
+        f"NEWLY EXECUTED CELLS & REAL OUTPUTS:\n{digest[:10000]}\n\n"
         "Write the direct Markdown chat reply answering the user."
     )
     try:
@@ -765,7 +856,7 @@ def _synthesize_agent_chat_reply(
             user_prompt=usr_prompt,
             task_type=TaskType.ASSIGNMENT,
             json_mode=False,
-            max_tokens=1024,
+            max_tokens=1800,
             preferred_model=model_name,
             model_out=used_models,
             timeout=20,
@@ -774,6 +865,7 @@ def _synthesize_agent_chat_reply(
             total_deadline_sec=25.0,
             request_id=req_id,
             course_name=course_name,
+            role="writer",
         )
         return (raw or "").strip()
     except Exception as exc:
@@ -909,6 +1001,18 @@ def stream_notebook_agent_run(
     plan_model_label = resolve_model_display_name(plan_model_raw) or plan_model_raw or pinned_label
     plan_ms = max(1, int(round((time.perf_counter() - t_plan) * 1000)))
 
+    if (plan_result.get("clear_existing_cells") or plan_result.get("mode") == "execute") and cells:
+        snap_label = "Auto: Before Clear & Redo" if plan_result.get("clear_existing_cells") else "Auto: Before AI Edit"
+        try:
+            db_manager.append_notebook_revision(
+                assignment_id=session_id,
+                cells=cells,
+                label=snap_label,
+                source="agent_auto",
+            )
+        except Exception as snap_err:
+            logger.warning("[NotebookRevisions] state=auto_snapshot_failed session_id=%s error=%s", session_id, snap_err)
+
     if plan_result.get("clear_existing_cells"):
         cells.clear()
         if plan_result.get("restart_kernel") and not restart_kernel_first:
@@ -1040,3 +1144,37 @@ def stream_notebook_agent_run(
         pinned_model, should_pin, used_models, t0, req_id,
         user_message_id=user_message_id, chat_reply=final_chat_reply,
     )
+
+
+def restore_notebook_revision(
+    session_id: str,
+    revision_id: str,
+    current_cells: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Restore a saved notebook revision after taking a pre-restore safety checkpoint."""
+    revisions = db_manager.get_notebook_revisions(session_id)
+    target = next((r for r in revisions if str(r.get("revision_id") or "") == revision_id), None)
+    if not target:
+        raise KeyError(f"Revision '{revision_id}' not found.")
+
+    if current_cells:
+        db_manager.append_notebook_revision(
+            assignment_id=session_id,
+            cells=current_cells,
+            label=f"Auto: Before Restore to v{target.get('version', '?')}",
+            source="pre_restore",
+        )
+    restored_cells = target.get("cells") if isinstance(target.get("cells"), list) else []
+    nb_obj, synced_md = _persist_live_notebook(session_id, restored_cells)
+    updated_revisions = db_manager.get_notebook_revisions(session_id)
+    logger.info(
+        "[NotebookRevisions] state=revision_restored session_id=%s revision_id=%s version=%s cells=%s",
+        session_id, revision_id, target.get("version"), len(restored_cells),
+    )
+    return {
+        "restored_revision": target,
+        "notebook_json": nb_obj,
+        "draft_markdown": synced_md,
+        "revisions": updated_revisions,
+        "total_revisions": len(updated_revisions),
+    }

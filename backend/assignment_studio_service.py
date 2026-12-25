@@ -109,12 +109,15 @@ def _call_studio_llm(
     total_deadline_sec: Optional[float] = None,
     request_id: Optional[str] = None,
     course_name: Optional[str] = None,
+    role: Optional[str] = None,
 ) -> str:
     """Call candidate LLMs from router with automatic provider failover, prioritizing user-selected model if provided."""
     est_tokens = (len(system_prompt) + len(user_prompt)) // 4
-    candidates = llm_router.get_candidate_models(task_type, est_tokens=est_tokens, preferred_model=preferred_model)
+    candidates = llm_router.get_candidate_models(
+        task_type, est_tokens=est_tokens, preferred_model=preferred_model, role=role
+    )
     logger.info(
-        f"[Studio LLM] Routing task={task_type.value} est_tokens={est_tokens} "
+        f"[Studio LLM] Routing task={task_type.value} role={role or 'default'} est_tokens={est_tokens} "
         f"preferred_model={preferred_model or 'auto'} json_mode={json_mode} "
         f"timeout={timeout}s req_id={request_id or 'auto'} candidates={[c.name for c in candidates[:5]]}"
     )
@@ -139,6 +142,7 @@ def _call_studio_llm(
         groq_timeout=groq_timeout,
         total_deadline_sec=total_deadline_sec,
         preferred_model=preferred_model,
+        role=role,
         validate_and_parse=_capture_model if model_out is not None else None,
         log_prefix="[Studio LLM]",
         log_fn=logger.warning,

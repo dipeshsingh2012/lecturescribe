@@ -1148,6 +1148,8 @@ class RelationalDBManager:
                         ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS citations JSONB DEFAULT '[]'::jsonb;
                         ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS selected_model VARCHAR(128) DEFAULT NULL;
                         ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS raw_extracted_text TEXT DEFAULT '';
+                        ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS second_opinion_history JSONB DEFAULT '[]'::jsonb;
+                        ALTER TABLE lecturescribe_course_assignments ADD COLUMN IF NOT EXISTS notebook_revisions JSONB DEFAULT '[]'::jsonb;
 
                         CREATE TABLE IF NOT EXISTS lecturescribe_assignment_submissions (
                             submission_id VARCHAR(64) PRIMARY KEY,
@@ -8996,6 +8998,208 @@ class RelationalDBManager:
                     updated_record = item
 
         return updated_record
+
+    def _ensure_second_opinion_column(self, cursor) -> None:
+        """Lazily ensure second_opinion_history JSONB column exists even without server restart."""
+        if getattr(self, "_second_opinion_col_ready", False):
+            return
+        cursor.execute(
+            "ALTER TABLE lecturescribe_course_assignments "
+            "ADD COLUMN IF NOT EXISTS second_opinion_history JSONB DEFAULT '[]'::jsonb;"
+        )
+        self._second_opinion_col_ready = True
+
+    def get_second_opinion_history(self, assignment_id: str) -> List[Dict[str, Any]]:
+        """Return persisted versioned Second Opinion audit snapshots for a studio session."""
+        clean_id = (assignment_id or "").strip()
+        if not clean_id:
+            return []
+        conn = None
+        try:
+            conn = self._get_connection()
+            with conn:
+                with conn.cursor() as cursor:
+                    self._ensure_second_opinion_column(cursor)
+                    cursor.execute(
+                        "SELECT second_opinion_history FROM lecturescribe_course_assignments WHERE assignment_id = %s;",
+                        (clean_id,),
+                    )
+                    row = cursor.fetchone()
+                    raw = row.get("second_opinion_history") if isinstance(row, dict) else (row[0] if row else None)
+                    if isinstance(raw, str):
+                        raw = json.loads(raw)
+                    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+        except Exception as exc:
+            logger.warning("[SecondOpinion] state=history_read_failed session_id=%s error=%s", clean_id, exc)
+            return []
+        finally:
+            if conn:
+                conn.close()
+
+    def append_second_opinion_audit(
+        self,
+        assignment_id: str,
+        report: Dict[str, Any],
+        max_versions: int = 25,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """Assign monotonic version + timestamp, persist audit to Postgres, and return (versioned, history)."""
+        clean_id = (assignment_id or "").strip()
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        existing = self.get_second_opinion_history(clean_id)
+        max_prev = max((int(item.get("version") or 0) for item in existing), default=0)
+        versioned = {
+            **dict(report),
+            "version": max_prev + 1,
+            "audit_id": str(report.get("audit_id") or f"audit_{uuid.uuid4().hex[:8]}"),
+            "created_at": str(report.get("created_at") or now_iso),
+        }
+        updated_history = (existing + [versioned])[-max(1, int(max_versions)):]
+        conn = None
+        try:
+            conn = self._get_connection()
+            with conn:
+                with conn.cursor() as cursor:
+                    self._ensure_second_opinion_column(cursor)
+                    cursor.execute(
+                        "UPDATE lecturescribe_course_assignments "
+                        "SET second_opinion_history = %s::jsonb, updated_at = NOW() "
+                        "WHERE assignment_id = %s;",
+                        (json.dumps(updated_history), clean_id),
+                    )
+            logger.info(
+                "[SecondOpinion] state=audit_persisted session_id=%s version=%s total=%s",
+                clean_id, versioned["version"], len(updated_history),
+            )
+        except Exception as exc:
+            logger.warning("[SecondOpinion] state=audit_persist_failed session_id=%s error=%s", clean_id, exc)
+        finally:
+            if conn:
+                conn.close()
+        return versioned, updated_history
+
+    def _ensure_notebook_revisions_column(self, cursor) -> None:
+        """Lazily ensure notebook_revisions JSONB column exists even without server restart."""
+        if getattr(self, "_notebook_revisions_col_ready", False):
+            return
+        cursor.execute(
+            "ALTER TABLE lecturescribe_course_assignments "
+            "ADD COLUMN IF NOT EXISTS notebook_revisions JSONB DEFAULT '[]'::jsonb;"
+        )
+        self._notebook_revisions_col_ready = True
+
+    @staticmethod
+    def _compact_revision_cells(cells: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        """Copy notebook cells while stripping large base64 PNG blobs from historical snapshots."""
+        compact: List[Dict[str, Any]] = []
+        for c in cells or []:
+            if not isinstance(c, dict):
+                continue
+            item = dict(c)
+            if isinstance(item.get("outputs"), list):
+                trimmed_outs = []
+                for out in item["outputs"]:
+                    if not isinstance(out, dict):
+                        continue
+                    o = dict(out)
+                    if isinstance(o.get("data"), dict):
+                        d = dict(o["data"])
+                        for k in ("image/png", "image/jpeg"):
+                            if isinstance(d.get(k), str) and len(d[k]) > 2048:
+                                d[k] = "<omitted_in_revision_snapshot>"
+                        o["data"] = d
+                    trimmed_outs.append(o)
+                item["outputs"] = trimmed_outs
+            compact.append(item)
+        return compact
+
+    @staticmethod
+    def _cells_source_signature(cells: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
+        """Return lightweight (cell_type, source_str) fingerprint for consecutive dedupe."""
+        sig: List[Tuple[str, str]] = []
+        for c in cells or []:
+            src = c.get("source", "")
+            if isinstance(src, list):
+                src = "".join(str(x) for x in src)
+            sig.append((str(c.get("cell_type") or "code"), str(src or "")))
+        return sig
+
+    def get_notebook_revisions(self, assignment_id: str) -> List[Dict[str, Any]]:
+        """Return persisted versioned notebook revisions for a studio session."""
+        clean_id = (assignment_id or "").strip()
+        if not clean_id:
+            return []
+        conn = None
+        try:
+            conn = self._get_connection()
+            with conn:
+                with conn.cursor() as cursor:
+                    self._ensure_notebook_revisions_column(cursor)
+                    cursor.execute(
+                        "SELECT notebook_revisions FROM lecturescribe_course_assignments WHERE assignment_id = %s;",
+                        (clean_id,),
+                    )
+                    row = cursor.fetchone()
+                    raw = row.get("notebook_revisions") if isinstance(row, dict) else (row[0] if row else None)
+                    if isinstance(raw, str):
+                        raw = json.loads(raw)
+                    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+        except Exception as exc:
+            logger.warning("[NotebookRevisions] state=revision_read_failed session_id=%s error=%s", clean_id, exc)
+            return []
+        finally:
+            if conn:
+                conn.close()
+
+    def append_notebook_revision(
+        self,
+        assignment_id: str,
+        cells: List[Dict[str, Any]],
+        label: str = "Manual Checkpoint",
+        source: str = "manual",
+        max_revisions: int = 25,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """Persist a compact versioned notebook snapshot, deduplicating identical consecutive auto-saves."""
+        clean_id = (assignment_id or "").strip()
+        compact_cells = self._compact_revision_cells(cells)
+        existing = self.get_notebook_revisions(clean_id)
+        if source != "manual" and existing:
+            if self._cells_source_signature(existing[-1].get("cells") or []) == self._cells_source_signature(compact_cells):
+                return existing[-1], existing
+
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        max_prev = max((int(item.get("version") or 0) for item in existing), default=0)
+        revision = {
+            "version": max_prev + 1,
+            "revision_id": f"rev_{uuid.uuid4().hex[:8]}",
+            "label": (label or "Checkpoint").strip()[:160],
+            "source": (source or "manual").strip()[:32],
+            "cell_count": len(compact_cells),
+            "created_at": now_iso,
+            "cells": compact_cells,
+        }
+        updated = (existing + [revision])[-max(1, int(max_revisions)):]
+        conn = None
+        try:
+            conn = self._get_connection()
+            with conn:
+                with conn.cursor() as cursor:
+                    self._ensure_notebook_revisions_column(cursor)
+                    cursor.execute(
+                        "UPDATE lecturescribe_course_assignments "
+                        "SET notebook_revisions = %s::jsonb, updated_at = NOW() "
+                        "WHERE assignment_id = %s;",
+                        (json.dumps(updated), clean_id),
+                    )
+            logger.info(
+                "[NotebookRevisions] state=revision_saved session_id=%s version=%s revision_id=%s source=%s cells=%s",
+                clean_id, revision["version"], revision["revision_id"], revision["source"], revision["cell_count"],
+            )
+        except Exception as exc:
+            logger.warning("[NotebookRevisions] state=revision_save_failed session_id=%s error=%s", clean_id, exc)
+        finally:
+            if conn:
+                conn.close()
+        return revision, updated
 
     def create_assignment(
         self,

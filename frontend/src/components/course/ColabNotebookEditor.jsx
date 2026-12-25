@@ -54,6 +54,8 @@ import { applyMarkdownPaste } from '../../utils/markdownPaste';
 import { collapseCarriageReturns } from '../../utils/notebookOutputUtils';
 import { CellOutputActionsMenu, CellOutputFullscreenDialog } from './CellOutputToolbar';
 import WorkspaceFileViewerModal from './WorkspaceFileViewerModal';
+import NotebookChangesBar from './NotebookChangesBar';
+import InlineCellDiffView from './InlineCellDiffView';
 import { downloadWorkspaceFile } from '../../hooks/useWorkspaceFilePreview';
 
 function sourceToString(src) {
@@ -142,7 +144,8 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
   },
   onNotebookChange,
   onSubmittedToLms,
-  onRunAllStateChange
+  onRunAllStateChange,
+  pendingDiff = null
 }, ref) {
   const [cells, setCells] = useState(() => normalizeCells(notebookJson, draftMarkdown));
   const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
@@ -1415,8 +1418,19 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
         </Paper>
       )}
 
+      {/* GIT-STYLE CO-PILOT CHANGES BAR */}
+      <NotebookChangesBar
+        pendingDiff={pendingDiff}
+        showDiffs={pendingDiff?.showDiffs ?? true}
+        onToggleShowDiffs={pendingDiff?.onToggleShowDiffs}
+        onKeepAll={pendingDiff?.onKeepAll}
+        onRevertAll={pendingDiff?.onRevertAll}
+        onRestoreRemovedCell={pendingDiff?.onRestoreRemovedCell}
+      />
+
       {/* NOTEBOOK CELLS */}
       {cells.map((cell, idx) => {
+        const cellDiff = pendingDiff?.showDiffs !== false ? pendingDiff?.cellChangesById?.[cell.id] : null;
         if (cell.cell_type === 'code') {
           codeCellCounter += 1;
           const displayNum = cell.execution_count ?? codeCellCounter;
@@ -1465,9 +1479,13 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                   borderRadius: colabDark ? '10px' : 2,
                   border: isThisRunning
                     ? `1.5px solid ${colabDark ? '#8ab4f8' : '#3b82f6'}`
-                    : isThisQueued
-                      ? `1px dashed ${colabDark ? '#f59e0b' : '#d97706'}`
-                      : colabDark ? '1px solid #5f6368' : '1px solid #cbd5e1',
+                    : cellDiff?.status === 'added'
+                      ? '1.5px solid #4ade80'
+                      : cellDiff?.status === 'modified'
+                        ? '1.5px solid #fbbf24'
+                        : isThisQueued
+                          ? `1px dashed ${colabDark ? '#f59e0b' : '#d97706'}`
+                          : colabDark ? '1px solid #5f6368' : '1px solid #cbd5e1',
                   boxShadow: isThisRunning
                     ? (colabDark ? '0 0 0 2px rgba(138,180,248,0.22)' : '0 0 0 2px rgba(59,130,246,0.18)')
                     : 'none',
@@ -1706,6 +1724,19 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                   </Box>
                 )}
 
+                {/* Git-style Inline Diff Banner for Co-Pilot code edits */}
+                {cellDiff && (
+                  <Box sx={{ p: 1, pb: 0 }}>
+                    <InlineCellDiffView
+                      oldText={cellDiff.oldSource}
+                      newText={cellDiff.newSource}
+                      onAccept={() => pendingDiff?.onKeepCell?.(cell.id)}
+                      onReject={() => pendingDiff?.onRevertCell?.(cell.id, cellDiff)}
+                      testId={`cell-git-diff-${cell.id}`}
+                    />
+                  </Box>
+                )}
+
                 {/* Editable Code Input (with Colab left circular Play button when colabDark) */}
                 <Box sx={{ p: colabDark ? '12px 14px' : (compact ? 1.5 : 2), display: 'flex', alignItems: 'flex-start', gap: 1.5 }}>
                   {colabDark && (
@@ -1837,8 +1868,16 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
               minHeight: compact ? 72 : 84,
               ml: colabDark ? '40px' : 0,
               borderRadius: colabDark ? '10px' : 2,
-              border: `1px solid ${colabDark ? '#3c4043' : palette.cardBorder}`,
-              borderLeft: colabDark ? '1px solid #3c4043' : '3px solid #3b82f6',
+              border: cellDiff?.status === 'added'
+                ? '1.5px solid #4ade80'
+                : cellDiff?.status === 'modified'
+                  ? '1.5px solid #fbbf24'
+                  : `1px solid ${colabDark ? '#3c4043' : palette.cardBorder}`,
+              borderLeft: cellDiff?.status === 'added'
+                ? '3px solid #4ade80'
+                : cellDiff?.status === 'modified'
+                  ? '3px solid #fbbf24'
+                  : (colabDark ? '1px solid #3c4043' : '3px solid #3b82f6'),
               bgcolor: colabDark ? '#282a2c' : palette.cardBg,
               fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
               color: colabDark ? '#e8eaed' : '#0f172a',
@@ -1888,6 +1927,18 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                 </IconButton>
               </Box>
             </Box>
+
+            {cellDiff && (
+              <Box sx={{ mb: 1.25 }}>
+                <InlineCellDiffView
+                  oldText={cellDiff.oldSource}
+                  newText={cellDiff.newSource}
+                  onAccept={() => pendingDiff?.onKeepCell?.(cell.id)}
+                  onReject={() => pendingDiff?.onRevertCell?.(cell.id, cellDiff)}
+                  testId={`cell-git-diff-${cell.id}`}
+                />
+              </Box>
+            )}
 
             {isEditingMd ? (
               <textarea

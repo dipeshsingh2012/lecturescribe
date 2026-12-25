@@ -128,11 +128,70 @@ def test_colab_notebook_chat_honors_discuss_mode_without_generating_cells(monkey
 
 
 def test_gemini_helium_supports_thinking_budget():
-    from backend.llm_router import _supports_gemini_thinking_budget
+    from types import SimpleNamespace
+    from backend.llm_router import _supports_gemini_thinking_budget, llm_router, TaskType
 
     assert _supports_gemini_thinking_budget("gemini-helium") is True
     assert _supports_gemini_thinking_budget("gemini-3-flash-preview") is True
     assert _supports_gemini_thinking_budget("gemini-2.5-flash-lite") is False
+    cands = [m.name.lower() for m in llm_router.get_candidate_models(TaskType.ASSIGNMENT)]
+    assert all("allam" not in name for name in cands)
+
+    # Role-based quality floor: planner & coder exclude 20B / flash-lite / allam
+    mixed = [
+        SimpleNamespace(name="openai/gpt-oss-20b", consecutive_errors=0),
+        SimpleNamespace(name="gemini-2.5-flash-lite", consecutive_errors=0),
+        SimpleNamespace(name="allam-2-7b", consecutive_errors=0),
+        SimpleNamespace(name="qwen/qwen3.8-27b", consecutive_errors=0),
+        SimpleNamespace(name="gemini-4-hydrogen", consecutive_errors=0),
+        SimpleNamespace(name="openai/gpt-oss-120b", consecutive_errors=0),
+    ]
+    planner_names = [m.name for m in llm_router._apply_assignment_role_tier(list(mixed), "planner")]
+    assert "allam-2-7b" not in planner_names
+    assert len(planner_names) >= 2
+    assert planner_names[0] in ("gemini-4-hydrogen", "openai/gpt-oss-120b")
+    # Light models stay strictly at the end as last-resort fallback when strong models hit 429
+    assert planner_names.index("gemini-2.5-flash-lite") > planner_names.index("qwen/qwen3.8-27b")
+
+    coder_names = [m.name for m in llm_router._apply_assignment_role_tier(list(mixed), "coder")]
+    assert "allam-2-7b" not in coder_names
+    assert len(coder_names) >= 2
+    assert coder_names.index("qwen/qwen3.8-27b") < coder_names.index("gemini-2.5-flash-lite")
+
+
+def test_timeout_triggers_exponential_redis_cooldown_and_skips_preferred_model(monkeypatch):
+    import time
+    from backend.llm_router import ModelSpec, llm_router, TaskType
+
+    monkeypatch.setattr(llm_router, "_save_to_redis", lambda: None)
+    monkeypatch.setattr(llm_router, "_load_from_redis", lambda: None)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.setenv("GROQ_API_KEY", "fake")
+
+    orig_models = dict(llm_router._models)
+    try:
+        llm_router._models = {
+            "gemini-3-flash-preview": ModelSpec(name="gemini-3-flash-preview", provider="gemini", priority=1, tpm_limit=250000, context_window=1000000),
+            "openai/gpt-oss-120b": ModelSpec(name="openai/gpt-oss-120b", provider="groq", priority=2, tpm_limit=100000, context_window=131072),
+            "gemini-4-hydrogen": ModelSpec(name="gemini-4-hydrogen", provider="gemini", priority=3, tpm_limit=250000, context_window=1000000),
+        }
+        # Simulate a timeout error (http_code=0 or "Read timed out")
+        cd = llm_router.record_error("gemini-3-flash-preview", 0, "HTTPSConnectionPool: Read timed out", _skip_audit=True)
+        assert cd >= 60.0
+        assert llm_router._models["gemini-3-flash-preview"].cooldown_until > time.time() + 50.0
+
+        # Even if preferred_model is gemini-3-flash-preview, it must NOT be hoisted while on cooldown
+        cands = llm_router.get_candidate_models(
+            TaskType.ASSIGNMENT,
+            est_tokens=2000,
+            preferred_model="gemini-3-flash-preview",
+            role="planner",
+        )
+        cand_names = [c.name for c in cands]
+        assert "gemini-3-flash-preview" not in cand_names
+        assert len(cand_names) >= 2
+    finally:
+        llm_router._models = orig_models
 
 
 def test_studio_and_notebook_chat_stream_endpoints_and_security(monkeypatch):

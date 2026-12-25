@@ -749,6 +749,15 @@ class LLMRouter:
                         model_name,
                         int(cooldown_sec),
                     )
+                elif status_code == 0 or "timed out" in err_low or "timeout" in err_low:
+                    cooldown_sec = min(1800.0, 60.0 * (3 ** min(spec.consecutive_errors - 1, 3)))
+                    spec.cooldown_until = now + cooldown_sec
+                    logger.warning(
+                        "[LLMRouter] state=timeout_cooldown model=%s cooldown_sec=%s consecutive_errors=%s",
+                        model_name,
+                        int(cooldown_sec),
+                        spec.consecutive_errors,
+                    )
                 elif status_code in (500, 502, 503, 504):
                     cooldown_sec = 20.0 * min(spec.consecutive_errors, 3)
                     spec.cooldown_until = now + cooldown_sec
@@ -762,15 +771,6 @@ class LLMRouter:
                     cooldown_sec = 5.0
                     spec.cooldown_until = now + cooldown_sec
                     logger.warning("[LLMRouter] state=payload_413_cooldown model=%s cooldown_sec=5", model_name)
-                elif status_code == 0 or "timed out" in err_low or "timeout" in err_low:
-                    cooldown_sec = min(1800.0, 60.0 * (3 ** min(spec.consecutive_errors - 1, 3)))
-                    spec.cooldown_until = now + cooldown_sec
-                    logger.warning(
-                        "[LLMRouter] state=timeout_cooldown model=%s cooldown_sec=%s consecutive_errors=%s",
-                        model_name,
-                        int(cooldown_sec),
-                        spec.consecutive_errors,
-                    )
                 elif status_code == 400 and spec.consecutive_errors >= 2:
                     cooldown_sec = 120.0 * min(spec.consecutive_errors, 5)
                     spec.cooldown_until = now + cooldown_sec
@@ -996,15 +996,16 @@ class LLMRouter:
         task_type: TaskType,
         est_tokens: int = 0,
         multimodal: bool = False,
-        preferred_model: Optional[str] = None
+        preferred_model: Optional[str] = None,
+        role: Optional[str] = None,
     ) -> List[ModelSpec]:
         """
         Return ordered list of models best suited for the given task and token load.
         Filters out models on cooldown or with insufficient TPM/context.
         If preferred_model is provided, it is hoisted to the front of candidate list.
         """
-        # Periodic resync with Redis if more than 30s have elapsed
-        if time.time() - self._last_redis_sync > 30.0:
+        # Periodic resync with Redis if more than 5s have elapsed so recent cooldowns take effect immediately
+        if time.time() - self._last_redis_sync > 5.0:
             self._load_from_redis()
 
         gemini_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
@@ -1069,6 +1070,16 @@ class LLMRouter:
             candidates.sort(key=correction_sort)
 
         elif task_type == TaskType.ASSIGNMENT:
+            # Exclude tiny/non-scientific SLMs (e.g. allam-2-7b) that enter degenerate repetition loops
+            # on notebook code and statistical analysis.
+            excluded_assignment_tokens = ("allam", "gemma-2b")
+            filtered_candidates = [
+                m for m in candidates
+                if not any(tok in m.name.lower() for tok in excluded_assignment_tokens)
+            ]
+            if filtered_candidates:
+                candidates = filtered_candidates
+
             # Telemetry-aware ranking for academic & notebook code solutions:
             # Healthy capable models always outrank degraded/429-prone models, while
             # flash-lite SLMs remain last resort unless all stronger models are unavailable.
@@ -1083,7 +1094,7 @@ class LLMRouter:
                 obs_rate = float(stats.get("success_rate") or 0.0)
                 smoothed_rate = ((calls * obs_rate) + (3.0 * 0.75)) / (calls + 3.0)
                 name_low = m.name.lower()
-                is_lite = any(tok in name_low for tok in ("flash-lite", "8b-instant", "gemma-2b", "gemma-9b"))
+                is_lite = any(tok in name_low for tok in ("flash-lite", "8b-instant", "gemma-2b", "gemma-9b", "allam"))
                 if is_lite:
                     return (3 if degraded else 2, 0, -round(smoothed_rate, 4), m.priority)
                 health_band = 1 if degraded else 0
@@ -1096,6 +1107,8 @@ class LLMRouter:
                     return (health_band, 2, -round(smoothed_rate, 4), m.priority)
                 return (health_band, 3, -round(smoothed_rate, 4), m.priority)
             candidates.sort(key=assignment_sort)
+            if role:
+                candidates = self._apply_assignment_role_tier(candidates, role)
 
         elif task_type == TaskType.TOPIC_TAGS:
             # Ultra-fast SLM tag generation: prioritize lightweight Flash-Lite / Gemma / 20B-27B SLMs first.
@@ -1130,21 +1143,78 @@ class LLMRouter:
             except Exception:
                 pass
 
-        # Hoist user's selected/preferred model to the very top if requested (respecting active cooldowns)
+        # Hoist user's selected/preferred model ONLY when it is off Redis cooldown and not in error backoff
         if preferred_model:
             pref_name = preferred_model.strip()
-            pref_spec = next((c for c in candidates if c.name == pref_name), None)
+            now_ts = time.time()
+            pref_spec = next(
+                (c for c in candidates if c.name == pref_name and c.cooldown_until <= now_ts),
+                None,
+            )
             if pref_spec:
                 candidates = [c for c in candidates if c.name != pref_name]
                 candidates.insert(0, pref_spec)
             elif not candidates:
                 with self._lock:
                     raw_spec = self._models.get(pref_name)
-                    if raw_spec:
+                    if raw_spec and raw_spec.cooldown_until <= now_ts:
                         has_key = (raw_spec.provider == "gemini" and gemini_key) or (raw_spec.provider == "groq" and groq_key)
                         if has_key:
                             candidates.insert(0, raw_spec)
 
+        return candidates
+
+    @staticmethod
+    def _apply_assignment_role_tier(candidates: List[ModelSpec], role: Optional[str]) -> List[ModelSpec]:
+        """Enforce quality floors and ordering by Notebook Agent role: planner, coder, or writer."""
+        clean_role = str(role or "").strip().lower()
+        if not clean_role or not candidates:
+            return candidates
+
+        hard_exclude = ("allam", "gemma-2b", "8b-instant")
+        non_tiny = [m for m in candidates if not any(tok in m.name.lower() for tok in hard_exclude)]
+        if non_tiny:
+            candidates = non_tiny
+
+        light_tokens = ("flash-lite", "-20b", "gemma-9b")
+        is_light = lambda m: any(tok in m.name.lower() for tok in light_tokens)
+
+        if clean_role == "planner":
+            top_tokens = (
+                "gemini-4-hydrogen", "gemini-4-carbon", "gemini-3-flash",
+                "gemini-3.7", "gemini-3.6", "gemini-2.5-pro", "gemini-pro",
+                "gpt-oss-120b", "120b", "70b",
+            )
+            backup_tokens = ("gemini-helium", "qwen3.8-27b", "qwen", "32b", "27b")
+            candidates.sort(
+                key=lambda m: (
+                    3 if is_light(m) else (
+                        0 if any(tok in m.name.lower() for tok in top_tokens)
+                        else (1 if any(tok in m.name.lower() for tok in backup_tokens) else 2)
+                    ),
+                    m.consecutive_errors,
+                )
+            )
+        elif clean_role == "coder":
+            coder_tokens = (
+                "gemini-3-flash", "gemini-helium", "gemini-3.7", "gemini-3.6",
+                "gpt-oss-120b", "qwen3.8-27b", "gemini-4-hydrogen", "gemini-4-carbon",
+                "120b", "70b", "32b", "27b",
+            )
+            candidates.sort(
+                key=lambda m: (
+                    2 if is_light(m) else (0 if any(tok in m.name.lower() for tok in coder_tokens) else 1),
+                    m.consecutive_errors,
+                )
+            )
+        elif clean_role == "writer":
+            fast_writers = ("gemini-helium", "gemini-3.5-flash", "gemini-3-flash", "qwen3.8-27b", "gpt-oss-120b")
+            candidates.sort(
+                key=lambda m: (
+                    2 if is_light(m) else (0 if any(tok in m.name.lower() for tok in fast_writers) else 1),
+                    m.consecutive_errors,
+                )
+            )
         return candidates
 
     def invoke_chat(
@@ -1164,6 +1234,7 @@ class LLMRouter:
         groq_timeout: Optional[int] = None,
         total_deadline_sec: Optional[float] = None,
         preferred_model: Optional[str] = None,
+        role: Optional[str] = None,
         multimodal: bool = False,
         gemini_extra_parts_fn: Optional[Callable[[ModelSpec], List[Dict[str, Any]]]] = None,
         groq_user_prompt: Optional[str] = None,
@@ -1200,6 +1271,7 @@ class LLMRouter:
             est_tokens=tokens,
             multimodal=multimodal,
             preferred_model=preferred_model,
+            role=role,
         )
         do_post = post_fn or self._http_session.post
         use_tuple_timeout = post_fn is None
@@ -1434,7 +1506,7 @@ class LLMRouter:
                 except Exception as e:
                     latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
                     err_status, http_code, err_type = classify_exception(e)
-                    cooldown = self.record_error(model_name, http_code or 500, str(e), _skip_audit=True)
+                    cooldown = self.record_error(model_name, http_code or 0, str(e), _skip_audit=True)
                     record_llm_event(
                         request_id=req_id,
                         attempt_index=attempt_idx,
@@ -1646,7 +1718,7 @@ class LLMRouter:
                 except Exception as e:
                     latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
                     err_status, http_code, err_type = classify_exception(e)
-                    cooldown = self.record_error(model_name, http_code or 500, str(e), _skip_audit=True)
+                    cooldown = self.record_error(model_name, http_code or 0, str(e), _skip_audit=True)
                     record_llm_event(
                         request_id=req_id,
                         attempt_index=attempt_idx,

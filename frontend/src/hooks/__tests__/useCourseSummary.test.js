@@ -161,5 +161,31 @@ describe('useCourseSummary hook', () => {
     expect(result.current.thinkingSteps).toHaveLength(2);
     expect(result.current.thinkingSteps[1].title).toBe('Synthesized with Groq');
   });
+
+  it('does not fetch when enabled is false and fetches once enabled becomes true', async () => {
+    global.fetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        summary: { course_name: 'Linear Algebra', executive_summary: 'Lazy loaded summary.' }
+      })
+    });
+
+    const { result, rerender } = renderHook(
+      ({ enabled }) => useCourseSummary('Linear Algebra', { enabled }),
+      { initialProps: { enabled: false } }
+    );
+
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(result.current.loading).toBe(false);
+
+    rerender({ enabled: true });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(result.current.summaryData?.executive_summary).toBe('Lazy loaded summary.');
+  });
 });
 

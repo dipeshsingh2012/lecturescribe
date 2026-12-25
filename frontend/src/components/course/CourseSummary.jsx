@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Box,
   Typography,
@@ -52,9 +52,28 @@ export default function CourseSummary({
   handleSelectLecture,
   currentTheme
 }) {
+  const checklistStorageKey = `lecturescribe_course_summary_checklist:${(summaryData?.course_slug || courseName || 'default').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
   const [copied, setCopied] = useState(false);
-  const [checkedItems, setCheckedItems] = useState({});
+  const [checkedItems, setCheckedItems] = useState(() => {
+    try {
+      const raw = localStorage.getItem(checklistStorageKey);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
   const [traceExpanded, setTraceExpanded] = useState(false);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(checklistStorageKey);
+      const parsed = raw ? JSON.parse(raw) : {};
+      setCheckedItems(parsed && typeof parsed === 'object' ? parsed : {});
+    } catch {
+      setCheckedItems({});
+    }
+  }, [checklistStorageKey]);
 
   const primaryColor = currentTheme?.palette?.primary || '#6366f1';
   const cardBg = currentTheme?.palette?.cardBg || '#1e293b';
@@ -63,10 +82,18 @@ export default function CourseSummary({
   const textSecondary = currentTheme?.palette?.textSecondary || '#94a3b8';
 
   const toggleCheck = (idx) => {
-    setCheckedItems(prev => ({
-      ...prev,
-      [idx]: !prev[idx]
-    }));
+    setCheckedItems(prev => {
+      const next = {
+        ...prev,
+        [idx]: !prev[idx]
+      };
+      try {
+        localStorage.setItem(checklistStorageKey, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota / private mode errors
+      }
+      return next;
+    });
   };
 
   const formatFormulaForDisplay = (str) => {
@@ -159,7 +186,10 @@ export default function CourseSummary({
         if (mod.lectures_covered?.length) {
           lines.push(`*Lectures: ${mod.lectures_covered.join(', ')}*`);
         }
-        lines.push(`\n${mod.core_themes}\n`);
+        const moduleThemes = mod.core_themes || mod.core_theories || '';
+        if (moduleThemes) {
+          lines.push(`\n${moduleThemes}\n`);
+        }
         if (mod.key_takeaways?.length) {
           lines.push(`**Key Takeaways:**`);
           mod.key_takeaways.forEach(kt => lines.push(`- ${kt}`));
@@ -631,6 +661,21 @@ export default function CourseSummary({
       </Box>
 
       {renderErrorAlert()}
+      {summaryData?.is_stale && (
+        <Alert
+          severity="info"
+          sx={{ mb: 2.5 }}
+          action={
+            typeof regenerateSummary === 'function' ? (
+              <Button color="inherit" size="small" onClick={() => regenerateSummary()} disabled={loading}>
+                Regenerate
+              </Button>
+            ) : null
+          }
+        >
+          New or updated lectures were detected since this summary was generated.
+        </Alert>
+      )}
       {renderThinkingPanel({ live: false })}
 
       {/* 1. Executive Summary Card */}
@@ -665,8 +710,6 @@ export default function CourseSummary({
             <MarkdownWithTimestamps
               content={executive_summary}
               text={executive_summary}
-              onTimestampClick={(ts) => handleSelectLecture && handleSelectLecture(null, courseName, ts)}
-              onCueClick={(ts) => handleSelectLecture && handleSelectLecture(null, courseName, ts)}
             />
           </Typography>
         </Paper>
@@ -726,9 +769,11 @@ export default function CourseSummary({
                   )}
                 </Box>
 
-                <Typography variant="body2" sx={{ color: textSecondary, mb: 2, lineHeight: 1.6 }}>
-                  <MathRenderer text={mod.core_themes} />
-                </Typography>
+                {(mod.core_themes || mod.core_theories) && (
+                  <Typography variant="body2" sx={{ color: textSecondary, mb: 2, lineHeight: 1.6 }}>
+                    <MathRenderer text={mod.core_themes || mod.core_theories} />
+                  </Typography>
+                )}
 
                 {mod.key_takeaways?.length > 0 && (
                   <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.8 }}>

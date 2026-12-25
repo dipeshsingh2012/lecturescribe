@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { API_BASE } from '../utils/constants';
 import { normalizeCourseSlug } from '../utils/routing';
+import { getAuthHeaders } from '../utils/authHeaders';
 
 function upsertThinkingStep(prevSteps, incomingStep) {
   if (!incomingStep || !incomingStep.id) return prevSteps;
@@ -13,7 +14,8 @@ function upsertThinkingStep(prevSteps, incomingStep) {
   return next;
 }
 
-export default function useCourseSummary(courseName) {
+export default function useCourseSummary(courseName, options = {}) {
+  const { enabled = true } = options || {};
   const cleanCourse = (courseName || '').trim();
   const courseSlug = normalizeCourseSlug(cleanCourse);
 
@@ -24,6 +26,7 @@ export default function useCourseSummary(courseName) {
   const [thinkingSteps, setThinkingSteps] = useState([]);
   const [elapsedMs, setElapsedMs] = useState(0);
   const lastSlugRef = useRef('');
+  const fetchedSlugRef = useRef('');
 
   const fetchSummary = useCallback(async (regenerate = false) => {
     if (!courseSlug) return;
@@ -43,11 +46,14 @@ export default function useCourseSummary(courseName) {
       if (regenerate) {
         res = await fetch(streamUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ regenerate: true })
         });
       } else {
-        res = await fetch(streamUrl);
+        const authHeaders = getAuthHeaders();
+        res = Object.keys(authHeaders).length > 0
+          ? await fetch(streamUrl, { headers: authHeaders })
+          : await fetch(streamUrl);
       }
 
       if (!res.ok) {
@@ -132,16 +138,18 @@ export default function useCourseSummary(courseName) {
   useEffect(() => {
     if (lastSlugRef.current !== courseSlug) {
       lastSlugRef.current = courseSlug;
+      fetchedSlugRef.current = '';
       setSummaryData(null);
       setError(null);
       setHasFetched(false);
       setThinkingSteps([]);
       setElapsedMs(0);
-      if (courseSlug) {
-        fetchSummary(false);
-      }
     }
-  }, [courseSlug, fetchSummary]);
+    if (courseSlug && enabled && fetchedSlugRef.current !== courseSlug) {
+      fetchedSlugRef.current = courseSlug;
+      fetchSummary(false);
+    }
+  }, [courseSlug, enabled, fetchSummary]);
 
   return {
     summaryData,

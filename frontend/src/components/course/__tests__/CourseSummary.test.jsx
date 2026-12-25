@@ -249,5 +249,63 @@ describe('CourseSummary Component', () => {
     fireEvent.click(generateBtn);
     expect(regenerateSummary).toHaveBeenCalledTimes(1);
   });
+
+  it('normalizes legacy thematic_modules core_theories in both rendering and Markdown copy', () => {
+    const writeText = vi.fn();
+    Object.assign(navigator, { clipboard: { writeText } });
+
+    const legacyPayload = {
+      ...mockSummaryData,
+      is_stale: true,
+      thematic_modules: [
+        {
+          module_title: 'Legacy Module',
+          lectures_covered: ['Lecture 1'],
+          core_theories: 'Legacy backend synthesis text for theories.',
+          key_takeaways: ['Takeaway 1']
+        }
+      ]
+    };
+
+    render(
+      <CourseSummary
+        courseName="Linear Algebra"
+        summaryData={legacyPayload}
+        regenerateSummary={vi.fn()}
+        currentTheme={mockTheme}
+      />
+    );
+
+    expect(screen.getByText(/Legacy backend synthesis text for theories/i)).toBeInTheDocument();
+    expect(screen.getByText(/New or updated lectures were detected/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /copy summary/i }));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining('Legacy backend synthesis text for theories.'));
+  });
+
+  it('persists exam checklist progress in localStorage across remounts', () => {
+    localStorage.clear();
+    const { unmount } = render(
+      <CourseSummary
+        courseName="Linear Algebra"
+        summaryData={mockSummaryData}
+        currentTheme={mockTheme}
+      />
+    );
+
+    fireEvent.click(screen.getByText('Perform Gaussian elimination and back-substitution'));
+    expect(screen.getByText('1 / 2 Completed')).toBeInTheDocument();
+    unmount();
+
+    render(
+      <CourseSummary
+        courseName="Linear Algebra"
+        summaryData={mockSummaryData}
+        currentTheme={mockTheme}
+      />
+    );
+    expect(screen.getByText('1 / 2 Completed')).toBeInTheDocument();
+    localStorage.clear();
+  });
 });
 

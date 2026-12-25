@@ -190,7 +190,8 @@ export default function HomeView({
   );
 
   const courseSummary = useCourseSummary(
-    activeCourseData?.course_name || selectedCourse
+    activeCourseData?.course_name || selectedCourse,
+    { enabled: courseViewTab === 'summary' }
   );
 
   // Automatically check for an existing course quiz on Course Quiz tab, but do NOT eagerly generate a new one
@@ -215,28 +216,6 @@ export default function HomeView({
       courseQuiz.fetchQuizHistory();
     }
   }, [courseViewTab, selectedCourse, courseQuiz.fetchQuizHistory]);
-
-  // Automatically fetch course summary if user is on Course Summary tab and no summary loaded yet
-  useEffect(() => {
-    if (
-      courseViewTab === 'summary' &&
-      selectedCourse &&
-      !courseSummary.summaryData &&
-      !courseSummary.loading &&
-      !courseSummary.error &&
-      !courseSummary.hasFetched
-    ) {
-      courseSummary.fetchSummary(false);
-    }
-  }, [
-    courseViewTab,
-    selectedCourse,
-    courseSummary.summaryData,
-    courseSummary.loading,
-    courseSummary.error,
-    courseSummary.hasFetched,
-    courseSummary.fetchSummary
-  ]);
 
   const omnibarValue = librarySearch !== undefined && librarySearch !== '' ? librarySearch : (urlInput || '');
   const isOmnibarVideoUrl = Boolean(selectedCourse && isTutor && isVideoUrlOrId(omnibarValue));

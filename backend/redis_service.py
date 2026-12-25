@@ -12,9 +12,13 @@ import os
 import re
 import json
 import time
+import uuid
 import hashlib
+import logging
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
+
+logger = logging.getLogger("lecturescribe.redis_service")
 
 try:
     from dotenv import load_dotenv
@@ -365,7 +369,65 @@ class RedisCacheService:
                 self.client.set(key, val_str)
             return True
         except Exception as e:
-            print(f"[Redis Cache Warning] Course summary cache write error: {e}")
+            logger.warning("[CourseSummary] Redis cache write error slug=%s error=%s", clean_slug, e)
+            return False
+
+    def delete_course_summary(self, course_slug: str) -> bool:
+        """Delete cached course summary under canonical ls:course_summary:{slug} key."""
+        if not self.client or not self.enabled or not course_slug:
+            return False
+
+        clean_slug = str(course_slug).strip().lower()
+        key = f"ls:course_summary:{clean_slug}"
+        try:
+            self.client.delete(key)
+            logger.info("[CourseSummary] state=cache_deleted key=%s", key)
+            return True
+        except Exception as e:
+            logger.warning("[CourseSummary] Redis cache delete error key=%s error=%s", key, e)
+            return False
+
+    def acquire_course_summary_lock(self, course_slug: str, ttl_seconds: int = 120) -> Optional[str]:
+        """Acquire a single-flight Redis lock for course summary synthesis.
+
+        Returns a lock token string if acquired, None if another worker holds the lock,
+        or an empty string '' if Redis is disabled/unavailable (fail-open).
+        """
+        if not self.client or not self.enabled or not course_slug:
+            return ""
+
+        clean_slug = str(course_slug).strip().lower()
+        key = f"ls:course_summary:lock:{clean_slug}"
+        token = uuid.uuid4().hex
+        try:
+            acquired = self.client.set(key, token, nx=True, ex=max(10, int(ttl_seconds)))
+            if acquired:
+                logger.info("[CourseSummary] state=lock_acquired key=%s ttl=%s", key, ttl_seconds)
+                return token
+            logger.info("[CourseSummary] state=lock_contended key=%s", key)
+            return None
+        except Exception as e:
+            logger.warning("[CourseSummary] Redis lock acquire error key=%s error=%s", key, e)
+            return ""
+
+    def release_course_summary_lock(self, course_slug: str, token: Optional[str]) -> bool:
+        """Release a single-flight course summary lock only if the token matches."""
+        if not self.client or not self.enabled or not course_slug or not token:
+            return False
+
+        clean_slug = str(course_slug).strip().lower()
+        key = f"ls:course_summary:lock:{clean_slug}"
+        try:
+            current = self.client.get(key)
+            if isinstance(current, bytes):
+                current = current.decode("utf-8", errors="ignore")
+            if current == token:
+                self.client.delete(key)
+                logger.info("[CourseSummary] state=lock_released key=%s", key)
+                return True
+            return False
+        except Exception as e:
+            logger.warning("[CourseSummary] Redis lock release error key=%s error=%s", key, e)
             return False
 
     # ---------------------------------------------------------

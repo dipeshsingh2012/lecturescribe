@@ -66,7 +66,10 @@ from backend.quiz_solver_service import (
     quick_solve_ephemeral_questions,
     stream_solve_quiz_record,
 )
-from backend.auth_dependencies import get_current_user as _ext_get_current_user
+from backend.auth_dependencies import (
+    get_current_user as _ext_get_current_user,
+    get_optional_current_user as _ext_get_optional_current_user,
+)
 
 # Import extraction and service modules
 from backend.video_client import (
@@ -703,8 +706,8 @@ class QuizGenerateRequest(BaseModel):
 
 
 class CourseSummaryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     regenerate: bool = False
-    user_email: Optional[str] = None
 
 
 class QuizAnswersRequest(BaseModel):
@@ -3875,9 +3878,11 @@ def rename_course_endpoint(
             old_slug = result.get("old_slug")
             new_slug = result.get("new_slug")
             for s in (old_slug, new_slug):
-                if s and hasattr(redis_cache, "client") and redis_cache.client:
-                    redis_cache.client.delete(f"course_quiz:{s}")
-                    redis_cache.client.delete(f"course_summary:{s}")
+                if s:
+                    if hasattr(redis_cache, "delete_course_summary"):
+                        redis_cache.delete_course_summary(s)
+                    if hasattr(redis_cache, "client") and redis_cache.client:
+                        redis_cache.client.delete(f"course_quiz:{s}")
         except Exception:
             pass
 
@@ -4319,16 +4324,77 @@ def import_course_lms_quiz_html(course_name: str, req: ImportLmsQuizHtmlRequest)
     }
 
 
+def _sample_lecture_cues_evenly(cues: List[Dict[str, Any]], max_cues: int = 36) -> List[Dict[str, Any]]:
+    """Sample transcript cues evenly across the full lecture (start/middle/end)."""
+    if not cues or len(cues) <= max_cues:
+        return list(cues or [])
+    step = (len(cues) - 1) / float(max(1, max_cues - 1))
+    indices = sorted({int(round(i * step)) for i in range(max_cues)})
+    return [cues[i] for i in indices if 0 <= i < len(cues)]
+
+
+def _compute_course_summary_fingerprint(lectures_meta: List[Dict[str, Any]]) -> str:
+    """Compute a deterministic 16-char SHA-256 fingerprint over catalog lectures and summary timestamps."""
+    import hashlib
+    entries = sorted(
+        f"{item.get('video_id', '')}:{item.get('summary_updated_at', '')}"
+        for item in (lectures_meta or [])
+        if item.get("video_id")
+    )
+    return hashlib.sha256("|".join(entries).encode("utf-8")).hexdigest()[:16]
+
+
+def _normalize_cached_course_summary(summary_obj: Dict[str, Any]) -> Dict[str, Any]:
+    """Repair LaTeX and normalize legacy thematic_modules.core_theories -> core_themes on read."""
+    repaired = repair_latex_in_structure(summary_obj)
+    if isinstance(repaired, dict) and isinstance(repaired.get("thematic_modules"), list):
+        repaired = dict(repaired)
+        repaired["thematic_modules"] = pinecone_rag_engine._normalize_course_summary_modules(
+            repaired["thematic_modules"]
+        )
+    return repaired
+
+
+def _compute_live_catalog_fingerprint(canonical_title: str) -> Optional[str]:
+    """Compute live catalog-only fingerprint to detect stale cached summaries."""
+    try:
+        info = db_manager.get_course_details(canonical_title, user_email=None)
+        lectures = (info or {}).get("lectures") or []
+        if not lectures:
+            return None
+        meta = []
+        for lect in lectures:
+            vid = lect.get("video_id") or lect.get("videoId")
+            if not vid:
+                continue
+            sums = db_manager.get_lecture_summaries(vid) or {}
+            updated_at = ""
+            for stype in ("comprehensive", "key_points", "brief", "study_guide"):
+                if sums.get(stype) and sums[stype].get("markdownText"):
+                    updated_at = str(sums[stype].get("updatedAt") or sums[stype].get("updated_at") or "")
+                    break
+            meta.append({"video_id": str(vid), "summary_updated_at": updated_at})
+        return _compute_course_summary_fingerprint(meta)
+    except Exception as exc:
+        logger.warning("[CourseSummary] state=fingerprint_error course=%s error=%s", canonical_title, exc)
+        return None
+
+
 def _execute_course_summary_pipeline(
     course_name: str,
     is_regenerate: bool = False,
     user_email: Optional[str] = None,
     progress_callback: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Core course summary pipeline with structured logging and real-time step tracing."""
+    """Core course summary pipeline with canonical slugging, single-flight locking, and SSE tracing."""
     clean_course = str(course_name).strip()
-    course_slug = to_course_slug(clean_course)
-    if not clean_course or not course_slug:
+    canonical_title = (
+        db_manager.resolve_course_canonical_name(clean_course)
+        if hasattr(db_manager, "resolve_course_canonical_name")
+        else clean_course
+    ) or clean_course
+    canonical_slug = to_course_slug(canonical_title) or to_course_slug(clean_course)
+    if not clean_course or not canonical_slug:
         raise HTTPException(status_code=400, detail="course_name parameter is required.")
 
     trace: List[Dict[str, Any]] = []
@@ -4344,7 +4410,6 @@ def _execute_course_summary_pipeline(
             "duration_ms": duration_ms,
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
         }
-        # Upsert by id in trace list so final trace has latest state for each step
         for idx, existing in enumerate(trace):
             if existing.get("id") == step_id:
                 trace[idx] = step
@@ -4352,11 +4417,10 @@ def _execute_course_summary_pipeline(
         else:
             trace.append(step)
 
-        log_line = f"[CourseSummary] [{course_slug}] [{stage}] {title}" + (f" — {detail}" if detail else "")
         if status in ("warn", "error"):
-            logger.warning(log_line)
+            logger.warning("[CourseSummary] slug=%s stage=%s title=%s detail=%s", canonical_slug, stage, title, detail)
         else:
-            logger.info(log_line)
+            logger.info("[CourseSummary] slug=%s stage=%s title=%s detail=%s", canonical_slug, stage, title, detail)
 
         if callable(progress_callback):
             try:
@@ -4378,14 +4442,29 @@ def _execute_course_summary_pipeline(
             except Exception:
                 pass
 
-    # 1. Check Redis Cache
+    def _finalize_cached(summary_obj: Dict[str, Any], cache_source: str) -> Dict[str, Any]:
+        normalized = _normalize_cached_course_summary(summary_obj)
+        saved_fp = normalized.get("source_fingerprint")
+        live_fp = _compute_live_catalog_fingerprint(canonical_title) if saved_fp else None
+        is_stale = bool(saved_fp and live_fp and saved_fp != live_fp)
+        normalized["is_stale"] = is_stale
+        return {
+            **normalized,
+            "course_slug": canonical_slug,
+            "course_name": normalized.get("course_name") or canonical_title,
+            "summary": normalized,
+            "generation_trace": trace,
+            "cache_source": cache_source,
+            "is_stale": is_stale,
+        }
+
+    # 1. Check Redis Cache (single canonical slug)
     if not is_regenerate and redis_cache:
         t_cache = time.perf_counter()
-        _emit("cache_redis", "cache", "Checking Redis cache", f"Looking up '{course_slug}'", status="running")
-        cached_summary = redis_cache.get_course_summary(course_slug)
+        _emit("cache_redis", "cache", "Checking Redis cache", f"Looking up '{canonical_slug}'", status="running")
+        cached_summary = redis_cache.get_course_summary(canonical_slug)
         cache_ms = max(1, int(round((time.perf_counter() - t_cache) * 1000)))
         if cached_summary and cached_summary.get("executive_summary"):
-            cached_summary = repair_latex_in_structure(cached_summary)
             _emit(
                 "cache_redis",
                 "cache",
@@ -4394,176 +4473,187 @@ def _execute_course_summary_pipeline(
                 status="done",
                 duration_ms=cache_ms,
             )
-            return {
-                **cached_summary,
-                "course_slug": cached_summary.get("course_slug") or course_slug,
-                "course_name": cached_summary.get("course_name") or clean_course,
-                "summary": cached_summary,
-                "generation_trace": trace,
-                "cache_source": "redis",
-            }
+            return _finalize_cached(cached_summary, "redis")
         _emit("cache_redis", "cache", "Redis cache miss", "Checking PostgreSQL persistence...", status="done", duration_ms=cache_ms)
 
     # 2. Check Database Persistence
     if not is_regenerate:
         t_db = time.perf_counter()
-        _emit("cache_pg", "cache", "Checking PostgreSQL archive", f"Querying saved summary for '{clean_course}'", status="running")
-        db_summary = db_manager.get_saved_course_summary(clean_course)
+        _emit("cache_pg", "cache", "Checking PostgreSQL archive", f"Querying saved summary for '{canonical_title}'", status="running")
+        db_summary = db_manager.get_saved_course_summary(canonical_title)
         db_ms = max(1, int(round((time.perf_counter() - t_db) * 1000)))
         if db_summary and db_summary.get("executive_summary"):
-            db_summary = repair_latex_in_structure(db_summary)
             if redis_cache:
-                redis_cache.set_course_summary(course_slug, db_summary, ttl_seconds=86400)
+                redis_cache.set_course_summary(canonical_slug, db_summary, ttl_seconds=86400)
             _emit(
                 "cache_pg",
                 "cache",
                 "Loaded persisted course summary from PostgreSQL",
-                f"Restored saved summary and warmed Redis cache",
+                "Restored saved summary and warmed Redis cache",
                 status="done",
                 duration_ms=db_ms,
             )
-            return {
-                **db_summary,
-                "course_slug": db_summary.get("course_slug") or course_slug,
-                "course_name": db_summary.get("course_name") or clean_course,
-                "summary": db_summary,
-                "generation_trace": trace,
-                "cache_source": "postgresql",
-            }
+            return _finalize_cached(db_summary, "postgresql")
         _emit("cache_pg", "cache", "No saved summary in PostgreSQL", "Starting fresh synthesis pipeline", status="done", duration_ms=db_ms)
     else:
         _emit("cache_bypass", "cache", "Regeneration requested", "Bypassing Redis & PostgreSQL caches for fresh synthesis", status="done", duration_ms=1)
 
-    # 3. Retrieve Course & Lecture list from DB
-    t_course = time.perf_counter()
-    _emit("load_course", "load", "Loading course lectures", f"Fetching lecture roster for '{clean_course}'", status="running")
-    course_info = db_manager.get_course_details(clean_course, user_email=user_email)
-    course_ms = max(1, int(round((time.perf_counter() - t_course) * 1000)))
-    if not course_info or not course_info.get("lectures"):
-        _emit("load_course", "error", "No recorded lectures found", f"Course '{clean_course}' has no available lectures", status="error", duration_ms=course_ms)
-        raise HTTPException(
-            status_code=404,
-            detail=f"Course '{clean_course}' not found or has no recorded lectures."
-        )
+    # 2b. Single-flight Redis lock to prevent cache-miss stampedes
+    lock_token: Optional[str] = ""
+    if redis_cache and hasattr(redis_cache, "acquire_course_summary_lock"):
+        lock_token = redis_cache.acquire_course_summary_lock(canonical_slug, ttl_seconds=120)
+        if lock_token is None:
+            _emit("lock_wait", "cache", "Synthesis already in progress", "Waiting for active generation to finish...", status="running")
+            for _ in range(30):
+                time.sleep(0.5)
+                waited = redis_cache.get_course_summary(canonical_slug)
+                if waited and waited.get("executive_summary") and not is_regenerate:
+                    _emit("lock_wait", "cache", "Loaded summary from active synthesis", "Avoided duplicate LLM call", status="done")
+                    return _finalize_cached(waited, "redis")
+                retry_token = redis_cache.acquire_course_summary_lock(canonical_slug, ttl_seconds=120)
+                if retry_token is not None:
+                    lock_token = retry_token
+                    break
 
-    canonical_title = course_info.get("course_name") or clean_course
-    lectures = course_info.get("lectures", [])
-    _emit(
-        "load_course",
-        "load",
-        f"Found {len(lectures)} lecture{'s' if len(lectures) != 1 else ''} in {canonical_title}",
-        "Inspecting saved lecture summaries and transcripts",
-        status="done",
-        duration_ms=course_ms,
-    )
-
-    # 4. Fetch saved summaries for each lecture (token-efficient input)
-    t_gather = time.perf_counter()
-    _emit("gather_lectures", "gather", "Gathering lecture summaries & transcripts", f"Reading {len(lectures)} lectures from database...", status="running")
-    lectures_with_summaries = []
-    with_summary_cnt = 0
-    with_cue_fallback_cnt = 0
-    for lect in lectures:
-        vid = lect.get("video_id") or lect.get("videoId")
-        if not vid:
-            continue
-        saved_vid = db_manager.get_saved_video(vid)
-        ltitle = lect.get("title") or lect.get("video_title") or (saved_vid.get("title") if saved_vid else None) or f"Lecture {vid}"
-
-        sums = db_manager.get_lecture_summaries(vid)
-        summary_text = ""
-        for stype in ("comprehensive", "key_points", "brief", "study_guide"):
-            if sums.get(stype) and sums[stype].get("markdownText"):
-                summary_text = sums[stype]["markdownText"]
-                break
-        if not summary_text and sums:
-            first_sum = next(iter(sums.values()), None)
-            if first_sum and first_sum.get("markdownText"):
-                summary_text = first_sum["markdownText"]
-
-        cues = (saved_vid.get("cues") if saved_vid else None) or []
-        if summary_text:
-            with_summary_cnt += 1
-        elif cues:
-            with_cue_fallback_cnt += 1
-
-        lectures_with_summaries.append({
-            "video_id": vid,
-            "title": ltitle,
-            "summary": summary_text,
-            "cues": cues[:25] if not summary_text else []
-        })
-
-    gather_ms = max(1, int(round((time.perf_counter() - t_gather) * 1000)))
-    if not lectures_with_summaries:
-        _emit("gather_lectures", "error", "No usable lecture data", "No lecture summaries or cues found", status="error", duration_ms=gather_ms)
-        raise HTTPException(
-            status_code=400,
-            detail=f"No lectures in course '{canonical_title}' are available to generate a course summary."
-        )
-
-    _emit(
-        "gather_lectures",
-        "gather",
-        f"Collected context from {len(lectures_with_summaries)} lectures",
-        f"{with_summary_cnt} with saved summaries · {with_cue_fallback_cnt} using transcript cues",
-        status="done",
-        duration_ms=gather_ms,
-    )
-
-    # 5. Generate Course Summary
-    t_csum = time.perf_counter()
     try:
-        summary_data = pinecone_rag_engine.generate_course_summary(
-            course_name=canonical_title,
-            lectures_data=lectures_with_summaries,
-            progress_callback=_forward_rag_step,
-        )
-        summary_data = dict(summary_data)
-        summary_data["response_time_ms"] = max(1, int(round((time.perf_counter() - t_csum) * 1000)))
-    except Exception as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Unable to generate course summary via AI model: {str(e)}"
+        # 3. Retrieve Catalog-Only Course & Lecture list (never mix private user_library into global cache)
+        t_course = time.perf_counter()
+        _emit("load_course", "load", "Loading course lectures", f"Fetching catalog roster for '{canonical_title}'", status="running")
+        course_info = db_manager.get_course_details(canonical_title, user_email=None)
+        course_ms = max(1, int(round((time.perf_counter() - t_course) * 1000)))
+        if not course_info or not course_info.get("lectures"):
+            _emit("load_course", "error", "No recorded lectures found", f"Course '{canonical_title}' has no available lectures", status="error", duration_ms=course_ms)
+            raise HTTPException(
+                status_code=404,
+                detail=f"Course '{canonical_title}' not found or has no recorded lectures."
+            )
+
+        canonical_title = course_info.get("course_name") or canonical_title
+        canonical_slug = to_course_slug(canonical_title) or canonical_slug
+        lectures = course_info.get("lectures", [])
+        _emit(
+            "load_course",
+            "load",
+            f"Found {len(lectures)} lecture{'s' if len(lectures) != 1 else ''} in {canonical_title}",
+            "Inspecting saved lecture summaries and transcripts",
+            status="done",
+            duration_ms=course_ms,
         )
 
-    # 6. Persist to Database & Cache
-    t_persist = time.perf_counter()
-    _emit("persist_summary", "persist", "Saving course summary", "Writing to PostgreSQL and warming Redis cache...", status="running")
-    db_manager.save_course_summary(canonical_title, summary_data)
-    canonical_slug = to_course_slug(canonical_title)
-    if canonical_slug and canonical_slug != course_slug:
-        db_manager.save_course_summary(clean_course, summary_data)
+        # 4. Fetch saved summaries for each lecture (with evenly sampled cue fallback)
+        t_gather = time.perf_counter()
+        _emit("gather_lectures", "gather", "Gathering lecture summaries & transcripts", f"Reading {len(lectures)} lectures from database...", status="running")
+        lectures_with_summaries = []
+        fingerprint_meta = []
+        with_summary_cnt = 0
+        with_cue_fallback_cnt = 0
+        for lect in lectures:
+            vid = lect.get("video_id") or lect.get("videoId")
+            if not vid:
+                continue
+            saved_vid = db_manager.get_saved_video(vid)
+            ltitle = lect.get("title") or lect.get("video_title") or (saved_vid.get("title") if saved_vid else None) or f"Lecture {vid}"
 
-    if redis_cache:
-        redis_cache.set_course_summary(course_slug, summary_data, ttl_seconds=86400)
-        if canonical_slug and canonical_slug != course_slug:
+            sums = db_manager.get_lecture_summaries(vid) or {}
+            summary_text = ""
+            summary_updated_at = ""
+            for stype in ("comprehensive", "key_points", "brief", "study_guide"):
+                if sums.get(stype) and sums[stype].get("markdownText"):
+                    summary_text = sums[stype]["markdownText"]
+                    summary_updated_at = str(sums[stype].get("updatedAt") or sums[stype].get("updated_at") or "")
+                    break
+            if not summary_text and sums:
+                first_sum = next(iter(sums.values()), None)
+                if first_sum and first_sum.get("markdownText"):
+                    summary_text = first_sum["markdownText"]
+                    summary_updated_at = str(first_sum.get("updatedAt") or first_sum.get("updated_at") or "")
+
+            cues = (saved_vid.get("cues") if saved_vid else None) or []
+            if summary_text:
+                with_summary_cnt += 1
+            elif cues:
+                with_cue_fallback_cnt += 1
+
+            fingerprint_meta.append({"video_id": str(vid), "summary_updated_at": summary_updated_at})
+            lectures_with_summaries.append({
+                "video_id": vid,
+                "title": ltitle,
+                "summary": summary_text,
+                "cues": _sample_lecture_cues_evenly(cues, max_cues=36) if not summary_text else []
+            })
+
+        gather_ms = max(1, int(round((time.perf_counter() - t_gather) * 1000)))
+        if not lectures_with_summaries:
+            _emit("gather_lectures", "error", "No usable lecture data", "No lecture summaries or cues found", status="error", duration_ms=gather_ms)
+            raise HTTPException(
+                status_code=400,
+                detail=f"No lectures in course '{canonical_title}' are available to generate a course summary."
+            )
+
+        _emit(
+            "gather_lectures",
+            "gather",
+            f"Collected context from {len(lectures_with_summaries)} lectures",
+            f"{with_summary_cnt} with saved summaries · {with_cue_fallback_cnt} using sampled transcript cues",
+            status="done",
+            duration_ms=gather_ms,
+        )
+
+        # 5. Generate Course Summary
+        t_csum = time.perf_counter()
+        try:
+            summary_data = pinecone_rag_engine.generate_course_summary(
+                course_name=canonical_title,
+                lectures_data=lectures_with_summaries,
+                progress_callback=_forward_rag_step,
+            )
+            summary_data = dict(summary_data)
+            summary_data["course_slug"] = canonical_slug
+            summary_data["source_fingerprint"] = _compute_course_summary_fingerprint(fingerprint_meta)
+            summary_data["is_stale"] = False
+            summary_data["response_time_ms"] = max(1, int(round((time.perf_counter() - t_csum) * 1000)))
+        except Exception as e:
+            logger.exception("[CourseSummary] state=synthesis_failed slug=%s error=%s", canonical_slug, e)
+            raise HTTPException(
+                status_code=502,
+                detail=f"Unable to generate course summary via AI model: {str(e)}"
+            )
+
+        # 6. Persist once under canonical slug in Database & Cache
+        t_persist = time.perf_counter()
+        _emit("persist_summary", "persist", "Saving course summary", "Writing to PostgreSQL and warming Redis cache...", status="running")
+        db_manager.save_course_summary(canonical_title, summary_data)
+        if redis_cache:
             redis_cache.set_course_summary(canonical_slug, summary_data, ttl_seconds=86400)
-        if user_email:
-            try:
-                redis_cache.invalidate_user(user_email)
-            except Exception:
-                pass
+            if user_email:
+                try:
+                    redis_cache.invalidate_user(user_email)
+                except Exception:
+                    pass
 
-    persist_ms = max(1, int(round((time.perf_counter() - t_persist) * 1000)))
-    total_ms = max(1, int(round((time.perf_counter() - t_total) * 1000)))
-    _emit(
-        "persist_summary",
-        "persist",
-        "Saved to PostgreSQL & Redis",
-        f"Completed end-to-end in {total_ms / 1000:.2f}s ({summary_data.get('model') or 'AI'})",
-        status="done",
-        duration_ms=persist_ms,
-    )
+        persist_ms = max(1, int(round((time.perf_counter() - t_persist) * 1000)))
+        total_ms = max(1, int(round((time.perf_counter() - t_total) * 1000)))
+        _emit(
+            "persist_summary",
+            "persist",
+            "Saved to PostgreSQL & Redis",
+            f"Completed end-to-end in {total_ms / 1000:.2f}s ({summary_data.get('model') or 'AI'})",
+            status="done",
+            duration_ms=persist_ms,
+        )
 
-    return {
-        **summary_data,
-        "course_slug": summary_data.get("course_slug") or course_slug,
-        "course_name": summary_data.get("course_name") or canonical_title,
-        "summary": summary_data,
-        "generation_trace": trace,
-        "cache_source": "generated",
-    }
+        return {
+            **summary_data,
+            "course_slug": canonical_slug,
+            "course_name": summary_data.get("course_name") or canonical_title,
+            "summary": summary_data,
+            "generation_trace": trace,
+            "cache_source": "generated",
+            "is_stale": False,
+        }
+    finally:
+        if lock_token and redis_cache and hasattr(redis_cache, "release_course_summary_lock"):
+            redis_cache.release_course_summary_lock(canonical_slug, lock_token)
 
 
 @app.get("/api/course/{course_name}/summary")
@@ -4571,16 +4661,21 @@ def _execute_course_summary_pipeline(
 def get_or_generate_course_summary(
     course_name: str,
     regenerate: bool = Query(False, description="Force regenerate course summary"),
-    email: Optional[str] = Query(None, description="User email"),
-    body: Optional[CourseSummaryRequest] = None
+    body: Optional[CourseSummaryRequest] = None,
+    current_user: Optional[Dict[str, Any]] = Depends(_ext_get_optional_current_user),
 ):
-    """Retrieve or generate course-level executive summary across all lectures using saved lecture summaries."""
+    """Retrieve or generate course-level executive summary across catalog lectures."""
     is_regenerate = regenerate or (body.regenerate if body else False)
-    user_email = (body.user_email if body and body.user_email else None) or email
+    if is_regenerate and not current_user:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required to regenerate course summary.",
+        )
+    actor_email = current_user.get("email") if current_user else None
     return _execute_course_summary_pipeline(
         course_name=course_name,
         is_regenerate=is_regenerate,
-        user_email=user_email,
+        user_email=actor_email,
     )
 
 
@@ -4589,14 +4684,19 @@ def get_or_generate_course_summary(
 def stream_course_summary(
     course_name: str,
     regenerate: bool = Query(False, description="Force regenerate course summary"),
-    email: Optional[str] = Query(None, description="User email"),
-    body: Optional[CourseSummaryRequest] = None
+    body: Optional[CourseSummaryRequest] = None,
+    current_user: Optional[Dict[str, Any]] = Depends(_ext_get_optional_current_user),
 ):
     """Stream real-time Course Summary pipeline steps (Copilot/thinking style) via Server-Sent Events."""
     import queue
 
     is_regenerate = regenerate or (body.regenerate if body else False)
-    user_email = (body.user_email if body and body.user_email else None) or email
+    if is_regenerate and not current_user:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required to regenerate course summary.",
+        )
+    actor_email = current_user.get("email") if current_user else None
 
     def event_stream():
         q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
@@ -4609,14 +4709,14 @@ def stream_course_summary(
                 result = _execute_course_summary_pipeline(
                     course_name=course_name,
                     is_regenerate=is_regenerate,
-                    user_email=user_email,
+                    user_email=actor_email,
                     progress_callback=_on_step,
                 )
                 q.put({"type": "result", "data": result})
             except HTTPException as http_exc:
                 q.put({"type": "error", "status_code": http_exc.status_code, "error": str(http_exc.detail)})
             except Exception as exc:
-                logger.error(f"[CourseSummary] Stream worker error: {exc}\n{traceback.format_exc()}")
+                logger.exception("[CourseSummary] Stream worker error error=%s", exc)
                 q.put({"type": "error", "status_code": 500, "error": str(exc)})
             finally:
                 q.put(None)
@@ -4628,7 +4728,6 @@ def stream_course_summary(
             try:
                 item = q.get(timeout=12)
             except queue.Empty:
-                # Keepalive SSE comment so proxies/browsers never drop long LLM generations
                 yield ": keepalive\n\n"
                 continue
             if item is None:
@@ -4650,16 +4749,16 @@ def stream_course_summary(
 @app.post("/api/course/{course_name}/summary/regenerate")
 def regenerate_course_summary_endpoint(
     course_name: str,
-    email: Optional[str] = Query(None, description="User email"),
-    body: Optional[CourseSummaryRequest] = None
+    body: Optional[CourseSummaryRequest] = None,
+    current_user: Dict[str, Any] = Depends(_ext_get_current_user),
 ):
     """Explicit convenience endpoint to force regenerate course-level executive summary."""
     logger.warning("[DEAD-CODE-AUDIT] Unexpected invocation of regenerate_course_summary_endpoint in backend/main.py")
     return get_or_generate_course_summary(
         course_name=course_name,
         regenerate=True,
-        email=email,
-        body=body
+        body=body,
+        current_user=current_user,
     )
 
 

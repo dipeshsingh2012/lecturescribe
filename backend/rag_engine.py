@@ -3740,6 +3740,163 @@ class Llama3PineconeRAGStore:
             f"Unable to generate course quiz for '{clean_course}'. All configured AI models failed or returned invalid responses."
         )
 
+    @staticmethod
+    def _sample_cues_evenly(cues: List[Dict[str, Any]], max_cues: int = 24) -> List[Dict[str, Any]]:
+        """Sample cues evenly across the full lecture instead of only taking the opening."""
+        if not cues or len(cues) <= max_cues:
+            return list(cues or [])
+        step = (len(cues) - 1) / float(max(1, max_cues - 1))
+        indices = sorted({int(round(i * step)) for i in range(max_cues)})
+        return [cues[i] for i in indices if 0 <= i < len(cues)]
+
+    @staticmethod
+    def _normalize_course_summary_modules(raw_modules: Any) -> List[Dict[str, Any]]:
+        """Normalize thematic_modules so core_themes is always populated (tolerates legacy core_theories)."""
+        if not isinstance(raw_modules, list):
+            return []
+        normalized: List[Dict[str, Any]] = []
+        for mod in raw_modules:
+            if not isinstance(mod, dict):
+                continue
+            themes = str(
+                mod.get("core_themes")
+                or mod.get("core_theories")
+                or mod.get("summary")
+                or mod.get("description")
+                or ""
+            ).strip()
+            mod_copy = dict(mod)
+            mod_copy["core_themes"] = themes
+            mod_copy.pop("core_theories", None)
+            normalized.append(mod_copy)
+        return normalized
+
+    @staticmethod
+    def _normalize_course_summary_formulas(raw_formulas: Any) -> List[Dict[str, Any]]:
+        """Normalize formula items to canonical keys (term, formula_or_def, significance)."""
+        if not isinstance(raw_formulas, list):
+            return []
+        normalized: List[Dict[str, Any]] = []
+        for item in raw_formulas:
+            if isinstance(item, dict):
+                term = (
+                    item.get("term")
+                    or item.get("name")
+                    or item.get("title")
+                    or item.get("concept")
+                    or item.get("formula_name")
+                    or "Core Concept"
+                )
+                formula = (
+                    item.get("formula_or_def")
+                    or item.get("formula")
+                    or item.get("equation")
+                    or item.get("definition")
+                    or item.get("math")
+                    or ""
+                )
+                sig = (
+                    item.get("significance")
+                    or item.get("description")
+                    or item.get("explanation")
+                    or item.get("notes")
+                    or ""
+                )
+                normalized.append({
+                    "term": term,
+                    "formula_or_def": formula,
+                    "significance": sig,
+                })
+            elif isinstance(item, str) and item.strip():
+                normalized.append({
+                    "term": "Key Formula / Definition",
+                    "formula_or_def": item.strip(),
+                    "significance": "",
+                })
+        return normalized
+
+    def _parse_and_validate_course_summary(
+        self,
+        raw_text: str,
+        clean_course: str,
+        course_slug: str,
+        num_lectures: int,
+        cs_logger: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """Parse, normalize, and structurally validate a generated course summary JSON."""
+        if not raw_text:
+            return None
+        try:
+            data = safe_json_loads_with_latex(raw_text)
+        except Exception as parse_err:
+            cs_logger.warning("[CourseSummary] state=json_parse_failed slug=%s error=%s", course_slug, parse_err)
+            return None
+
+        if not isinstance(data, dict):
+            return None
+        data = repair_latex_in_structure(data)
+
+        exec_sum = str(data.get("executive_summary") or "").strip()
+        if not exec_sum:
+            cs_logger.warning("[CourseSummary] state=validation_failed slug=%s reason=empty_executive_summary", course_slug)
+            return None
+
+        modules = self._normalize_course_summary_modules(
+            data.get("thematic_modules") or data.get("modules") or []
+        )
+        valid_modules = [m for m in modules if str(m.get("module_title") or "").strip() and m.get("core_themes")]
+        if not valid_modules:
+            cs_logger.warning(
+                "[CourseSummary] state=validation_failed slug=%s reason=missing_thematic_modules count=%s",
+                course_slug,
+                len(modules),
+            )
+            return None
+
+        raw_formulas = (
+            data.get("core_formulas_and_definitions")
+            or data.get("formulas_and_definitions")
+            or data.get("formulas")
+            or data.get("core_equations")
+            or data.get("key_formulas")
+            or []
+        )
+        normalized_formulas = self._normalize_course_summary_formulas(raw_formulas)
+
+        from backend.database import extract_lecture_topics
+        raw_lec_summaries = data.get("lecture_summaries") if isinstance(data.get("lecture_summaries"), list) else []
+        normalized_lec_summaries = []
+        for ls_item in raw_lec_summaries:
+            if isinstance(ls_item, dict):
+                ls_copy = dict(ls_item)
+                ls_copy["topics"] = extract_lecture_topics(
+                    course_summary_entry=ls_copy,
+                    explicit_topics=ls_copy.get("topics") or ls_copy.get("key_topics"),
+                )
+                normalized_lec_summaries.append(ls_copy)
+
+        min_required_lectures = max(1, int(num_lectures * 0.6)) if num_lectures > 0 else 0
+        if num_lectures > 0 and len(normalized_lec_summaries) < min_required_lectures:
+            cs_logger.warning(
+                "[CourseSummary] state=validation_failed slug=%s reason=low_lecture_coverage returned=%s expected=%s min_required=%s",
+                course_slug,
+                len(normalized_lec_summaries),
+                num_lectures,
+                min_required_lectures,
+            )
+            return None
+
+        return {
+            "course_name": clean_course,
+            "course_slug": course_slug,
+            "lecture_count": num_lectures,
+            "executive_summary": exec_sum,
+            "thematic_modules": modules,
+            "core_formulas_and_definitions": normalized_formulas,
+            "lecture_summaries": normalized_lec_summaries,
+            "master_exam_checklist": data.get("master_exam_checklist") if isinstance(data.get("master_exam_checklist"), list) else [],
+        }
+
     def generate_course_summary(
         self,
         course_name: str,
@@ -3748,19 +3905,18 @@ class Llama3PineconeRAGStore:
     ) -> Dict[str, Any]:
         """
         Synthesize comprehensive course-level summary across all lectures in the course
-        using saved lecture summaries (token-efficient, avoiding raw cue exhaustion).
+        via llm_router.invoke_chat with structural completeness validation.
         """
         import logging
-        import requests
+        from backend.llm_router import llm_router, TaskType
 
         cs_logger = logging.getLogger("lecturescribe.course_summary")
 
         def _emit(step_id: str, stage: str, title: str, detail: str = "", status: str = "running", duration_ms: Optional[int] = None) -> None:
-            log_msg = f"[CourseSummary] [{stage}] {title}" + (f" — {detail}" if detail else "")
             if status in ("warn", "error"):
-                cs_logger.warning(log_msg)
+                cs_logger.warning("[CourseSummary] stage=%s title=%s detail=%s", stage, title, detail)
             else:
-                cs_logger.info(log_msg)
+                cs_logger.info("[CourseSummary] stage=%s title=%s detail=%s", stage, title, detail)
             if callable(progress_callback):
                 try:
                     progress_callback({
@@ -3776,13 +3932,10 @@ class Llama3PineconeRAGStore:
                     pass
 
         t_prep = time.perf_counter()
-
         clean_course = str(course_name or "").strip()
         course_slug = re.sub(r'[^a-z0-9]+', '-', clean_course.lower()).strip('-')
         if not clean_course or not course_slug:
             raise ValueError("course_name is required.")
-        groq_key = os.getenv("GROQ_API_KEY", "")
-        gemini_key = os.getenv("GEMINI_API_KEY", "")
 
         valid_lectures = []
         for l in (lectures_data or []):
@@ -3790,12 +3943,7 @@ class Llama3PineconeRAGStore:
             ltitle = str(l.get("title") or l.get("video_title") or f"Lecture {vid}").strip()
             lsum = str(l.get("summary") or "").strip()
             cues = [c for c in (l.get("cues") or []) if (c.get("text") or "").strip()]
-            valid_lectures.append({
-                "video_id": vid,
-                "title": ltitle,
-                "summary": lsum,
-                "cues": cues
-            })
+            valid_lectures.append({"video_id": vid, "title": ltitle, "summary": lsum, "cues": cues})
 
         if not valid_lectures:
             valid_lectures = [{
@@ -3810,7 +3958,6 @@ class Llama3PineconeRAGStore:
         )
         num_lectures = len(valid_lectures)
 
-        # Build token-efficient summary syllabus
         syllabus_blocks = []
         from_saved_summary = 0
         from_cue_fallback = 0
@@ -3823,7 +3970,8 @@ class Llama3PineconeRAGStore:
             elif lect.get("cues"):
                 from_cue_fallback += 1
                 substantive = self._filter_substantive_cues(lect["cues"])
-                lsum = " ".join([c.get("text", "").strip() for c in substantive[:20]])
+                sampled = self._sample_cues_evenly(substantive, max_cues=24)
+                lsum = " ".join([c.get("text", "").strip() for c in sampled])
             if not lsum:
                 lsum = f"Core concepts and topics of {ltitle}."
 
@@ -3853,7 +4001,7 @@ class Llama3PineconeRAGStore:
             "3. Core Equations, Theorems & Definitions: List 4-8 critical mathematical formulas, definitions, or algorithms with standard LaTeX ($...$ or $$...$$) and clean explanations.\n"
             "4. Lecture-by-Lecture Synopsis: For every lecture in chronological order, provide a clear 1-2 paragraph synopsis and 3-4 bulleted key takeaways.\n"
             "5. Master Exam Study Checklist: 6-10 high-yield topics, trade-offs, and conceptual comparisons students must master for comprehensive exams.\n"
-            "6. Return ONLY a single valid JSON object matching this schema:\n"
+            "6. Return ONLY a single valid JSON object matching this exact schema:\n"
             "{\n"
             '  "executive_summary": "Paragraph 1...\\n\\nParagraph 2...",\n'
             '  "thematic_modules": [\n'
@@ -3861,17 +4009,14 @@ class Llama3PineconeRAGStore:
             '      "module_title": "Module 1: Foundations...",\n'
             '      "lectures_covered": ["Lecture 1: Intro", "Lecture 2: ..."],\n'
             '      "key_takeaways": ["Takeaway 1", "Takeaway 2"],\n'
-            '      "core_theories": "Synthesis of theories..."\n'
+            '      "core_themes": "Synthesis of core theories and themes..."\n'
             '    }\n'
             '  ],\n'
             '  "core_formulas_and_definitions": [\n'
             '    {\n'
             '      "term": "Loss Function / Mechanism Name",\n'
-            '      "name": "Loss Function / Mechanism Name",\n'
             '      "formula_or_def": "$$\\\\mathcal{L}_{\\\\theta} = \\\\frac{1}{m}\\\\sum_{i=1}^m (h_\\\\theta(x^{(i)}) - y^{(i)})^2$$",\n'
-            '      "formula": "$$\\\\mathcal{L}_{\\\\theta} = \\\\frac{1}{m}\\\\sum_{i=1}^m (h_\\\\theta(x^{(i)}) - y^{(i)})^2$$",\n'
-            '      "significance": "Optimization objective for empirical risk minimization.",\n'
-            '      "description": "Optimization objective for empirical risk minimization."\n'
+            '      "significance": "Optimization objective for empirical risk minimization."\n'
             '    }\n'
             '  ],\n'
             '  "lecture_summaries": [\n'
@@ -3891,248 +4036,76 @@ class Llama3PineconeRAGStore:
         )
         user_prompt = f"Course: {clean_course}\nTotal Lectures: {num_lectures}\n\nLectures Synthesis Input:\n{course_syllabus}"
 
-        def _clean_and_parse_course_summary_json(raw_text: str) -> Optional[Dict[str, Any]]:
-            if not raw_text:
-                return None
-            try:
-                data = safe_json_loads_with_latex(raw_text)
-            except Exception:
-                return None
+        t_llm = time.perf_counter()
+        _emit(
+            "llm_synthesis",
+            "llm",
+            "Synthesizing course summary via LLM router",
+            f"Routing {num_lectures} lectures (~{est_tokens:,} input tokens)...",
+            status="running",
+        )
 
-            if not isinstance(data, dict):
-                return None
-            data = repair_latex_in_structure(data)
-
-            exec_sum = str(data.get("executive_summary") or "").strip()
-            if not exec_sum:
-                return None
-
-            raw_formulas = (
-                data.get("core_formulas_and_definitions")
-                or data.get("formulas_and_definitions")
-                or data.get("formulas")
-                or data.get("core_equations")
-                or data.get("key_formulas")
-                or []
+        def _validate_candidate(raw_text: str, spec: Any) -> Optional[Dict[str, Any]]:
+            parsed = self._parse_and_validate_course_summary(
+                raw_text=raw_text,
+                clean_course=clean_course,
+                course_slug=course_slug,
+                num_lectures=num_lectures,
+                cs_logger=cs_logger,
             )
-            normalized_formulas = []
-            if isinstance(raw_formulas, list):
-                for f in raw_formulas:
-                    if isinstance(f, dict):
-                        term = (
-                            f.get("term")
-                            or f.get("name")
-                            or f.get("title")
-                            or f.get("concept")
-                            or f.get("formula_name")
-                            or "Core Concept"
-                        )
-                        formula = (
-                            f.get("formula_or_def")
-                            or f.get("formula")
-                            or f.get("equation")
-                            or f.get("definition")
-                            or f.get("math")
-                            or ""
-                        )
-                        sig = (
-                            f.get("significance")
-                            or f.get("description")
-                            or f.get("explanation")
-                            or f.get("notes")
-                            or ""
-                        )
-                        normalized_formulas.append({
-                            "term": term,
-                            "name": term,
-                            "formula_or_def": formula,
-                            "formula": formula,
-                            "significance": sig,
-                            "description": sig
-                        })
-                    elif isinstance(f, str) and f.strip():
-                        normalized_formulas.append({
-                            "term": "Key Formula / Definition",
-                            "name": "Key Formula / Definition",
-                            "formula_or_def": f.strip(),
-                            "formula": f.strip(),
-                            "significance": "",
-                            "description": ""
-                        })
+            if not parsed:
+                return None
+            provider_label = str(getattr(spec, "provider", "") or "AI").title()
+            model_name = str(getattr(spec, "name", "") or "routed")
+            parsed["model"] = f"{provider_label} {model_name}"
+            parsed["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            return parsed
 
-            from backend.database import extract_lecture_topics
-            raw_lec_summaries = data.get("lecture_summaries") if isinstance(data.get("lecture_summaries"), list) else []
-            normalized_lec_summaries = []
-            for ls_item in raw_lec_summaries:
-                if isinstance(ls_item, dict):
-                    ls_copy = dict(ls_item)
-                    ls_copy["topics"] = extract_lecture_topics(
-                        course_summary_entry=ls_copy,
-                        explicit_topics=ls_copy.get("topics") or ls_copy.get("key_topics"),
-                    )
-                    normalized_lec_summaries.append(ls_copy)
-
-            return {
-                "course_name": clean_course,
-                "course_slug": course_slug,
-                "lecture_count": num_lectures,
-                "executive_summary": exec_sum,
-                "thematic_modules": data.get("thematic_modules") if isinstance(data.get("thematic_modules"), list) else [],
-                "core_formulas_and_definitions": normalized_formulas,
-                "lecture_summaries": normalized_lec_summaries,
-                "master_exam_checklist": data.get("master_exam_checklist") if isinstance(data.get("master_exam_checklist"), list) else []
-            }
-
-        # 1. Groq
-        if groq_key:
-            for model_name in self.DEFAULT_GROQ_MODELS:
-                step_id = f"llm_groq_{model_name}"
-                t_model = time.perf_counter()
-                _emit(
-                    step_id,
-                    "llm",
-                    f"Synthesizing with Groq {model_name}",
-                    "Generating executive overview, thematic modules, formulas, and exam checklist...",
-                    status="running",
-                )
-                try:
-                    payload = {
-                        "model": model_name,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt}
-                        ],
-                        "response_format": {"type": "json_object"},
-                        "temperature": 0.3,
-                        "max_tokens": 4096
-                    }
-                    r = requests.post(
-                        "https://api.groq.com/openai/v1/chat/completions",
-                        headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
-                        json=payload,
-                        timeout=90
-                    )
-                    m_ms = max(1, int(round((time.perf_counter() - t_model) * 1000)))
-                    if r.status_code == 200:
-                        content = r.json()["choices"][0]["message"]["content"]
-                        parsed = _clean_and_parse_course_summary_json(content)
-                        if parsed:
-                            parsed["model"] = f"Groq {model_name}"
-                            parsed["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                            _emit(
-                                step_id,
-                                "llm",
-                                f"Synthesized with Groq {model_name}",
-                                f"{len(parsed['thematic_modules'])} modules · {len(parsed['core_formulas_and_definitions'])} formulas · {len(parsed['lecture_summaries'])} lectures · {len(parsed['master_exam_checklist'])} exam items",
-                                status="done",
-                                duration_ms=m_ms,
-                            )
-                            return parsed
-                        _emit(
-                            step_id,
-                            "llm",
-                            f"Groq {model_name} returned invalid JSON",
-                            "Trying next fallback model...",
-                            status="warn",
-                            duration_ms=m_ms,
-                        )
-                    else:
-                        err_snippet = (r.text or "")[:140].replace("\n", " ")
-                        _emit(
-                            step_id,
-                            "llm",
-                            f"Groq {model_name} failed (HTTP {r.status_code})",
-                            err_snippet or "Falling back to next model...",
-                            status="warn",
-                            duration_ms=m_ms,
-                        )
-                except Exception as e:
-                    m_ms = max(1, int(round((time.perf_counter() - t_model) * 1000)))
-                    _emit(
-                        step_id,
-                        "llm",
-                        f"Groq {model_name} error",
-                        str(e)[:160],
-                        status="warn",
-                        duration_ms=m_ms,
-                    )
-                    print(f"⚠️ [Groq Course Summary Warning] {e}")
-
-        # 2. Gemini
-        if gemini_key:
-            for model_name in self.DEFAULT_GEMINI_MODELS:
-                step_id = f"llm_gemini_{model_name}"
-                t_model = time.perf_counter()
-                _emit(
-                    step_id,
-                    "llm",
-                    f"Synthesizing with Gemini {model_name}",
-                    "Generating executive overview, thematic modules, formulas, and exam checklist...",
-                    status="running",
-                )
-                try:
-                    payload = {
-                        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                        "systemInstruction": {"parts": [{"text": system_prompt}]},
-                        "generationConfig": {"temperature": 0.3, "responseMimeType": "application/json", "maxOutputTokens": 4096}
-                    }
-                    api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
-                    resp = requests.post(api_url, headers={"Content-Type": "application/json"}, json=payload, timeout=90)
-                    m_ms = max(1, int(round((time.perf_counter() - t_model) * 1000)))
-                    if resp.status_code == 200:
-                        content = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                        parsed = _clean_and_parse_course_summary_json(content)
-                        if parsed:
-                            parsed["model"] = f"Gemini {model_name}"
-                            parsed["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                            _emit(
-                                step_id,
-                                "llm",
-                                f"Synthesized with Gemini {model_name}",
-                                f"{len(parsed['thematic_modules'])} modules · {len(parsed['core_formulas_and_definitions'])} formulas · {len(parsed['lecture_summaries'])} lectures · {len(parsed['master_exam_checklist'])} exam items",
-                                status="done",
-                                duration_ms=m_ms,
-                            )
-                            return parsed
-                        _emit(
-                            step_id,
-                            "llm",
-                            f"Gemini {model_name} returned invalid JSON",
-                            "Trying next fallback model...",
-                            status="warn",
-                            duration_ms=m_ms,
-                        )
-                    else:
-                        err_snippet = (resp.text or "")[:140].replace("\n", " ")
-                        _emit(
-                            step_id,
-                            "llm",
-                            f"Gemini {model_name} failed (HTTP {resp.status_code})",
-                            err_snippet or "Falling back to next model...",
-                            status="warn",
-                            duration_ms=m_ms,
-                        )
-                except Exception as e:
-                    m_ms = max(1, int(round((time.perf_counter() - t_model) * 1000)))
-                    _emit(
-                        step_id,
-                        "llm",
-                        f"Gemini {model_name} error",
-                        str(e)[:160],
-                        status="warn",
-                        duration_ms=m_ms,
-                    )
-                    print(f"⚠️ [Gemini Course Summary Warning] {e}")
+        result = llm_router.invoke_chat(
+            task_type=TaskType.COMPREHENSIVE_SUMMARY,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            est_tokens=est_tokens,
+            json_mode=True,
+            temperature=0.3,
+            max_tokens=8192,
+            groq_max_tokens=4096,
+            timeout=90,
+            validate_and_parse=_validate_candidate,
+            log_prefix="[CourseSummary]",
+            caller="generate_course_summary",
+            course_name=clean_course,
+        )
+        llm_ms = max(1, int(round((time.perf_counter() - t_llm) * 1000)))
+        if result:
+            coverage = len(result.get("lecture_summaries") or []) / float(max(1, num_lectures))
+            cs_logger.info(
+                "[CourseSummary] state=completed slug=%s model=%s duration_ms=%s coverage_ratio=%.2f",
+                course_slug,
+                result.get("model"),
+                llm_ms,
+                coverage,
+            )
+            _emit(
+                "llm_synthesis",
+                "llm",
+                f"Synthesized with {result.get('model') or 'AI'}",
+                f"{len(result['thematic_modules'])} modules · {len(result['core_formulas_and_definitions'])} formulas · {len(result['lecture_summaries'])} lectures · {len(result['master_exam_checklist'])} exam items",
+                status="done",
+                duration_ms=llm_ms,
+            )
+            return result
 
         _emit(
-            "llm_exhausted",
+            "llm_synthesis",
             "error",
-            "All AI models failed to generate course summary",
-            f"Tried Groq ({len(self.DEFAULT_GROQ_MODELS) if groq_key else 0}) and Gemini ({len(self.DEFAULT_GEMINI_MODELS) if gemini_key else 0}) models",
+            "All AI models failed to generate a valid course summary",
+            "LLM router exhausted candidates or responses failed completeness validation",
             status="error",
+            duration_ms=llm_ms,
         )
         raise RuntimeError(
-            f"Unable to generate course summary for '{clean_course}'. All configured AI models failed or returned invalid responses."
+            f"Unable to generate course summary for '{clean_course}'. All configured AI models failed or returned incomplete responses."
         )
 
     def generate_detailed_quiz_explanation(

@@ -9087,9 +9087,15 @@ class RelationalDBManager:
         )
         self._notebook_revisions_col_ready = True
 
+    _REVISION_RECENT_PLOT_WINDOW = 5
+    _REVISION_RECENT_MAX_IMAGE_CHARS = 524288  # ~512 KB base64 per plot in recent revisions
+
     @staticmethod
-    def _compact_revision_cells(cells: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
-        """Copy notebook cells while stripping large base64 PNG blobs from historical snapshots."""
+    def _compact_revision_cells(
+        cells: Optional[List[Dict[str, Any]]],
+        max_image_bytes: int = 2048,
+    ) -> List[Dict[str, Any]]:
+        """Copy notebook cells while stripping base64 image blobs exceeding max_image_bytes."""
         compact: List[Dict[str, Any]] = []
         for c in cells or []:
             if not isinstance(c, dict):
@@ -9104,7 +9110,7 @@ class RelationalDBManager:
                     if isinstance(o.get("data"), dict):
                         d = dict(o["data"])
                         for k in ("image/png", "image/jpeg"):
-                            if isinstance(d.get(k), str) and len(d[k]) > 2048:
+                            if isinstance(d.get(k), str) and len(d[k]) > max_image_bytes:
                                 d[k] = "<omitted_in_revision_snapshot>"
                         o["data"] = d
                     trimmed_outs.append(o)
@@ -9160,7 +9166,7 @@ class RelationalDBManager:
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         """Persist a compact versioned notebook snapshot, deduplicating identical consecutive auto-saves."""
         clean_id = (assignment_id or "").strip()
-        compact_cells = self._compact_revision_cells(cells)
+        compact_cells = self._compact_revision_cells(cells, max_image_bytes=self._REVISION_RECENT_MAX_IMAGE_CHARS)
         existing = self.get_notebook_revisions(clean_id)
         if source != "manual" and existing:
             if self._cells_source_signature(existing[-1].get("cells") or []) == self._cells_source_signature(compact_cells):
@@ -9178,6 +9184,12 @@ class RelationalDBManager:
             "cells": compact_cells,
         }
         updated = (existing + [revision])[-max(1, int(max_revisions)):]
+        # Keep plots intact on the most recent revisions; compact older ones to bound JSONB size
+        cutoff = max(0, len(updated) - self._REVISION_RECENT_PLOT_WINDOW)
+        for idx in range(cutoff):
+            older = dict(updated[idx])
+            older["cells"] = self._compact_revision_cells(older.get("cells"), max_image_bytes=2048)
+            updated[idx] = older
         conn = None
         try:
             conn = self._get_connection()

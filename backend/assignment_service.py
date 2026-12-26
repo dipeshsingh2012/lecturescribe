@@ -664,7 +664,7 @@ def generate_notebook_solution(
         "You are a university student completing a data science & machine learning lab assignment in Jupyter / Google Colab.\n"
         "Generate a genuine, top-to-bottom executable Jupyter Notebook (.ipynb) solution matching real high-scoring student submissions.\n"
         "Strict rules for authentic student submission:\n"
-        "1. Put a clean Markdown heading cell (`\"cell_type\": \"markdown\"`) with the exact part or question label requested (e.g. `## 1a`, `## 3c`, `## Question 1`) above each part's code cell—never merge distinct sub-parts or skip later tasks.\n"
+        "1. Put a descriptive Markdown heading cell (`\"cell_type\": \"markdown\"`) mapping the exact part or question label requested to a concise question title (e.g. `## 1a: Load Dataset and Inspect Missing Values`, `## 3c: Compare Validation RMSE Across Models`, `## Question 1: Exploratory Data Analysis`) above each part's code cell—never emit bare number-only headings like `## 1a`, and never merge distinct sub-parts or skip later tasks.\n"
         "2. Write practical, clean, direct Python code cells (`\"cell_type\": \"code\"`) without `# Step 1:` tutorial fluff or `print('====...')` AI banner giveaways:\n"
         "   - Reuse cleaned DataFrames and fitted models across cells in sequence instead of reloading raw uncleaned CSVs mid-notebook.\n"
         "   - Import and call any uploaded `.py` helper modules directly using their exact function signatures shown in `source_preview`.\n"
@@ -679,7 +679,7 @@ def generate_notebook_solution(
         "5. Output a valid JSON object matching:\n"
         "{\n"
         '  "cells": [\n'
-        '    {"cell_type": "markdown", "source": "## 1a"},\n'
+        '    {"cell_type": "markdown", "source": "## 1a: Load Dataset and Inspect Missing Values"},\n'
         '    {"cell_type": "code", "source": "import pandas as pd\\n..."},\n'
         '    {"cell_type": "markdown", "source": "Concise 2-sentence interpretation..."}\n'
         '  ]\n'

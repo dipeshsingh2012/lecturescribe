@@ -26,6 +26,41 @@ def test_compact_revision_cells_strips_large_png_blobs():
     assert compacted[0]["outputs"][0]["data"]["image/png"] == "<omitted_in_revision_snapshot>"
     assert compacted[0]["outputs"][0]["data"]["text/plain"] == "<Figure>"
 
+    # Recent revision window preserves plots up to _REVISION_RECENT_MAX_IMAGE_CHARS
+    recent_kept = RelationalDBManager._compact_revision_cells(
+        cells, max_image_bytes=RelationalDBManager._REVISION_RECENT_MAX_IMAGE_CHARS
+    )
+    assert recent_kept[0]["outputs"][0]["data"]["image/png"] == big_png
+
+
+def test_rehydrate_omitted_outputs_carries_over_matching_live_plots():
+    live_png = "iVBORw0KGgoAAAANSUhEUgAAAAE="
+    restored = [
+        {
+            "id": "c1",
+            "cell_type": "code",
+            "source": ["plt.plot([1, 2])"],
+            "outputs": [{"output_type": "display_data", "data": {"image/png": "<omitted_in_revision_snapshot>"}}],
+        },
+        {
+            "id": "c2",
+            "cell_type": "code",
+            "source": ["plt.plot([3, 4])"],
+            "outputs": [{"output_type": "display_data", "data": {"image/png": "<omitted_in_revision_snapshot>"}}],
+        },
+    ]
+    current = [
+        {
+            "id": "c1_now",
+            "cell_type": "code",
+            "source": ["plt.plot([1, 2])"],
+            "outputs": [{"output_type": "display_data", "data": {"image/png": live_png}}],
+        }
+    ]
+    hydrated = agent_svc._rehydrate_omitted_outputs(restored, current)
+    assert hydrated[0]["outputs"][0]["data"]["image/png"] == live_png
+    assert hydrated[1]["outputs"][0]["data"]["image/png"] == "<omitted_in_revision_snapshot>"
+
 
 def test_restore_notebook_revision_saves_pre_restore_checkpoint_and_persists(monkeypatch):
     stored = [

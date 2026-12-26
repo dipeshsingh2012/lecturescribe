@@ -575,7 +575,7 @@ def sync_markdown_cells_with_outputs(
         src = _source_to_str(c.get("source"))[:1200]
         if ctype == "code":
             seen_code = True
-            out = _summarize_cell_outputs(c.get("outputs"), max_chars=900)
+            out = _summarize_cell_outputs(c.get("outputs"), max_chars=3000)
             block = f"[Cell {idx} | id={cid} | code]\n{src}"
             if out:
                 block += f"\n[LIVE EXECUTED OUTPUT]\n{out}"
@@ -605,6 +605,7 @@ def sync_markdown_cells_with_outputs(
         "2. Compare every quoted number, statistic, p-value, decision, or table entry against the `[LIVE EXECUTED OUTPUT]` blocks above it.\n"
         "3. ONLY include a cell in `updates` if its numbers, decisions, or placeholders are missing or contradict the live executed outputs.\n"
         "4. If a cell is already accurate, DO NOT include it in `updates`. Preserve the student's prose voice and headings—no AI filler.\n"
+        "5. NEVER replace a Markdown cell with meta-commentary, reviewer critiques, or instructions about truncated stdout/display limits; if a `[LIVE EXECUTED OUTPUT]` preview appears truncated, skip that cell and do NOT include it in `updates`.\n"
         'Return strict JSON: {"updates": [{"cell_index": int, "cell_id": "str", "updated_source": "complete updated markdown", "reason": "short 1-line diff"}]}'
     )
     usr_prompt = (

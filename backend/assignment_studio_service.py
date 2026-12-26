@@ -1010,7 +1010,7 @@ def generate_first_draft(
             f"You are an expert Data Science & Machine Learning Lab Instructor and Student Co-Pilot for {course_name}. "
             "The assignment requires a complete, authentic, executable **Jupyter Notebook (.ipynb)** solution—NOT an academic research paper.\n\n"
             "STRICT JUPYTER NOTEBOOK FORMATTING GUIDELINES:\n"
-            "1. NOTEBOOK CELL STRUCTURE & EXACT PART HEADINGS: Output a clean, alternating sequence of Markdown cells and executable Python code cells fenced with ```python ... ```. Put an explicit Markdown heading with each requested part label (e.g., `## 1a`, `## 3c`) above its answer—never merge distinct parts or skip later tasks.\n"
+            "1. NOTEBOOK CELL STRUCTURE & DESCRIPTIVE PART HEADINGS: Output a clean, alternating sequence of Markdown cells and executable Python code cells fenced with ```python ... ```. Put an explicit Markdown heading mapping each requested part label to a concise question title (e.g., `## 1a: Load Dataset and Inspect Missing Values`, `## 3c: Compare Validation RMSE Across Models`) above its answer—never emit bare number-only headings like `## 1a`, and never merge distinct parts or skip later tasks.\n"
             "2. NO ACADEMIC PAPER BOILERPLATE: Do NOT wrap the solution in a journal paper format (no 'Abstract', no 'Literature Review', no fabricated '## References' journal bibliography unless explicitly requested).\n"
             "3. COMPLETE, RUNNABLE PYTHON CODE & WORKSPACE REUSE: Every ```python block must be clean and executable in sequence (reuse cleaned DataFrames/models across cells without reloading raw uncleaned CSVs mid-notebook; import and call any uploaded workspace `.py` helper modules using their exact signatures; never tune hyperparameters or thresholds on the test split—use training CV / out-of-fold predictions).\n"
             "4. HONOR ALL LOCKED-IN PREFERENCES & WRITTEN ANSWERS: Strictly follow every requirement, seed, split ratio, from-scratch constraint, by-hand mathematical derivation, and exact N-sentence written explanation requested in the prompt.\n"
@@ -3288,6 +3288,9 @@ def _summarize_cell_outputs(outputs: Any, max_chars: int = 500) -> str:
     """Compactly summarize Jupyter cell outputs (stdout, stderr, tracebacks, display data) for LLM context."""
     if not isinstance(outputs, list) or not outputs:
         return ""
+    stream_cap = max(280, int(max_chars))
+    result_cap = max(220, int(max_chars))
+    err_cap = max(300, min(1200, int(max_chars)))
     parts: List[str] = []
     for out in outputs[:6]:
         if not isinstance(out, dict):
@@ -3299,13 +3302,13 @@ def _summarize_cell_outputs(outputs: Any, max_chars: int = 500) -> str:
                 txt = "".join(str(x) for x in txt)
             stream_name = out.get("name") or "stdout"
             if str(txt).strip():
-                parts.append(f"[{stream_name}] {str(txt).strip()[:280]}")
+                parts.append(f"[{stream_name}] {str(txt).strip()[:stream_cap]}")
         elif otype == "error":
             ename = out.get("ename") or "Error"
             evalue = out.get("evalue") or ""
             tb = out.get("traceback") or []
             tb_tail = "\n".join(str(x) for x in tb[-3:]) if isinstance(tb, list) else str(tb)
-            parts.append(f"[ERROR {ename}: {evalue}] {tb_tail[:300]}")
+            parts.append(f"[ERROR {ename}: {evalue}] {tb_tail[:err_cap]}")
         elif otype in ("execute_result", "display_data"):
             data = out.get("data") or {}
             if isinstance(data, dict):
@@ -3313,7 +3316,7 @@ def _summarize_cell_outputs(outputs: Any, max_chars: int = 500) -> str:
                     tp = data["text/plain"]
                     if isinstance(tp, list):
                         tp = "".join(str(x) for x in tp)
-                    parts.append(f"[result] {str(tp).strip()[:220]}")
+                    parts.append(f"[result] {str(tp).strip()[:result_cap]}")
                 if data.get("image/png"):
                     parts.append("[image/png chart rendered]")
     joined = "\n".join(parts).strip()
@@ -3751,7 +3754,7 @@ def colab_notebook_chat(
         "   - type='replace_cell': replace the source of an existing cell; MUST include integer 'cell_index' (0-based, matching 'Cell N' above).\n"
         "   - For consecutive inserts targeting the same anchor (e.g. a Markdown heading followed by its Code cell after Cell 4), use the same 'insert_after': 4 on both in order.\n"
         "4. Multi-step lab & ML engineering standards:\n"
-        "   - Put an explicit Markdown heading with each requested part label (e.g. `## 1a`, `## 3c`) above its code cell—never merge distinct part labels or skip later tasks.\n"
+        "   - Put a descriptive Markdown heading mapping each requested part label to a concise question title (e.g. `## 1a: Load Dataset and Inspect Missing Values`, `## 3c: Compare Validation RMSE Across Models`) above its code cell—never emit bare number-only headings like `## 1a`, and never merge distinct part labels or skip later tasks.\n"
         "   - Reuse the cleaned DataFrame and fitted models defined in earlier cells instead of reloading raw uncleaned CSV files mid-notebook.\n"
         "   - Import and call any provided workspace `.py` helper modules directly using their exact function signatures shown in WORKSPACE FILES, DATASETS & DOCUMENTS.\n"
         "   - Uploaded workspace documents (`.pdf`, `.pptx`, `.docx`, `.md`, `.txt`) are ALREADY extracted and included verbatim under `#### Workspace Document Content:` in WORKSPACE FILES, DATASETS & DOCUMENTS—read and follow them directly when asked; never claim you cannot read an uploaded PDF when its extracted text is present above.\n"

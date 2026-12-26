@@ -155,4 +155,81 @@ describe('NotebookSecondOpinionModal', () => {
     expect(screen.getByTestId('second-opinion-score-delta')).toHaveTextContent('+10 vs v1');
     expect(formatSecondOpinionReportMarkdown(v2)).toContain('# Second Opinion Audit v2 — Ready to Submit (94/100)');
   });
+
+  it('detects stale audits, collapses them by default, marks removed cells, and supports selective issue checkboxes', () => {
+    const onRunAudit = vi.fn();
+    const onFixIssues = vi.fn();
+    const staleReport = {
+      ...SAMPLE_REPORT,
+      version: 1,
+      audit_id: 'audit_stale_1',
+      cell_count: 16,
+      issues: [
+        SAMPLE_REPORT.issues[0],
+        {
+          id: 'iss_2',
+          severity: 'warning',
+          category: 'visualization',
+          title: 'Missing Feature 2 plot',
+          cell_id: 'cell_live_1',
+          evidence: 'Only Feature 1 shown.',
+          suggested_fix: 'Add Feature 2 subplot.',
+        },
+      ],
+    };
+    const liveCells = [
+      { id: 'cell_live_1', cell_type: 'code', source: 'print(1)' },
+    ];
+
+    render(
+      <NotebookSecondOpinionModal
+        open
+        loading={false}
+        steps={[]}
+        report={staleReport}
+        currentCells={liveCells}
+        error={null}
+        onClose={vi.fn()}
+        onRunAudit={onRunAudit}
+        onStopAudit={vi.fn()}
+        onFixIssues={onFixIssues}
+      />
+    );
+
+    // Stale banner shown; outdated report collapsed by default
+    expect(screen.getByTestId('second-opinion-stale-banner')).toBeInTheDocument();
+    expect(screen.queryByTestId('second-opinion-score')).not.toBeInTheDocument();
+
+    // Expanding outdated audit reveals report + removed-cell chip + checkboxes
+    fireEvent.click(screen.getByRole('button', { name: /View Outdated Audit/i }));
+    expect(screen.getByTestId('second-opinion-score')).toHaveTextContent('84/100');
+    expect(screen.getAllByTestId('cell-removed-chip').length).toBeGreaterThanOrEqual(1);
+
+    // Uncheck first issue and verify only the second checked issue is sent
+    fireEvent.click(screen.getByLabelText(/Select issue Task 3 One-Way ANOVA missing/i));
+    fireEvent.click(screen.getByRole('button', { name: /Send 1 Issue\(s\) to Co-Pilot to Fix/i }));
+    expect(onFixIssues).toHaveBeenCalledWith([staleReport.issues[1]]);
+
+    // Run Fresh Audit CTA works directly from stale banner
+    fireEvent.click(screen.getByRole('button', { name: /Run Fresh Audit/i }));
+    expect(onRunAudit).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides the previous report while a new audit is streaming', () => {
+    render(
+      <NotebookSecondOpinionModal
+        open
+        loading={true}
+        steps={[{ id: 'audit', label: 'Auditing notebook', status: 'running' }]}
+        report={SAMPLE_REPORT}
+        error={null}
+        onClose={vi.fn()}
+        onRunAudit={vi.fn()}
+        onStopAudit={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByTestId('second-opinion-score')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Stop/i })).toBeInTheDocument();
+  });
 });

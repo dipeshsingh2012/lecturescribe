@@ -110,19 +110,41 @@ def _prepare_cells_preserving_ids(raw_cells: Optional[List[Dict[str, Any]]]) -> 
     return prepared
 
 
+def _compute_notebook_signature(cells: Optional[List[Dict[str, Any]]]) -> str:
+    """Deterministic FNV-1a 32-bit fingerprint of notebook cells (matches frontend computeNotebookSignature)."""
+    safe = [c for c in (cells or []) if isinstance(c, dict)]
+    h = 0x811C9DC5
+    for c in safe:
+        cid = str(c.get("id") or "").strip()
+        ctype = "code" if c.get("cell_type") == "code" else "markdown"
+        src = _source_to_str(c.get("source")).strip()
+        chunk = f"{cid}|{ctype}|{src}\n"
+        for ch in chunk:
+            h ^= ord(ch)
+            h = (h * 0x01000193) & 0xFFFFFFFF
+    return f"{len(safe)}:{h:08x}"
+
+
 def _format_audit_digest(cells: List[Dict[str, Any]]) -> str:
     """Format notebook cells with explicit 1-based index, cell_id, source, and executed outputs."""
     if not cells:
         return "Notebook has 0 cells."
+    max_src_chars = 6000
+    max_out_chars = 3000
     blocks: List[str] = []
     for idx, cell in enumerate(cells[:MAX_DIGEST_CELLS]):
         cid = cell.get("id") or f"cell_{idx + 1}"
         ctype = cell.get("cell_type", "code")
         src = _source_to_str(cell.get("source"))
-        src_preview = src[:1400] if src.strip() else "<EMPTY CELL>"
+        if not src.strip():
+            src_preview = "<EMPTY CELL>"
+        elif len(src) > max_src_chars:
+            src_preview = f"{src[:max_src_chars]}\n...[source truncated by audit viewer: {len(src) - max_src_chars} chars omitted]"
+        else:
+            src_preview = src
         block = f"[Cell #{idx + 1} | id={cid} | type={ctype}]\n{src_preview}"
         if ctype == "code":
-            out = _summarize_cell_outputs(cell.get("outputs"), max_chars=800)
+            out = _summarize_cell_outputs(cell.get("outputs"), max_chars=max_out_chars)
             block += f"\n[Executed Output]\n{out or '<NO OUTPUT — NOT EXECUTED OR EMPTY>'}"
         blocks.append(block)
     return "\n\n".join(blocks)
@@ -272,16 +294,21 @@ def _invoke_independent_audit_llm(
     reviewer_model: str,
     req_id: str,
     used_models: List[str],
+    prior_checklist_reqs: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Run an independent, skeptical grading audit against the brief, dataset, and real outputs."""
     sys_prompt = (
         f"You are an independent, rigorous university TA & senior data scientist auditing a completed Jupyter notebook for '{course_name}'.\n"
         "You did NOT write this notebook. Be strictly objective, skeptical, and thorough (zero sycophancy).\n"
-        "Audit the notebook across 4 dimensions:\n"
+        "Audit the notebook across 5 rules:\n"
         "1. RUBRIC COMPLETENESS: Check every task, sub-question, significance threshold, and dataset tab/sheet in the brief.\n"
         "2. MATH, STATS & CODE CORRECTNESS: Check statistical assumptions, formulas, grouping logic, edge cases, and silent bugs.\n"
         "3. OUTPUT GROUNDING: Verify markdown conclusions quote actual executed numbers; flag empty cells, heading-only stubs, or unexecuted cells.\n"
-        "4. REPRODUCIBILITY & VISUALS: Flag clean-room run failures, warnings, or unclear plots.\n"
+        "4. REPRODUCIBILITY & VISUALS: Flag clean-room run failures (ONLY if a clean-room run was actually performed), warnings, or unclear plots.\n"
+        "5. FAIRNESS & HARNESS GUARDRAILS:\n"
+        "   - NEVER flag a syntax error or truncated output caused by an `[...truncated by audit viewer...]` marker.\n"
+        "   - NEVER penalize or flag missing clean-room execution when CLEAN-ROOM FRESH KERNEL RUN RESULT says NOT REQUESTED.\n"
+        "   - NEVER deduct points or flag a defect for using a method/test explicitly mandated by the ASSIGNMENT BRIEF (e.g., if the brief mandates One-way ANOVA on all features, do NOT penalize running ANOVA on non-normal features; mention assumption caveats only as an optional 'suggestion' if helpful).\n"
         "Return STRICT JSON ONLY with keys:\n"
         '{\n'
         '  "verdict": "ready" | "minor_fixes" | "major_issues",\n'
@@ -293,14 +320,26 @@ def _invoke_independent_audit_llm(
         '}'
     )
     focus_block = f"\nSTUDENT FOCUS NOTES:\n{focus_notes.strip()}\n" if (focus_notes or "").strip() else ""
-    fresh_block = json.dumps(fresh_run)
+    fresh_block = (
+        json.dumps(fresh_run)
+        if fresh_run.get("performed")
+        else "NOT REQUESTED (Fresh Kernel Re-Run was left off; evaluate existing executed cell outputs directly and DO NOT penalize or flag missing clean-room execution)."
+    )
+    prior_block = (
+        "\nANCHORED RUBRIC CHECKLIST (re-evaluate these exact requirements for consistent scoring across versions; only add items if a brief requirement was genuinely missed):\n"
+        + json.dumps(prior_checklist_reqs)
+        + "\n"
+        if prior_checklist_reqs
+        else ""
+    )
     usr_prompt = (
         f"ASSIGNMENT BRIEF:\n{full_brief[:6000]}\n\n"
         f"WORKSPACE FILES & DATASET SCHEMA:\n{ds_ctx[:4000]}\n\n"
         f"RUNTIME ENVIRONMENT:\n{env_ctx[:600]}\n\n"
         f"CLEAN-ROOM FRESH KERNEL RUN RESULT:\n{fresh_block}\n"
+        f"{prior_block}"
         f"{focus_block}\n"
-        f"FULL NOTEBOOK CELLS & OUTPUTS:\n{notebook_digest[:18000]}\n\n"
+        f"FULL NOTEBOOK CELLS & OUTPUTS:\n{notebook_digest[:32000]}\n\n"
         "Return strict JSON audit report."
     )
     raw = _call_studio_llm(
@@ -411,6 +450,22 @@ def stream_notebook_second_opinion(
         ind_tag = "independent family" if independent_family else "alternate pass"
         yield _step_event("audit", f"Running independent audit ({chosen_label})", "running", f"Model: {chosen_label} ({ind_tag}) · Checking rubric, math, code & outputs…")
 
+        prior_checklist_reqs: List[str] = []
+        try:
+            prior_hist = db_manager.get_second_opinion_history(session_id) or []
+            for prev in reversed(prior_hist):
+                chk = prev.get("rubric_checklist") if isinstance(prev, dict) else None
+                if isinstance(chk, list) and len(chk) >= 3:
+                    prior_checklist_reqs = [
+                        str(item.get("requirement") or "").strip()
+                        for item in chk
+                        if isinstance(item, dict) and str(item.get("requirement") or "").strip()
+                    ][:15]
+                    if prior_checklist_reqs:
+                        break
+        except Exception:
+            prior_checklist_reqs = []
+
         used_models: List[str] = []
         parsed = _invoke_independent_audit_llm(
             course_name=course_name,
@@ -423,6 +478,7 @@ def stream_notebook_second_opinion(
             reviewer_model=chosen_model,
             req_id=req_id,
             used_models=used_models,
+            prior_checklist_reqs=prior_checklist_reqs or None,
         )
         actual_raw = used_models[-1] if used_models else chosen_model
         actual_ind = bool(_detect_model_family(author_model) and _detect_model_family(actual_raw) != _detect_model_family(author_model))
@@ -430,6 +486,8 @@ def stream_notebook_second_opinion(
         elapsed_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
         report = _normalize_audit_report(parsed, fresh_run, actual_raw, author_model, actual_ind, elapsed_ms, req_id)
         report["cell_count"] = len(prepared_cells)
+        report["notebook_signature"] = _compute_notebook_signature(prepared_cells)
+        report["audited_cell_ids"] = [str(c.get("id")) for c in prepared_cells if c.get("id")]
         versioned_report, history = db_manager.append_second_opinion_audit(session_id, report)
 
         yield _step_event(

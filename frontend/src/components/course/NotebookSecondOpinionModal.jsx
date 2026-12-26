@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   Box,
@@ -8,28 +8,15 @@ import {
   DialogActions,
   DialogContent,
   DialogTitle,
-  FormControl,
-  FormControlLabel,
   IconButton,
-  InputLabel,
-  MenuItem,
-  Select,
-  Switch,
-  TextField,
   Typography,
 } from '@mui/material';
-import { Check, Copy, History, RefreshCw, Scale, Sparkles, Square, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Eye, EyeOff, RefreshCw, Scale, Sparkles, X } from 'lucide-react';
 import ThinkingStepsTrace from '../common/ThinkingStepsTrace';
+import SecondOpinionControlsBar from './SecondOpinionControlsBar';
 import SecondOpinionReportView from './SecondOpinionReportView';
 import { formatSecondOpinionReportMarkdown } from '../../hooks/useNotebookSecondOpinion';
-
-const REVIEWER_OPTIONS = [
-  { value: 'auto', label: 'Auto (Different Model Family)' },
-  { value: 'openai/gpt-oss-120b', label: 'Groq GPT-OSS 120B' },
-  { value: 'qwen/qwen3.8-27b', label: 'Groq Qwen 3.8 27B' },
-  { value: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview' },
-  { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
-];
+import { evaluateAuditFreshness } from '../../utils/secondOpinionFreshness';
 
 export default function NotebookSecondOpinionModal({
   open,
@@ -39,6 +26,7 @@ export default function NotebookSecondOpinionModal({
   selectedVersion = null,
   onSelectVersion,
   report,
+  currentCells = [],
   error,
   authorModel = '',
   onClose,
@@ -51,6 +39,22 @@ export default function NotebookSecondOpinionModal({
   const [reviewerModel, setReviewerModel] = useState('auto');
   const [focusNotes, setFocusNotes] = useState('');
   const [copiedAudit, setCopiedAudit] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(!report);
+  const [showStaleReport, setShowStaleReport] = useState(false);
+  const [selectedIssueIds, setSelectedIssueIds] = useState(() => new Set());
+
+  const freshness = useMemo(() => evaluateAuditFreshness(report, currentCells), [report, currentCells]);
+
+  useEffect(() => {
+    setSettingsOpen(!report);
+    setShowStaleReport(false);
+    const defaultSelected = new Set(
+      (report?.issues || [])
+        .filter((i) => i.severity === 'critical' || i.severity === 'warning')
+        .map((i) => i.id)
+    );
+    setSelectedIssueIds(defaultSelected);
+  }, [report?.audit_id, report?.version, Boolean(report)]);
 
   const handleCopyAudit = async () => {
     const md = formatSecondOpinionReportMarkdown(report);
@@ -63,6 +67,7 @@ export default function NotebookSecondOpinionModal({
   };
 
   const handleRun = () => {
+    setShowStaleReport(false);
     onRunAudit?.({
       freshKernelRerun,
       reviewerModel: reviewerModel === 'auto' ? null : reviewerModel,
@@ -70,15 +75,24 @@ export default function NotebookSecondOpinionModal({
     });
   };
 
-  const actionableIssues = (report?.issues || []).filter(
-    (i) => i.severity === 'critical' || i.severity === 'warning'
-  );
+  const handleToggleIssue = (issueId) => {
+    setSelectedIssueIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(issueId)) next.delete(issueId);
+      else next.add(issueId);
+      return next;
+    });
+  };
+
+  const selectedIssues = (report?.issues || []).filter((i) => selectedIssueIds.has(i.id));
   const activeIdx = history.findIndex((h) => h.version === (report?.version ?? selectedVersion));
   const prevReport = activeIdx > 0 ? history[activeIdx - 1] : null;
   const scoreDelta =
     prevReport && typeof report?.overall_score === 'number' && typeof prevReport?.overall_score === 'number'
       ? report.overall_score - prevReport.overall_score
       : null;
+
+  const shouldRenderReport = Boolean(report) && !loading && (!freshness.isStale || showStaleReport);
 
   return (
     <Dialog
@@ -89,12 +103,7 @@ export default function NotebookSecondOpinionModal({
       aria-labelledby="notebook-second-opinion-title"
       slotProps={{
         paper: {
-          sx: {
-            bgcolor: '#202124',
-            color: '#e8eaed',
-            border: '1px solid #3c4043',
-            borderRadius: '12px',
-          },
+          sx: { bgcolor: '#202124', color: '#e8eaed', border: '1px solid #3c4043', borderRadius: '12px' },
         },
       }}
     >
@@ -109,7 +118,7 @@ export default function NotebookSecondOpinionModal({
           </Typography>
         </Box>
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
-          {report && (
+          {report && !loading && (
             <Button
               size="small"
               variant="outlined"
@@ -126,164 +135,144 @@ export default function NotebookSecondOpinionModal({
               {copiedAudit ? 'Copied' : 'Copy Audit'}
             </Button>
           )}
-          <IconButton size="small" onClick={onClose} aria-label="Close Second Opinion" sx={{ color: '#9aa0a6' }}>
+          <IconButton size="small" onClick={onClose} aria-label="Close Second Opinion" sx={{ color: '#cbd5e1', '&:hover': { color: '#ffffff', bgcolor: 'rgba(255,255,255,0.08)' } }}>
             <X size={16} />
           </IconButton>
         </Box>
       </DialogTitle>
 
-      <DialogContent dividers sx={{ borderColor: '#3c4043', p: 2, display: 'flex', flexDirection: 'column', gap: 2 }}>
-        <Box
-          sx={{
-            p: 1.5,
-            bgcolor: '#282a2c',
-            border: '1px solid #3c4043',
-            borderRadius: 2,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 1.5,
-          }}
-        >
-          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1.5 }}>
-            <FormControlLabel
-              control={
-                <Switch
-                  size="small"
-                  checked={freshKernelRerun}
-                  onChange={(e) => setFreshKernelRerun(e.target.checked)}
-                  slotProps={{ input: { 'aria-label': 'Fresh Kernel Re-Run' } }}
-                />
-              }
-              label={
-                <Typography variant="caption" sx={{ color: '#e8eaed', fontWeight: 600 }}>
-                  Fresh Kernel Re-Run (Restart &amp; Run All like clean Google Colab)
-                </Typography>
-              }
-            />
-            <FormControl size="small" sx={{ minWidth: 230 }}>
-              <InputLabel id="second-opinion-reviewer-label" sx={{ color: '#9aa0a6' }}>
-                Reviewer Model
-              </InputLabel>
-              <Select
-                labelId="second-opinion-reviewer-label"
-                label="Reviewer Model"
-                value={reviewerModel}
-                onChange={(e) => setReviewerModel(e.target.value)}
-                sx={{ color: '#e8eaed', fontSize: '0.8rem', '& .MuiOutlinedInput-notchedOutline': { borderColor: '#5f6368' } }}
-              >
-                {REVIEWER_OPTIONS.map((opt) => (
-                  <MenuItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </MenuItem>
-                ))}
-              </Select>
-            </FormControl>
-          </Box>
-
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-            <TextField
-              size="small"
-              fullWidth
-              label="Optional Focus Notes"
-              placeholder="e.g., Double-check Shapiro-Wilk per group, all 3 Excel tabs, and alpha=0.0001"
-              value={focusNotes}
-              onChange={(e) => setFocusNotes(e.target.value)}
-              slotProps={{
-                input: { sx: { color: '#e8eaed', fontSize: '0.82rem' } },
-              }}
-              sx={{
-                '& .MuiInputLabel-root': { color: '#9aa0a6' },
-                '& .MuiOutlinedInput-notchedOutline': { borderColor: '#5f6368' },
-              }}
-            />
-            {loading ? (
-              <Button
-                variant="outlined"
-                color="error"
-                size="small"
-                startIcon={<Square size={13} />}
-                onClick={onStopAudit}
-                sx={{ textTransform: 'none', minWidth: 110, height: 38 }}
-              >
-                Stop
-              </Button>
-            ) : (
-              <Button
-                variant="contained"
-                size="small"
-                startIcon={<RefreshCw size={13} />}
-                onClick={handleRun}
-                sx={{ textTransform: 'none', fontWeight: 700, minWidth: 120, height: 38, bgcolor: '#1a73e8' }}
-              >
-                {report ? 'Re-Audit' : 'Run Audit'}
-              </Button>
-            )}
-          </Box>
-          {authorModel && (
-            <Typography variant="caption" sx={{ color: '#9aa0a6' }}>
-              Authoring model: <strong>{authorModel}</strong> — Auto mode picks an independent model family with zero authoring chat bias.
-            </Typography>
-          )}
-        </Box>
+      <DialogContent dividers sx={{ borderColor: '#3c4043', p: 2, display: 'flex', flexDirection: 'column', gap: 1.75 }}>
+        <SecondOpinionControlsBar
+          loading={loading}
+          hasReport={Boolean(report)}
+          settingsOpen={settingsOpen}
+          onToggleSettings={() => setSettingsOpen((v) => !v)}
+          freshKernelRerun={freshKernelRerun}
+          onFreshKernelChange={setFreshKernelRerun}
+          reviewerModel={reviewerModel}
+          onReviewerModelChange={setReviewerModel}
+          focusNotes={focusNotes}
+          onFocusNotesChange={setFocusNotes}
+          authorModel={authorModel}
+          history={history}
+          selectedVersion={selectedVersion}
+          reportVersion={report?.version}
+          onSelectVersion={onSelectVersion}
+          scoreDelta={scoreDelta}
+          prevVersion={prevReport ? prevReport.version : null}
+          onRun={handleRun}
+          onStop={onStopAudit}
+        />
 
         {steps.length > 0 && <ThinkingStepsTrace steps={steps} isStreaming={loading} dark />}
-        {error && <Alert severity="error">{error}</Alert>}
-        {history.length > 0 && (
-          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-              <History size={15} color="#9aa0a6" />
-              <FormControl size="small" sx={{ minWidth: 260 }}>
-                <InputLabel id="second-opinion-version-label" sx={{ color: '#9aa0a6' }}>
-                  Audit Version
-                </InputLabel>
-                <Select
-                  labelId="second-opinion-version-label"
-                  label="Audit Version"
-                  value={report?.version ?? selectedVersion ?? history[history.length - 1].version}
-                  onChange={(e) => onSelectVersion?.(Number(e.target.value))}
-                  sx={{ color: '#e8eaed', fontSize: '0.78rem', '& .MuiOutlinedInput-notchedOutline': { borderColor: '#5f6368' } }}
-                >
-                  {[...history].reverse().map((item, idx) => (
-                    <MenuItem key={item.audit_id || `v-${item.version}`} value={item.version}>
-                      {`v${item.version}${idx === 0 ? ' (Latest)' : ''} — ${item.overall_score ?? 0}/100 · ${item.reviewer_model || 'Reviewer'}`}
-                    </MenuItem>
-                  ))}
-                </Select>
-              </FormControl>
+        {error && (
+          <Alert
+            severity="error"
+            sx={{
+              bgcolor: 'rgba(239, 68, 68, 0.16)',
+              color: '#fecaca',
+              border: '1px solid rgba(248, 113, 113, 0.45)',
+              '& .MuiAlert-icon': { color: '#fca5a5' },
+            }}
+          >
+            {error}
+          </Alert>
+        )}
+
+        {report && !loading && freshness.isStale && (
+          <Box
+            data-testid="second-opinion-stale-banner"
+            sx={{
+              p: 1.5,
+              borderRadius: 2,
+              bgcolor: '#2b2416',
+              border: '1px solid rgba(251, 191, 36, 0.55)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 1.25,
+            }}
+          >
+            <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 1, flex: 1, minWidth: 220 }}>
+              <AlertTriangle size={17} color="#fcd34d" style={{ marginTop: 2, flexShrink: 0 }} />
+              <Box>
+                <Typography variant="body2" sx={{ fontWeight: 700, color: '#fef3c7' }}>
+                  Outdated Audit{report.version ? ` (v${report.version})` : ''}
+                </Typography>
+                <Typography variant="caption" sx={{ color: '#fde68a', display: 'block' }}>
+                  {freshness.reason} Run a fresh audit for up-to-date findings.
+                </Typography>
+              </Box>
             </Box>
-            {scoreDelta !== null && prevReport && (
-              <Chip
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+              <Button
                 size="small"
-                data-testid="second-opinion-score-delta"
-                label={`${scoreDelta > 0 ? '+' : ''}${scoreDelta} vs v${prevReport.version}`}
+                variant="contained"
+                startIcon={<RefreshCw size={13} />}
+                onClick={handleRun}
+                sx={{ textTransform: 'none', fontWeight: 700, bgcolor: '#d97706', color: '#ffffff', '&:hover': { bgcolor: '#b45309' } }}
+              >
+                Run Fresh Audit
+              </Button>
+              <Button
+                size="small"
+                variant="outlined"
+                startIcon={showStaleReport ? <EyeOff size={13} /> : <Eye size={13} />}
+                onClick={() => setShowStaleReport((v) => !v)}
                 sx={{
-                  fontWeight: 700,
-                  bgcolor: scoreDelta > 0 ? 'rgba(16, 185, 129, 0.16)' : scoreDelta < 0 ? 'rgba(239, 68, 68, 0.16)' : '#303134',
-                  color: scoreDelta > 0 ? '#34d399' : scoreDelta < 0 ? '#f87171' : '#bdc1c6',
+                  textTransform: 'none',
+                  fontWeight: 600,
+                  color: '#fef3c7',
+                  borderColor: 'rgba(251, 191, 36, 0.65)',
+                  '&:hover': { bgcolor: 'rgba(251, 191, 36, 0.12)', borderColor: '#fcd34d' },
                 }}
-              />
-            )}
+              >
+                {showStaleReport ? 'Hide Outdated Audit' : 'View Outdated Audit'}
+              </Button>
+            </Box>
           </Box>
         )}
-        {report && (
-          <SecondOpinionReportView
-            report={report}
-            onJumpToCell={onJumpToCell}
-            onFixIssues={onFixIssues}
-          />
+
+        {shouldRenderReport && (
+          <Box
+            sx={
+              freshness.isStale
+                ? { p: 1.25, borderRadius: 2, border: '1px dashed rgba(251, 191, 36, 0.45)', bgcolor: 'rgba(251, 191, 36, 0.04)' }
+                : undefined
+            }
+          >
+            <SecondOpinionReportView
+              report={report}
+              liveCellIdSet={freshness.liveCellIdSet}
+              selectedIssueIds={selectedIssueIds}
+              onToggleIssue={handleToggleIssue}
+              onJumpToCell={onJumpToCell}
+              onFixIssues={onFixIssues}
+            />
+          </Box>
         )}
       </DialogContent>
 
-      {report && actionableIssues.length > 0 && (
-        <DialogActions sx={{ px: 2, py: 1.25, borderTop: '1px solid #3c4043' }}>
+      {shouldRenderReport && selectedIssues.length > 0 && (
+        <DialogActions sx={{ px: 2, py: 1.25, borderTop: '1px solid #3c4043', justifyContent: 'space-between' }}>
+          <Box>
+            {freshness.isStale && (
+              <Chip
+                size="small"
+                label="Outdated audit — re-audit recommended"
+                sx={{ bgcolor: '#2b2416', color: '#fde68a', border: '1px solid rgba(251, 191, 36, 0.5)', fontWeight: 600, fontSize: '0.74rem' }}
+              />
+            )}
+          </Box>
           <Button
             variant="contained"
             size="small"
             startIcon={<Sparkles size={14} />}
-            onClick={() => onFixIssues?.(actionableIssues)}
-            sx={{ textTransform: 'none', fontWeight: 700, bgcolor: '#1a73e8' }}
+            onClick={() => onFixIssues?.(selectedIssues)}
+            sx={{ textTransform: 'none', fontWeight: 700, color: '#ffffff', bgcolor: '#1a73e8', '&:hover': { bgcolor: '#1b66c9' } }}
           >
-            Send {actionableIssues.length} Issue(s) to Co-Pilot to Fix
+            Send {selectedIssues.length} Issue(s) to Co-Pilot to Fix
           </Button>
         </DialogActions>
       )}

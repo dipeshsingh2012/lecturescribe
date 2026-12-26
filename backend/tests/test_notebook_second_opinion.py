@@ -235,3 +235,54 @@ def test_second_opinion_request_forbids_extra_fields_and_enforces_rbac(monkeypat
             current_user={"user_id": "u_2", "role": "student"},
         )
     assert hist_exc.value.status_code == 403
+
+
+def test_audit_digest_and_prompt_guardrails_prevent_truncation_and_clean_room_false_positives(monkeypatch):
+    long_code = "x = 1\n" * 400 + "for feature in features:\n    print(feature)\n"
+    assert len(long_code) > 2000
+    long_out = "\n".join(f"Feature {i}  p=0.0001  Sig=True" for i in range(1, 50))
+    assert len(long_out) > 1200
+
+    digest = so_svc._format_audit_digest([
+        {
+            "id": "cell_long",
+            "cell_type": "code",
+            "source": [long_code],
+            "outputs": [{"output_type": "stream", "name": "stdout", "text": long_out}],
+        }
+    ])
+    assert "for feature in features:" in digest
+    assert "Feature 49" in digest
+
+    # Explicit truncation marker when cell source exceeds 6000 chars
+    huge_digest = so_svc._format_audit_digest([
+        {"id": "cell_huge", "cell_type": "code", "source": ["a = 1\n" * 1500], "outputs": []}
+    ])
+    assert "source truncated by audit viewer" in huge_digest
+
+    captured = {}
+
+    def _fake_llm(**kw):
+        captured["system_prompt"] = kw.get("system_prompt", "")
+        captured["user_prompt"] = kw.get("user_prompt", "")
+        return json.dumps({"verdict": "ready", "overall_score": 96, "summary": "Clean.", "rubric_checklist": [], "issues": [], "strengths": []})
+
+    monkeypatch.setattr(so_svc, "_call_studio_llm", _fake_llm)
+    so_svc._invoke_independent_audit_llm(
+        course_name="DS101",
+        full_brief="Task 3: Run One-way ANOVA on all features.",
+        ds_ctx="",
+        env_ctx="",
+        notebook_digest=digest,
+        fresh_run={"performed": False, "total_code_cells": 4, "passed_cells": 0, "failed_cells": 0, "failures": []},
+        focus_notes=None,
+        reviewer_model="openai/gpt-oss-120b",
+        req_id="req_guard",
+        used_models=[],
+        prior_checklist_reqs=["Task 1: Shapiro-Wilk", "Task 2: Group equality", "Task 3: ANOVA"],
+    )
+    assert "NOT REQUESTED" in captured["user_prompt"]
+    assert '"passed_cells": 0' not in captured["user_prompt"]
+    assert "ANCHORED RUBRIC CHECKLIST" in captured["user_prompt"]
+    assert "Task 3: ANOVA" in captured["user_prompt"]
+    assert "explicitly mandated by the ASSIGNMENT BRIEF" in captured["system_prompt"]

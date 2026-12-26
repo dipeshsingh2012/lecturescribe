@@ -1,5 +1,10 @@
-import { describe, it, expect } from 'vitest';
-import { computeNotebookCellDiff } from '../notebookDiff';
+import { describe, it, expect, beforeEach } from 'vitest';
+import {
+  computeNotebookCellDiff,
+  loadPendingDiffFromStorage,
+  savePendingDiffToStorage,
+  clearPendingDiffFromStorage
+} from '../notebookDiff';
 
 describe('computeNotebookCellDiff', () => {
   it('detects unchanged, modified, added, and removed cells by stable ID', () => {
@@ -45,5 +50,26 @@ describe('computeNotebookCellDiff', () => {
     const cells = [{ id: 'c1', cell_type: 'markdown', source: '# Title' }];
     const diff = computeNotebookCellDiff(cells, cells);
     expect(diff.summary.hasChanges).toBe(false);
+  });
+
+  it('persists and restores pendingDiff + lightweight preAgentCells across refresh via localStorage', () => {
+    localStorage.clear();
+    const before = [{ id: 'c1', cell_type: 'code', source: 'x = 1', outputs: [{ output_type: 'stream', text: 'huge' }] }];
+    const after = [
+      { id: 'c1', cell_type: 'code', source: 'x = 1' },
+      { cell_type: 'code', source: 'y = 2' }
+    ];
+    const diff = { ...computeNotebookCellDiff(before, after), showDiffs: true };
+
+    savePendingDiffToStorage('sess_123', diff, before);
+    const restored = loadPendingDiffFromStorage('sess_123');
+    expect(restored).not.toBeNull();
+    expect(restored.pendingDiff.summary.addedCount).toBe(1);
+    expect(restored.pendingDiff.cellChangesById.idx_1.newSource).toBe('y = 2');
+    expect(restored.preAgentCells).toHaveLength(1);
+    expect(restored.preAgentCells[0].outputs).toEqual([]);
+
+    clearPendingDiffFromStorage('sess_123');
+    expect(loadPendingDiffFromStorage('sess_123')).toBeNull();
   });
 });

@@ -119,6 +119,12 @@ describe('ColabNotebookEditor Component', () => {
 
     await waitFor(() => {
       expect(screen.getByText(/Defined undefined_var before printing/i)).toBeInTheDocument();
+      const diffEl = screen.getByTestId(/cell-suggestion-diff-/);
+      expect(diffEl).toBeInTheDocument();
+      expect(diffEl).toHaveTextContent('Inline Diff');
+      expect(diffEl).toHaveTextContent('+1');
+      expect(diffEl).toHaveTextContent('-0');
+      expect(diffEl).toHaveTextContent('undefined_var = 42');
     });
 
     const applyBtn = screen.getByRole('button', { name: /Apply Code/i });
@@ -127,6 +133,7 @@ describe('ColabNotebookEditor Component', () => {
     await waitFor(() => {
       const textarea = screen.getByDisplayValue(/undefined_var = 42/i);
       expect(textarea).toBeInTheDocument();
+      expect(screen.queryByTestId(/cell-suggestion-diff-/)).not.toBeInTheDocument();
       expect(screen.queryByTestId('notebook-cell-outputs')).not.toBeInTheDocument();
     });
   });
@@ -417,6 +424,7 @@ describe('ColabNotebookEditor Component', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Explain$/i }));
     await waitFor(() => {
       expect(screen.getByText(/Prints bad_var to stdout/i)).toBeInTheDocument();
+      expect(screen.queryByTestId(/cell-suggestion-diff-/)).not.toBeInTheDocument();
     });
 
     // Fix -> Apply -> Undo restores original code
@@ -1355,5 +1363,117 @@ describe('ColabNotebookEditor Component', () => {
     expect(chatPayloads[0].replace_history).toBe(true);
     expect(chatPayloads[0].chat_history).toEqual([]);
     expect(screen.queryByText(/I cannot read PDFs\./i)).not.toBeInTheDocument();
+  });
+
+  it('renders a Run Cell placeholder instead of a broken image for omitted revision plots', () => {
+    const nbOmitted = {
+      nbformat: 4,
+      nbformat_minor: 5,
+      metadata: {},
+      cells: [
+        {
+          id: 'c_plot',
+          cell_type: 'code',
+          execution_count: 1,
+          source: ['plt.plot([1, 2])'],
+          outputs: [
+            {
+              output_type: 'display_data',
+              data: { 'image/png': '<omitted_in_revision_snapshot>' }
+            }
+          ]
+        }
+      ]
+    };
+
+    render(
+      <ColabNotebookEditor
+        courseSlug="data-science-lab"
+        sessionId="sess_omitted_plot"
+        notebookJson={nbOmitted}
+        draftMarkdown="```python\nplt.plot([1, 2])\n```"
+      />
+    );
+
+    expect(screen.getByTestId('omitted-revision-plot')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Run Cell/i })).toBeInTheDocument();
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+  });
+
+  it('shows one-click Apply Fixes to Notebook button on mode=discuss audit replies', async () => {
+    const agentPayloads = [];
+    global.fetch = vi.fn().mockImplementation(async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes('/notebook/agent-stream')) {
+        agentPayloads.push(JSON.parse(opts.body || '{}'));
+        const sse = `data: ${JSON.stringify({ type: 'done', status: 'success', mode: 'execute', reply: 'Applied all audit fixes.', notebook_json: { cells: [{ id: 'c1', cell_type: 'code', source: ['print(1)'], outputs: [] }] }, draft_markdown: '```python\nprint(1)\n```' })}\n\n`;
+        return {
+          ok: true,
+          status: 200,
+          body: new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(sse));
+              controller.close();
+            }
+          })
+        };
+      }
+      if (u.includes('/assignments/studio/sess_audit_fix') && (!opts.method || opts.method === 'GET')) {
+        return {
+          ok: true,
+          json: async () => ({
+            session_id: 'sess_audit_fix',
+            assignment_id: 'sess_audit_fix',
+            title: 'Audit_Lab.ipynb',
+            notebook_json: { cells: [{ id: 'c1', cell_type: 'code', source: ['print(1)'], outputs: [] }] },
+            draft_markdown: '```python\nprint(1)\n```',
+            chat_history: [
+              { message_id: 'msg_u0', role: 'user', content: 'What is a p-value?' },
+              {
+                message_id: 'msg_a0',
+                role: 'assistant',
+                content: 'A p-value measures how extreme your test statistic is under H0.',
+                has_actionable_changes: false,
+                agent_steps: [{ id: 'plan', label: 'Formulated collaborative discussion', detail: 'Model: Gemini · mode=discuss · 0 cells modified', status: 'done' }]
+              },
+              { message_id: 'msg_u1', role: 'user', content: 'Audit my notebook' },
+              {
+                message_id: 'msg_a1',
+                role: 'assistant',
+                content: '### Audit Report\n1. Complete visualizations for Features 1, 2, 4.',
+                has_actionable_changes: true,
+                action_label: 'Apply 3 Audit Fixes',
+                agent_steps: [{ id: 'plan', label: 'Formulated collaborative discussion', detail: 'Model: Gemini · mode=discuss · 0 cells modified', status: 'done' }]
+              }
+            ]
+          })
+        };
+      }
+      if (u.includes('/notebook/files')) {
+        return { ok: true, json: async () => ({ status: 'success', files: [] }) };
+      }
+      return { ok: true, json: async () => ({ status: 'success' }) };
+    });
+
+    render(
+      <LectureScribeNotebook
+        courseName="Data Science Lab"
+        initialSessionId="sess_audit_fix"
+        onClose={vi.fn()}
+      />
+    );
+
+    const applyFixBtn = await screen.findByRole('button', { name: /Apply 3 Audit Fixes/i });
+    expect(applyFixBtn).toBeInTheDocument();
+    // Pure Q&A message with has_actionable_changes=false must NOT render a fallback Apply button
+    expect(screen.queryByRole('button', { name: /Apply Fixes to Notebook/i })).not.toBeInTheDocument();
+    fireEvent.click(applyFixBtn);
+
+    await waitFor(() => {
+      expect(agentPayloads).toHaveLength(1);
+    });
+    expect(agentPayloads[0].message).toMatch(/Apply all fixes/i);
+    expect(agentPayloads[0].message).toMatch(/do not clear existing cells/i);
+    expect(agentPayloads[0].message).toMatch(/Complete visualizations for Features 1, 2, 4/i);
   });
 });

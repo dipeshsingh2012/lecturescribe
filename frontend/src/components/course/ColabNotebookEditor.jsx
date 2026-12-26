@@ -1029,6 +1029,7 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
         data-testid="notebook-cell-outputs"
         sx={{
           bgcolor: '#f8fafc',
+          color: '#0f172a',
           borderTop: hideMenu ? 'none' : '1px solid #cbd5e1',
           p: 1.5,
           display: 'flex',
@@ -1073,11 +1074,54 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
 
           if (out.output_type === 'display_data' || out.output_type === 'execute_result') {
             const data = out.data || {};
-            if (data['image/png']) {
+            const imgMime = data['image/png'] ? 'image/png' : (data['image/jpeg'] ? 'image/jpeg' : null);
+            if (imgMime) {
+              const rawImg = String(data[imgMime] || '');
+              if (rawImg.startsWith('<omitted_')) {
+                return (
+                  <Box
+                    key={oIdx}
+                    data-testid="omitted-revision-plot"
+                    sx={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 1,
+                      px: 1.5,
+                      py: 1,
+                      borderRadius: 1,
+                      bgcolor: colabDark ? 'rgba(245, 158, 11, 0.1)' : '#fffbeb',
+                      border: colabDark ? '1px dashed rgba(245, 158, 11, 0.45)' : '1px dashed #f59e0b'
+                    }}
+                  >
+                    <Typography variant="caption" sx={{ color: colabDark ? '#fde68a' : '#92400e', fontWeight: 600 }}>
+                      Plot omitted in older revision snapshot — run this cell to regenerate.
+                    </Typography>
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      disabled={runningCellIdx === idx || runningAll || !baseStudioUrl}
+                      startIcon={<Play size={11} />}
+                      onClick={() => handleRunCell(idx)}
+                      sx={{
+                        textTransform: 'none',
+                        fontSize: '0.72rem',
+                        fontWeight: 700,
+                        py: 0.2,
+                        color: colabDark ? '#fbbf24' : '#b45309',
+                        borderColor: colabDark ? 'rgba(251, 191, 36, 0.5)' : '#f59e0b'
+                      }}
+                    >
+                      Run Cell
+                    </Button>
+                  </Box>
+                );
+              }
               return (
                 <Box key={oIdx} sx={{ textAlign: 'center', bgcolor: '#ffffff', p: 1, borderRadius: 1, border: '1px solid #e2e8f0' }}>
                   <img
-                    src={`data:image/png;base64,${data['image/png']}`}
+                    src={`data:${imgMime};base64,${rawImg}`}
                     alt={`Cell ${idx + 1} plot output`}
                     style={{ maxWidth: '100%', height: 'auto', borderRadius: 4 }}
                   />
@@ -1093,13 +1137,14 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                   sx={{
                     overflowX: 'auto',
                     bgcolor: '#ffffff',
+                    color: '#0f172a',
                     p: 1,
                     borderRadius: 1,
                     border: '1px solid #e2e8f0',
                     fontSize: '0.78rem',
-                    '& table': { borderCollapse: 'collapse', width: '100%' },
-                    '& th, & td': { border: '1px solid #cbd5e1', p: '4px 8px', textAlign: 'left' },
-                    '& th': { bgcolor: '#f1f5f9', fontWeight: 700 }
+                    '& table': { borderCollapse: 'collapse', width: '100%', color: '#0f172a' },
+                    '& th, & td': { border: '1px solid #cbd5e1', p: '4px 8px', textAlign: 'left', color: '#0f172a' },
+                    '& th': { bgcolor: '#f1f5f9', color: '#0f172a', fontWeight: 700 }
                   }}
                   dangerouslySetInnerHTML={{ __html: safeHtml }}
                 />
@@ -1161,7 +1206,9 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                       py: 0.25,
                       px: 1.2,
                       bgcolor: '#dc2626',
-                      '&:hover': { bgcolor: '#b91c1c' }
+                      color: '#ffffff',
+                      '&:hover': { bgcolor: '#b91c1c' },
+                      '&.Mui-disabled': { bgcolor: '#dc2626', color: '#ffffff', opacity: 0.72 }
                     }}
                   >
                     {assistingIdx === idx ? 'Diagnosing...' : 'Fix with Co-Pilot'}
@@ -1219,7 +1266,16 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
             onClick={handleRunAll}
             startIcon={runningAll ? <CircularProgress size={13} color="inherit" /> : <Play size={13} />}
             aria-label="Run All Cells"
-            sx={{ textTransform: 'none', fontWeight: 700, fontSize: '0.74rem', py: 0.35, bgcolor: '#059669', '&:hover': { bgcolor: '#047857' } }}
+            sx={{
+              textTransform: 'none',
+              fontWeight: 700,
+              fontSize: '0.74rem',
+              py: 0.35,
+              color: '#ffffff',
+              bgcolor: '#059669',
+              '&:hover': { bgcolor: '#047857' },
+              '&.Mui-disabled': { bgcolor: '#059669', color: '#ffffff', opacity: 0.72 }
+            }}
           >
             {runningAll ? 'Running All...' : 'Run All'}
           </Button>
@@ -1228,7 +1284,13 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
             variant="outlined"
             onClick={() => handleAddCell('code')}
             startIcon={<Plus size={13} />}
-            sx={{ textTransform: 'none', fontWeight: 600, fontSize: '0.73rem', py: 0.3 }}
+            sx={{
+              textTransform: 'none',
+              fontWeight: 600,
+              fontSize: '0.73rem',
+              py: 0.3,
+              ...(colabDark ? { color: '#e8eaed', borderColor: '#5f6368', '&:hover': { bgcolor: '#303134', borderColor: '#9aa0a6' } } : {})
+            }}
           >
             Code
           </Button>
@@ -1237,7 +1299,13 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
             variant="outlined"
             onClick={() => handleAddCell('markdown')}
             startIcon={<Plus size={13} />}
-            sx={{ textTransform: 'none', fontWeight: 600, fontSize: '0.73rem', py: 0.3 }}
+            sx={{
+              textTransform: 'none',
+              fontWeight: 600,
+              fontSize: '0.73rem',
+              py: 0.3,
+              ...(colabDark ? { color: '#e8eaed', borderColor: '#5f6368', '&:hover': { bgcolor: '#303134', borderColor: '#9aa0a6' } } : {})
+            }}
           >
             Markdown
           </Button>
@@ -1292,7 +1360,17 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
             startIcon={<FolderOpen size={13} />}
             onClick={() => setFilesOpen((v) => !v)}
             aria-label="Toggle Workspace Files"
-            sx={{ textTransform: 'none', fontWeight: 600, fontSize: '0.73rem', py: 0.3 }}
+            sx={{
+              textTransform: 'none',
+              fontWeight: 600,
+              fontSize: '0.73rem',
+              py: 0.3,
+              ...(filesOpen
+                ? { bgcolor: '#1a73e8', color: '#ffffff', '&:hover': { bgcolor: '#1b66c9' } }
+                : colabDark
+                  ? { color: '#e8eaed', borderColor: '#5f6368', '&:hover': { bgcolor: '#303134', borderColor: '#9aa0a6' } }
+                  : {})
+            }}
           >
             Files{workspaceFiles.length > 0 ? ` (${workspaceFiles.length})` : ''}
           </Button>
@@ -1322,7 +1400,8 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
             p: 1.5,
             borderRadius: 2,
             border: `1px solid ${palette.cardBorder}`,
-            bgcolor: '#f8fafc'
+            bgcolor: '#f8fafc',
+            color: '#0f172a'
           }}
         >
           <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1 }}>
@@ -1430,7 +1509,12 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
 
       {/* NOTEBOOK CELLS */}
       {cells.map((cell, idx) => {
-        const cellDiff = pendingDiff?.showDiffs !== false ? pendingDiff?.cellChangesById?.[cell.id] : null;
+        const diffKey = pendingDiff?.cellChangesById?.[cell.id]
+          ? cell.id
+          : (pendingDiff?.cellChangesById?.[`idx_${idx}`] ? `idx_${idx}` : null);
+        const cellDiff = (pendingDiff?.showDiffs !== false && diffKey)
+          ? pendingDiff.cellChangesById[diffKey]
+          : null;
         if (cell.cell_type === 'code') {
           codeCellCounter += 1;
           const displayNum = cell.execution_count ?? codeCellCounter;
@@ -1730,8 +1814,8 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                     <InlineCellDiffView
                       oldText={cellDiff.oldSource}
                       newText={cellDiff.newSource}
-                      onAccept={() => pendingDiff?.onKeepCell?.(cell.id)}
-                      onReject={() => pendingDiff?.onRevertCell?.(cell.id, cellDiff)}
+                      onAccept={() => pendingDiff?.onKeepCell?.(diffKey)}
+                      onReject={() => pendingDiff?.onRevertCell?.(diffKey, cellDiff, cell.id)}
                       testId={`cell-git-diff-${cell.id}`}
                     />
                   </Box>
@@ -1844,6 +1928,15 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                     <Typography variant="caption" sx={{ display: 'block', color: '#e0e7ff', fontSize: '0.76rem' }}>
                       {suggestion.explanation}
                     </Typography>
+                    {suggestion.action !== 'explain' && typeof suggestion.updated_source === 'string' && (
+                      <Box sx={{ mt: 1 }}>
+                        <InlineCellDiffView
+                          oldText={sourceToString(cell.source)}
+                          newText={suggestion.updated_source}
+                          testId={`cell-suggestion-diff-${cell.id || idx}`}
+                        />
+                      </Box>
+                    )}
                   </Box>
                 )}
 
@@ -1933,8 +2026,8 @@ const ColabNotebookEditor = forwardRef(function ColabNotebookEditor({
                 <InlineCellDiffView
                   oldText={cellDiff.oldSource}
                   newText={cellDiff.newSource}
-                  onAccept={() => pendingDiff?.onKeepCell?.(cell.id)}
-                  onReject={() => pendingDiff?.onRevertCell?.(cell.id, cellDiff)}
+                  onAccept={() => pendingDiff?.onKeepCell?.(diffKey)}
+                  onReject={() => pendingDiff?.onRevertCell?.(diffKey, cellDiff, cell.id)}
                   testId={`cell-git-diff-${cell.id}`}
                 />
               </Box>

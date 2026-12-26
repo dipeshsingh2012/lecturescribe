@@ -156,3 +156,69 @@ export function computeNotebookCellDiff(beforeCells = [], afterCells = []) {
     },
   };
 }
+
+const PENDING_DIFF_PREFIX = 'lecturescribe_nb_pending_diff:';
+
+function stripHeavyOutputs(cells) {
+  if (!Array.isArray(cells)) return null;
+  return cells.map((c) => ({
+    id: c?.id,
+    cell_type: c?.cell_type === 'code' ? 'code' : 'markdown',
+    source: cellSourceToString(c),
+    execution_count: c?.execution_count ?? null,
+    outputs: [],
+    metadata: c?.metadata || {},
+  }));
+}
+
+export function loadPendingDiffFromStorage(sessionId) {
+  if (!sessionId || typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(`${PENDING_DIFF_PREFIX}${sessionId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.pendingDiff?.summary?.hasChanges) return null;
+    return {
+      pendingDiff: parsed.pendingDiff,
+      preAgentCells: Array.isArray(parsed.preAgentCells) ? parsed.preAgentCells : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function savePendingDiffToStorage(sessionId, pendingDiff, preAgentCells = null) {
+  if (!sessionId || typeof localStorage === 'undefined') return;
+  const key = `${PENDING_DIFF_PREFIX}${sessionId}`;
+  if (!pendingDiff?.summary?.hasChanges) {
+    try {
+      localStorage.removeItem(key);
+    } catch {}
+    return;
+  }
+  const lightPre = stripHeavyOutputs(preAgentCells);
+  const lightRemoved = Array.isArray(pendingDiff.removedCells)
+    ? pendingDiff.removedCells.map((r) => ({
+      ...r,
+      cell: r.cell ? stripHeavyOutputs([r.cell])[0] : r.cell,
+    }))
+    : [];
+  const payload = {
+    pendingDiff: { ...pendingDiff, removedCells: lightRemoved },
+    preAgentCells: lightPre,
+  };
+  try {
+    localStorage.setItem(key, JSON.stringify(payload));
+  } catch {
+    try {
+      localStorage.setItem(key, JSON.stringify({ pendingDiff: payload.pendingDiff, preAgentCells: null }));
+    } catch {}
+  }
+}
+
+export function clearPendingDiffFromStorage(sessionId) {
+  if (!sessionId || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(`${PENDING_DIFF_PREFIX}${sessionId}`);
+  } catch {}
+}

@@ -31,6 +31,7 @@ describe('NotebookRevisionsModal', () => {
   it('renders revisions, shows diff against current notebook, and fires Save Checkpoint & Restore', async () => {
     const onSaveCheckpoint = vi.fn().mockResolvedValue({ revision_id: 'rev_3', version: 3 });
     const onRestoreRevision = vi.fn();
+    const onRestoreAndRunAll = vi.fn();
 
     render(
       <NotebookRevisionsModal
@@ -40,6 +41,7 @@ describe('NotebookRevisionsModal', () => {
         onClose={vi.fn()}
         onSaveCheckpoint={onSaveCheckpoint}
         onRestoreRevision={onRestoreRevision}
+        onRestoreAndRunAll={onRestoreAndRunAll}
       />
     );
 
@@ -49,6 +51,9 @@ describe('NotebookRevisionsModal', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Restore v1/i }));
     expect(onRestoreRevision).toHaveBeenCalledWith('rev_1');
+
+    fireEvent.click(screen.getByRole('button', { name: /Restore & Run All/i }));
+    expect(onRestoreAndRunAll).toHaveBeenCalledWith('rev_1');
 
     fireEvent.change(screen.getByLabelText('Checkpoint Label'), {
       target: { value: 'Before ANOVA' },

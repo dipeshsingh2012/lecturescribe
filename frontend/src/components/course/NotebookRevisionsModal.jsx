@@ -13,7 +13,7 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { BookmarkPlus, History, RotateCcw, X } from 'lucide-react';
+import { BookmarkPlus, History, Play, RotateCcw, X } from 'lucide-react';
 import { computeNotebookCellDiff } from '../../utils/notebookDiff';
 import InlineCellDiffView from './InlineCellDiffView';
 
@@ -34,6 +34,7 @@ export default function NotebookRevisionsModal({
   onClose,
   onSaveCheckpoint,
   onRestoreRevision,
+  onRestoreAndRunAll,
 }) {
   const ordered = useMemo(() => [...revisions].reverse(), [revisions]);
   const [selectedId, setSelectedId] = useState(null);
@@ -118,7 +119,16 @@ export default function NotebookRevisionsModal({
             disabled={saving}
             startIcon={saving ? <CircularProgress size={13} color="inherit" /> : <BookmarkPlus size={14} />}
             onClick={handleSave}
-            sx={{ textTransform: 'none', fontWeight: 700, minWidth: 155, height: 38, bgcolor: '#1a73e8' }}
+            sx={{
+              textTransform: 'none',
+              fontWeight: 700,
+              minWidth: 155,
+              height: 38,
+              color: '#ffffff',
+              bgcolor: '#1a73e8',
+              '&:hover': { bgcolor: '#1b66c9' },
+              '&.Mui-disabled': { bgcolor: '#1a73e8', color: '#ffffff', opacity: 0.72 }
+            }}
           >
             {saving ? 'Saving…' : 'Save Checkpoint'}
           </Button>
@@ -190,16 +200,43 @@ export default function NotebookRevisionsModal({
                         </Typography>
                       )}
                     </Box>
-                    <Button
-                      variant="contained"
-                      size="small"
-                      disabled={restoringId === selectedRev.revision_id}
-                      startIcon={restoringId === selectedRev.revision_id ? <CircularProgress size={13} color="inherit" /> : <RotateCcw size={13} />}
-                      onClick={() => onRestoreRevision?.(selectedRev.revision_id)}
-                      sx={{ textTransform: 'none', fontWeight: 700, bgcolor: '#1e8e3e', '&:hover': { bgcolor: '#188038' } }}
-                    >
-                      {restoringId === selectedRev.revision_id ? 'Restoring…' : `Restore v${selectedRev.version}`}
-                    </Button>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+                      <Button
+                        variant="contained"
+                        size="small"
+                        disabled={restoringId === selectedRev.revision_id}
+                        startIcon={restoringId === selectedRev.revision_id ? <CircularProgress size={13} color="inherit" /> : <RotateCcw size={13} />}
+                        onClick={() => onRestoreRevision?.(selectedRev.revision_id)}
+                        sx={{
+                          textTransform: 'none',
+                          fontWeight: 700,
+                          color: '#ffffff',
+                          bgcolor: '#1e8e3e',
+                          '&:hover': { bgcolor: '#188038' },
+                          '&.Mui-disabled': { bgcolor: '#1e8e3e', color: '#ffffff', opacity: 0.72 }
+                        }}
+                      >
+                        {restoringId === selectedRev.revision_id ? 'Restoring…' : `Restore v${selectedRev.version}`}
+                      </Button>
+                      {typeof onRestoreAndRunAll === 'function' && (
+                        <Button
+                          variant="outlined"
+                          size="small"
+                          disabled={restoringId === selectedRev.revision_id}
+                          startIcon={<Play size={12} />}
+                          onClick={() => onRestoreAndRunAll(selectedRev.revision_id)}
+                          sx={{
+                            textTransform: 'none',
+                            fontWeight: 700,
+                            color: '#8ab4f8',
+                            borderColor: '#5f6368',
+                            '&:hover': { bgcolor: '#303134', borderColor: '#8ab4f8' }
+                          }}
+                        >
+                          Restore &amp; Run All
+                        </Button>
+                      )}
+                    </Box>
                   </Box>
 
                   {restoreDiff?.summary?.hasChanges ? (

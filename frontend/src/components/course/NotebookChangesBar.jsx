@@ -73,7 +73,7 @@ export default function NotebookChangesBar({
             variant="text"
             startIcon={showDiffs ? <EyeOff size={13} /> : <Eye size={13} />}
             onClick={onToggleShowDiffs}
-            sx={{ textTransform: 'none', fontSize: '0.73rem', color: '#bdc1c6' }}
+            sx={{ textTransform: 'none', fontSize: '0.73rem', color: '#e8eaed', '&:hover': { bgcolor: '#2d2f31' } }}
           >
             {showDiffs ? 'Hide Diffs' : 'Show Diffs'}
           </Button>
@@ -82,7 +82,13 @@ export default function NotebookChangesBar({
             variant="outlined"
             startIcon={<RotateCcw size={13} />}
             onClick={onRevertAll}
-            sx={{ textTransform: 'none', fontSize: '0.73rem', color: '#f87171', borderColor: 'rgba(248, 113, 113, 0.5)' }}
+            sx={{
+              textTransform: 'none',
+              fontSize: '0.73rem',
+              color: '#fca5a5',
+              borderColor: 'rgba(248, 113, 113, 0.6)',
+              '&:hover': { bgcolor: 'rgba(239, 68, 68, 0.14)', borderColor: '#f87171' }
+            }}
           >
             Revert All
           </Button>
@@ -91,7 +97,14 @@ export default function NotebookChangesBar({
             variant="contained"
             startIcon={<CheckCheck size={13} />}
             onClick={onKeepAll}
-            sx={{ textTransform: 'none', fontSize: '0.73rem', fontWeight: 700, bgcolor: '#1e8e3e', '&:hover': { bgcolor: '#188038' } }}
+            sx={{
+              textTransform: 'none',
+              fontSize: '0.73rem',
+              fontWeight: 700,
+              color: '#ffffff',
+              bgcolor: '#1e8e3e',
+              '&:hover': { bgcolor: '#188038' }
+            }}
           >
             Keep All
           </Button>

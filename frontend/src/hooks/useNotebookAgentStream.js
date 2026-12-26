@@ -74,6 +74,36 @@ export function useNotebookAgentStream({ courseSlug, sessionId, onNotebookUpdate
       let buffer = '';
       let donePayload = null;
 
+      const processFrame = (frame) => {
+        const dataLine = frame
+          .split('\n')
+          .find((ln) => ln.startsWith('data:'));
+        if (!dataLine) return;
+        try {
+          const evt = JSON.parse(dataLine.slice(5).trim());
+          if (evt.type === 'step' && evt.step) {
+            const updated = upsertStepList(liveSteps, evt.step);
+            liveSteps.splice(0, liveSteps.length, ...updated);
+            setAgentSteps([...liveSteps]);
+          } else if (evt.type === 'token' && typeof evt.delta === 'string') {
+            streamedText += evt.delta;
+            setStreamingReply(streamedText);
+          } else if (evt.type === 'notebook_update' && evt.notebook_json) {
+            if (onNotebookUpdate) {
+              onNotebookUpdate(evt.notebook_json, evt.draft_markdown);
+            }
+          } else if (evt.type === 'done') {
+            donePayload = evt;
+            setStreamingReply('');
+            if (evt.notebook_json && onNotebookUpdate) {
+              onNotebookUpdate(evt.notebook_json, evt.draft_markdown);
+            }
+          }
+        } catch {
+          // Ignore malformed keepalive frames
+        }
+      };
+
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -81,34 +111,17 @@ export function useNotebookAgentStream({ courseSlug, sessionId, onNotebookUpdate
         const frames = buffer.split('\n\n');
         buffer = frames.pop() || '';
         for (const frame of frames) {
-          const dataLine = frame
-            .split('\n')
-            .find((ln) => ln.startsWith('data:'));
-          if (!dataLine) continue;
-          try {
-            const evt = JSON.parse(dataLine.slice(5).trim());
-            if (evt.type === 'step' && evt.step) {
-              const updated = upsertStepList(liveSteps, evt.step);
-              liveSteps.splice(0, liveSteps.length, ...updated);
-              setAgentSteps([...liveSteps]);
-            } else if (evt.type === 'token' && typeof evt.delta === 'string') {
-              streamedText += evt.delta;
-              setStreamingReply(streamedText);
-            } else if (evt.type === 'notebook_update' && evt.notebook_json) {
-              if (onNotebookUpdate) {
-                onNotebookUpdate(evt.notebook_json, evt.draft_markdown);
-              }
-            } else if (evt.type === 'done') {
-              donePayload = evt;
-              setStreamingReply('');
-              if (evt.notebook_json && onNotebookUpdate) {
-                onNotebookUpdate(evt.notebook_json, evt.draft_markdown);
-              }
-            }
-          } catch {
-            // Ignore malformed keepalive frames
-          }
+          processFrame(frame);
         }
+        if (donePayload) {
+          if (typeof reader.cancel === 'function') {
+            reader.cancel().catch(() => {});
+          }
+          break;
+        }
+      }
+      if (!donePayload && buffer.trim()) {
+        processFrame(buffer);
       }
       return { donePayload, steps: [...liveSteps] };
     },

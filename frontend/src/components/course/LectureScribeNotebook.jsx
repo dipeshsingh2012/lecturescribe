@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { ThemeProvider } from '@mui/material/styles';
 import {
   Box,
   Typography,
@@ -13,6 +14,7 @@ import {
   Chip,
   useMediaQuery
 } from '@mui/material';
+import notebookDarkTheme from '../../utils/notebookDarkTheme';
 import {
   ArrowLeft,
   Download,
@@ -47,7 +49,13 @@ import rehypeKatex from 'rehype-katex';
 import { API_BASE } from '../../utils/constants';
 import { normalizeCourseSlug } from '../../utils/routing';
 import { downloadDraftAsIpynb, downloadIpynbObject } from '../../utils/notebookUtils';
-import { computeNotebookCellDiff } from '../../utils/notebookDiff';
+import {
+  computeNotebookCellDiff,
+  loadPendingDiffFromStorage,
+  savePendingDiffToStorage,
+  clearPendingDiffFromStorage
+} from '../../utils/notebookDiff';
+import { formatPastedCode } from '../../utils/clipboardCodePaste';
 import ColabNotebookEditor from './ColabNotebookEditor';
 import ColabResourceMonitor from './ColabResourceMonitor';
 import InlineCellDiffView from './InlineCellDiffView';
@@ -118,6 +126,7 @@ export default function LectureScribeNotebook({
   const [revisionsOpen, setRevisionsOpen] = useState(false);
   const [pendingDiffState, setPendingDiffState] = useState(null);
   const preAgentCellsRef = useRef(null);
+  const hydratedDiffSessionRef = useRef(null);
   const styleSnapshotRef = useRef(null);
   const [canRevertStyleFix, setCanRevertStyleFix] = useState(false);
   const [generatingReport, setGeneratingReport] = useState(false);
@@ -252,14 +261,39 @@ export default function LectureScribeNotebook({
     };
   };
 
-  const handleKeepAllDiffs = () => setPendingDiffState(null);
+  const handleKeepAllDiffs = () => {
+    setPendingDiffState(null);
+    clearPendingDiffFromStorage(sessionId);
+  };
 
   const handleRevertAllDiffs = () => {
     if (Array.isArray(preAgentCellsRef.current)) {
       editorRef.current?.replaceAllCells?.(preAgentCellsRef.current);
     }
     setPendingDiffState(null);
+    clearPendingDiffFromStorage(sessionId);
   };
+
+  useEffect(() => {
+    if (!sessionId) return;
+    const saved = loadPendingDiffFromStorage(sessionId);
+    if (saved?.pendingDiff) {
+      preAgentCellsRef.current = saved.preAgentCells;
+      setPendingDiffState(saved.pendingDiff);
+    } else {
+      setPendingDiffState(null);
+    }
+    hydratedDiffSessionRef.current = sessionId;
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!sessionId || hydratedDiffSessionRef.current !== sessionId) return;
+    if (pendingDiffState?.summary?.hasChanges) {
+      savePendingDiffToStorage(sessionId, pendingDiffState, preAgentCellsRef.current);
+    } else {
+      clearPendingDiffFromStorage(sessionId);
+    }
+  }, [sessionId, pendingDiffState]);
 
   const handleKeepCellDiff = (cellId) => {
     setPendingDiffState((prev) => {
@@ -270,13 +304,19 @@ export default function LectureScribeNotebook({
     });
   };
 
-  const handleRevertCellDiff = (cellId, cellDiff) => {
+  const handleRevertCellDiff = (diffKey, cellDiff, actualCellId = null) => {
     const currentCells = editorRef.current?.getCells() || [];
+    const targetId = actualCellId || diffKey;
+    const idxMatch = /^idx_(\d+)$/.exec(String(diffKey || ''));
+    const fallbackIdx = idxMatch ? Number(idxMatch[1]) : -1;
+    const matchesTarget = (c, i) => (
+      c.id === targetId || c.id === diffKey || (fallbackIdx >= 0 && i === fallbackIdx)
+    );
     const nextCells = cellDiff?.status === 'added'
-      ? currentCells.filter((c) => c.id !== cellId)
-      : currentCells.map((c) => (c.id === cellId ? { ...c, source: cellDiff?.oldSource ?? c.source } : c));
+      ? currentCells.filter((c, i) => !matchesTarget(c, i))
+      : currentCells.map((c, i) => (matchesTarget(c, i) ? { ...c, source: cellDiff?.oldSource ?? c.source } : c));
     editorRef.current?.replaceAllCells?.(nextCells);
-    handleKeepCellDiff(cellId);
+    handleKeepCellDiff(diffKey);
   };
 
   const handleRestoreRemovedCell = (rem) => {
@@ -388,6 +428,12 @@ export default function LectureScribeNotebook({
     onNotebookUpdate: (nextNb, nextMd) => {
       setNotebookJson(nextNb);
       if (typeof nextMd === 'string') setDraftMarkdown(nextMd);
+      if (Array.isArray(preAgentCellsRef.current) && Array.isArray(nextNb?.cells)) {
+        const computed = computeNotebookCellDiff(preAgentCellsRef.current, nextNb.cells);
+        if (computed.summary.hasChanges) {
+          setPendingDiffState((prev) => ({ ...computed, showDiffs: prev?.showDiffs ?? true }));
+        }
+      }
     }
   });
 
@@ -953,17 +999,17 @@ export default function LectureScribeNotebook({
           content: data.reply || 'Executed and verified notebook steps in live kernel.',
           response_time_ms: elapsedMs,
           ...(steps.length > 0 ? { agent_steps: steps } : {}),
+          ...(typeof data.has_actionable_changes === 'boolean' ? { has_actionable_changes: data.has_actionable_changes } : {}),
+          ...(data.action_label ? { action_label: data.action_label } : {}),
           ...(data.request_id ? { request_id: data.request_id } : {}),
           ...(data.model_used ? { model_used: data.model_used } : {})
         };
         const nextWithReply = [...priorHistory, resolvedUserEntry, assistantMsg];
         aiMessagesRef.current = nextWithReply;
         setAiMessages(nextWithReply);
-        await persistNotebookState({
-          chat_history: nextWithReply,
-          ...(data.notebook_json ? { notebook_json: data.notebook_json } : {}),
-          ...(data.draft_markdown ? { draft_markdown: data.draft_markdown } : {})
-        });
+        // Backend _build_done_event already persisted notebook_json & draft_markdown; sync chat_history steps in background
+        // so the Thinking/Working spinner clears immediately when Answer ready arrives.
+        void persistNotebookState({ chat_history: nextWithReply });
         return;
       }
 
@@ -1049,6 +1095,18 @@ export default function LectureScribeNotebook({
     const targetPrompt = String(list[userIdx]?.content || '').trim();
     if (!targetPrompt) return;
     handleSendAiPrompt(targetPrompt, { baseHistory: list.slice(0, userIdx), replaceHistory: true });
+  };
+
+  const handleApplyDiscussionFixes = (msg) => {
+    if (aiSending) return;
+    const content = String(msg?.content || '').trim();
+    if (!content) return;
+    const excerpt = content.length > 3500 ? `${content.slice(0, 3500)}…` : content;
+    const fixPrompt =
+      'Apply all fixes, corrections, and recommendations from your audit/discussion directly to the notebook now. ' +
+      'Keep all existing working cells intact (do not clear existing cells) and run the updated/new code cells to verify every output and plot.\n\n' +
+      `Reference audit/discussion:\n${excerpt}`;
+    handleSendAiPrompt(fixPrompt);
   };
 
   const markChatActionsApplied = (msgIdx, indicesList) => {
@@ -1193,6 +1251,7 @@ export default function LectureScribeNotebook({
   }, [aiMessages, aiSending, aiOpen]);
 
   return (
+    <ThemeProvider theme={notebookDarkTheme}>
     <Box
       ref={workspaceRef}
       data-testid="lecturescribe-notebook-workspace"
@@ -1476,8 +1535,8 @@ export default function LectureScribeNotebook({
               borderRadius: '18px',
               px: 1.5,
               ...(aiOpen
-                ? { bgcolor: '#303134', color: '#8ab4f8', border: '1px solid #5f6368', '&:hover': { bgcolor: '#3c4043' } }
-                : { color: '#8ab4f8', borderColor: '#5f6368', '&:hover': { bgcolor: '#2d2f31' } })
+                ? { bgcolor: 'rgba(138, 180, 248, 0.22)', color: '#d2e3fc', border: '1px solid #8ab4f8', '&:hover': { bgcolor: 'rgba(138, 180, 248, 0.32)' } }
+                : { color: '#8ab4f8', borderColor: '#5f6368', '&:hover': { bgcolor: '#2d2f31', borderColor: '#8ab4f8' } })
             }}
           >
             AI Assistant
@@ -1537,7 +1596,15 @@ export default function LectureScribeNotebook({
             disabled={runAllState.active}
             startIcon={runAllState.active ? <CircularProgress size={13} sx={{ color: '#8ab4f8' }} /> : <Play size={13} />}
             onClick={() => editorRef.current?.runAll()}
-            sx={{ textTransform: 'none', fontSize: '0.78rem', fontWeight: 600, color: runAllState.active ? '#8ab4f8' : '#e8eaed', px: 1.2, '&:hover': { bgcolor: '#2d2f31' } }}
+            sx={{
+              textTransform: 'none',
+              fontSize: '0.78rem',
+              fontWeight: 600,
+              color: runAllState.active ? '#8ab4f8' : '#e8eaed',
+              px: 1.2,
+              '&:hover': { bgcolor: '#2d2f31' },
+              '&.Mui-disabled': { color: '#8ab4f8', bgcolor: 'rgba(138, 180, 248, 0.14)' }
+            }}
           >
             {runAllState.active ? `Running ${runAllState.currentStep}/${runAllState.totalSteps}...` : 'Run all'}
           </Button>
@@ -1568,7 +1635,18 @@ export default function LectureScribeNotebook({
             startIcon={generatingReport ? <CircularProgress size={13} sx={{ color: '#8ab4f8' }} /> : <Sparkles size={13} color="#8ab4f8" />}
             onClick={() => handleGenerateReport(false)}
             aria-label="Generate Report PDF"
-            sx={{ textTransform: 'none', fontSize: '0.78rem', fontWeight: 600, color: '#8ab4f8', px: 1.2, '&:hover': { bgcolor: 'rgba(138, 180, 248, 0.12)' } }}
+            sx={{
+              textTransform: 'none',
+              fontSize: '0.78rem',
+              fontWeight: 600,
+              color: '#8ab4f8',
+              px: 1.2,
+              '&:hover': { bgcolor: 'rgba(138, 180, 248, 0.14)' },
+              '&.Mui-disabled': {
+                color: generatingReport ? '#8ab4f8' : 'rgba(138, 180, 248, 0.55)',
+                bgcolor: generatingReport ? 'rgba(138, 180, 248, 0.14)' : 'transparent'
+              }
+            }}
           >
             {generatingReport ? 'Generating Report…' : 'Generate Report'}
           </Button>
@@ -1578,7 +1656,18 @@ export default function LectureScribeNotebook({
             startIcon={styleCheckLoading ? <CircularProgress size={13} sx={{ color: '#81c995' }} /> : <ShieldCheck size={13} color="#81c995" />}
             onClick={handleOpenStyleCheck}
             aria-label="Check AI Style Score"
-            sx={{ textTransform: 'none', fontSize: '0.78rem', fontWeight: 600, color: '#81c995', px: 1.2, '&:hover': { bgcolor: 'rgba(129, 201, 149, 0.12)' } }}
+            sx={{
+              textTransform: 'none',
+              fontSize: '0.78rem',
+              fontWeight: 600,
+              color: '#81c995',
+              px: 1.2,
+              '&:hover': { bgcolor: 'rgba(129, 201, 149, 0.14)' },
+              '&.Mui-disabled': {
+                color: styleCheckLoading ? '#81c995' : 'rgba(129, 201, 149, 0.55)',
+                bgcolor: styleCheckLoading ? 'rgba(129, 201, 149, 0.14)' : 'transparent'
+              }
+            }}
           >
             {styleCheckLoading ? 'Checking…' : 'AI Style Check'}
           </Button>
@@ -2088,8 +2177,44 @@ export default function LectureScribeNotebook({
                           </Box>
                         </Box>
                       );
-                    })() : (
-                      <Box sx={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 0.25, mt: 0.75 }}>
+                    })() : (() => {
+                      const isLegacyDiscuss =
+                        msg.has_actionable_changes === undefined &&
+                        Array.isArray(msg.agent_steps) &&
+                        msg.agent_steps.some((s) => String(s?.detail || '').includes('mode=discuss'));
+                      const showApplyFixes =
+                        structuredActions.length === 0 &&
+                        !String(msg.content || '').startsWith('Could not reach AI Assistant') &&
+                        (msg.has_actionable_changes === true || isLegacyDiscuss);
+                      const applyLabel = String(msg.action_label || '').trim() || 'Apply Fixes to Notebook';
+                      return (
+                      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 0.5, mt: 0.75 }}>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                          {showApplyFixes && (
+                            <Button
+                              size="small"
+                              variant="contained"
+                              disabled={aiSending}
+                              startIcon={<Sparkles size={12} />}
+                              onClick={() => handleApplyDiscussionFixes(msg)}
+                              aria-label={applyLabel}
+                              sx={{
+                                textTransform: 'none',
+                                fontSize: '0.72rem',
+                                fontWeight: 700,
+                                py: 0.2,
+                                px: 1,
+                                bgcolor: '#1a73e8',
+                                color: '#ffffff',
+                                '&:hover': { bgcolor: '#1b66c9' },
+                                '&.Mui-disabled': { bgcolor: 'rgba(26, 115, 232, 0.35)', color: '#cbd5e1' }
+                              }}
+                            >
+                              {applyLabel}
+                            </Button>
+                          )}
+                        </Box>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.25 }}>
                         <Button
                           size="small"
                           startIcon={copiedChatKey === `body-${idx}` ? <Check size={12} /> : <Copy size={12} />}
@@ -2128,8 +2253,10 @@ export default function LectureScribeNotebook({
                             Retry
                           </Button>
                         )}
+                        </Box>
                       </Box>
-                    )}
+                      );
+                    })()}
                     {structuredActions.length > 1 && (() => {
                       const persistedApplied = Array.isArray(msg.applied_action_indices) ? msg.applied_action_indices : [];
                       const isAllApplied =
@@ -2366,6 +2493,23 @@ export default function LectureScribeNotebook({
                 rows={4}
                 value={aiInput}
                 onChange={(e) => setAiInput(e.target.value)}
+                onPaste={(e) => {
+                  const el = e.currentTarget;
+                  const formatted = formatPastedCode(
+                    e.clipboardData,
+                    aiInput,
+                    el.selectionStart ?? aiInput.length,
+                    el.selectionEnd ?? aiInput.length
+                  );
+                  if (!formatted) return;
+                  e.preventDefault();
+                  setAiInput(formatted.nextValue);
+                  requestAnimationFrame(() => {
+                    try {
+                      el.setSelectionRange(formatted.nextCursorPos, formatted.nextCursorPos);
+                    } catch {}
+                  });
+                }}
                 onKeyDown={(e) => {
                   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && canUndoEnhance) {
                     e.preventDefault();
@@ -2541,6 +2685,7 @@ export default function LectureScribeNotebook({
         selectedVersion={secondOpinionVersion}
         onSelectVersion={setSecondOpinionVersion}
         report={secondOpinionReport}
+        currentCells={editorRef.current?.getCells() || []}
         error={secondOpinionError}
         authorModel={selectedModel}
         onClose={() => setSecondOpinionOpen(false)}
@@ -2564,7 +2709,16 @@ export default function LectureScribeNotebook({
         onClose={() => setRevisionsOpen(false)}
         onSaveCheckpoint={(label) => saveNotebookCheckpoint(editorRef.current?.getCells() || [], label)}
         onRestoreRevision={(revId) => restoreNotebookRevision(revId, editorRef.current?.getCells() || [])}
+        onRestoreAndRunAll={async (revId) => {
+          const restored = await restoreNotebookRevision(revId, editorRef.current?.getCells() || []);
+          if (restored) {
+            setTimeout(() => {
+              editorRef.current?.runAll?.();
+            }, 150);
+          }
+        }}
       />
     </Box>
+    </ThemeProvider>
   );
 }
